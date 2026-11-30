@@ -182,7 +182,7 @@ fn capsule_desk_dabai_settings_window_pages() {
     });
     let mut raster=crate::preview_raster::Raster::new(720,620);
     for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","显示额度环"]),
-        (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","作者   XUAN-JI","V1.0（尝鲜版）","更新日志"]),
+        (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","作者   XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
         (14,crate::settings_theme::SettingsTheme::Dark,vec!["贴边隐藏","永不自动贴边","闲置时贴边","仅点击唤出"]),
         (10,crate::settings_theme::SettingsTheme::Light,vec!["页面管理","功能页面","展开时显示功能图标"])]{
         h.app.settings_tab=tab;h.app.settings.settings_theme=mode;h.app.settings.dabai.auto_edge=true;

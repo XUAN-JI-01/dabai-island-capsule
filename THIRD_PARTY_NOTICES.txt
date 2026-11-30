@@ -1,5 +1,9 @@
-大白的岛-灵动胶囊 V1.0（尝鲜版）
+大白的岛-灵动胶囊
 图标与表情原稿：XUAN-JI。白底程序图标沿用作者提供的眼睛与连线，表情重新绘制为矢量图。
+
+岛仔 Daozai
+感谢小唐的Token 和岛仔的贡献者。其 MIT 许可与版权声明见随附的 LICENSE。
+https://github.com/Renly1994/xiaotang-daozai
 
 Google Antigravity 品牌标识
 

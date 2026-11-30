@@ -1,20 +1,20 @@
 # 大白的岛-灵动胶囊
 
-**V1.0（尝鲜版）** · XUAN-JI · Windows x64
+**V1.1（尝鲜版）** · XUAN-JI · Windows x64
 
-**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.0.0-preview.2/Dabai-Island-v1.0.0-preview.2-windows-x64-Setup.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v1.0.0-preview.2)
+**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.1.0/Dabai-Island-v1.1.0-windows-x64-Setup.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v1.1.0)
 
 鼠标移到屏幕边缘的胶囊，可以看正在工作的 AI、读新消息、切歌或把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
 ![桌面胶囊与独立消息入口](docs/images/capsule.png)
 
-图中为原生界面的示例数据。当前公开版本号为 V1.0（尝鲜版）。
+图中为原生界面的示例数据。
 
 ## 下载与启动
 
 双击 Windows x64 安装程序，按向导完成安装。从桌面或开始菜单即可打开胶囊。安装程序包含 Codex 适配器和使用说明。卸载入口位于 Windows「设置 → 应用 → 已安装的应用」。
 
-习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.0.0-preview.2/Dabai-Island-v1.0.0-preview.2-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.1.0/Dabai-Island-v1.1.0-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
 
 ## 岛上有哪些功能
 
@@ -44,4 +44,8 @@
 
 [使用说明](使用说明.md) · [会话与消息](会话与消息.md) · [更新日志](CHANGELOG.md) · [隐私说明](PRIVACY.md) · [反馈与贡献](CONTRIBUTING.md) · [安全问题](SECURITY.md)
 
-本项目基于 [岛仔 Daozai v0.6.72](https://github.com/Renly1994/xiaotang-daozai/tree/d7659dc647293a3465897c13800e5dc9f9a778fb)。感谢 [Fly Island](https://github.com/flyl1u/fly-island)、[Token Monitor](https://github.com/Javis603/token-monitor) 与 Lucide。代码沿用 [MIT 许可](LICENSE)。第三方依赖、图标与素材的许可和作者见 [第三方致谢](THIRD_PARTY_NOTICES.txt)。
+## 致谢
+
+感谢 [岛仔 Daozai](https://github.com/Renly1994/xiaotang-daozai)、[Fly Island](https://github.com/flyl1u/fly-island)、[Token Monitor](https://github.com/Javis603/token-monitor) 和 [Lucide](https://lucide.dev) 的作者与贡献者。
+
+[MIT 许可](LICENSE) · [第三方致谢与许可](THIRD_PARTY_NOTICES.txt)

@@ -11,6 +11,15 @@ if (!$OutputDirectory) { $OutputDirectory=Join-Path $root 'dist' }
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
 $version=[regex]::Match((Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw),'(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 if (!$version) { throw 'Package version is missing.' }
+$mainExe=Get-Item -LiteralPath (Join-Path $CompiledDirectory 'daozai.exe')
+$resource=$mainExe.VersionInfo
+if ($resource.FileVersion -ne "$version.0" -or !$resource.ProductVersion) {
+    throw "Expected Windows file version $version.0. Rebuild the executable before packaging."
+}
+$adapter=Get-Item -LiteralPath (Join-Path $CompiledDirectory 'daozai-codex-adapter.exe')
+if ($adapter.VersionInfo.FileVersion -ne $resource.FileVersion) {
+    throw 'Rebuild the Codex adapter with the same version as the application.'
+}
 $product='大白的岛-灵动胶囊'
 $payload=Join-Path $root "dist/$product"
 $files=@("$product.exe",'daozai-codex-adapter.exe','使用说明.md','会话与消息.md','CHANGELOG.md','LICENSE','PRIVACY.md','THIRD_PARTY_NOTICES.txt',
@@ -40,7 +49,8 @@ $baseName="Dabai-Island-v$version-windows-x64"
 $archives=@()
 if ($MakeNsis) {
     $setup=Join-Path $OutputDirectory "$baseName-Setup.exe"
-    $opts=@('/V2','/INPUTCHARSET','UTF8',"/DPAYLOAD_DIR=$payload","/DOUTPUT_EXE=$setup")
+    $opts=@('/V2','/INPUTCHARSET','UTF8',"/DPAYLOAD_DIR=$payload","/DOUTPUT_EXE=$setup",
+        "/DFILE_VERSION=$($resource.FileVersion)","/DDISPLAY_VERSION=$($resource.ProductVersion)","/DPACKAGE_VERSION=$version")
     if ($CertificateThumbprint) { $opts+=@("/DSIGN_TOOL=$SignTool","/DSIGN_SHA1=$CertificateThumbprint") }
     & $MakeNsis @opts (Join-Path $root 'installer/setup.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }

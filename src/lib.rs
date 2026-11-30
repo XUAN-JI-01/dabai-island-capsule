@@ -112,7 +112,7 @@ pub mod music_volume;
 pub mod theme;
 pub mod settings_theme;
 mod updates;
-pub const DISPLAY_VERSION: &str = "V1.0（尝鲜版）";
+pub const DISPLAY_VERSION: &str = env!("CAPSULE_DISPLAY_VERSION");
 #[cfg(windows)]
 pub use updates::record_install_size;
 

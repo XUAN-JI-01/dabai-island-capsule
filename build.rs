@@ -30,6 +30,13 @@ fn find_rc() -> Option<PathBuf> {
 }
 
 fn main() {
+    let major = env!("CARGO_PKG_VERSION_MAJOR");
+    let minor = env!("CARGO_PKG_VERSION_MINOR");
+    let patch = env!("CARGO_PKG_VERSION_PATCH");
+    let number = if patch == "0" { format!("{major}.{minor}") } else { format!("{major}.{minor}.{patch}") };
+    let display = format!("V{number}（尝鲜版）");
+    println!("cargo:rustc-env=CAPSULE_DISPLAY_VERSION={display}");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets/dabai.ico");
     println!("cargo:rerun-if-changed=build.rs");
@@ -39,6 +46,12 @@ fn main() {
         return;
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let header = format!(
+        "#define CAPSULE_VERSION_PARTS {major},{minor},{patch},0\n\
+         #define CAPSULE_FILE_VERSION \"{major}.{minor}.{patch}.0\"\n\
+         #define CAPSULE_PRODUCT_VERSION \"{display}\"\n"
+    );
+    fs::write(out_dir.join("capsule-version.h"), header).expect("无法写入 Windows 版本资源");
     if let Some(path) = env::var_os("DAOZAI_BUNDLED_HALO") {
         let path = PathBuf::from(path);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -49,7 +62,8 @@ fn main() {
         let out = out_dir.join("capsule-resource.o");
         let tool = env::var_os("WINDRES").unwrap_or_else(|| "windres".into());
         let status = Command::new(tool)
-            .args(["--codepage=65001", "-i", "app.rc", "-O", "coff", "-o"])
+            .args(["--codepage=65001", "-I"]).arg(&out_dir)
+            .args(["-i", "app.rc", "-O", "coff", "-o"])
             .arg(&out).status().expect("windres is required for the Windows application resources");
         assert!(status.success(), "windres could not compile app.rc");
         println!("cargo:rustc-link-arg={}", out.display());
@@ -62,6 +76,7 @@ fn main() {
     };
     let status = Command::new(&rc)
         .arg("/nologo")
+        .arg("/I").arg(&out_dir)
         .arg("/fo")
         .arg(&out)
         .arg("app.rc")
