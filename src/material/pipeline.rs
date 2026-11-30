@@ -628,6 +628,15 @@ mod tests {
             let plate=CleanPlate{geometry,bgra,brightness:if light{0.85}else{0.2},revision:index as u64+1};
             let callback=glass.callback(capture,frame,&plate,Dock::Top).unwrap();
             let pixels=render_pixels(&state,capture,callback);
+            if before.is_none() {
+                let mut transparent = frame;
+                transparent.params[0][0] = 1.0;
+                let cb = glass.callback(capture,transparent,&plate,Dock::Top).unwrap();
+                let film = render_pixels(&state,capture,cb);
+                let alpha = |x:usize,y:usize| film[(y*w as usize+x)*4+3];
+                assert!((48..=128).contains(&alpha(320,105)), "desktop must show through the center");
+                assert!(alpha(320,39)>alpha(320,105)+45 && alpha(0,0)==0, "glass rim must stay visible");
+            }
             let linear=|v:u8|{let v=v as f32/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}};
             let mut low=f32::MAX;
             for y in (68..147).step_by(3){for x in (168..474).step_by(3){

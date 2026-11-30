@@ -1,4 +1,4 @@
-use crate::{agent_bridge::{Agent,Stage},app::{App,Cmd},capsule_desk::{View,Target},paint::Card,theme};
+use crate::{agent_bridge::{Agent,Stage},app::{App,Cmd},capsule_desk::{Connection,View,Target},paint::Card,theme};
 use eframe::egui::{self,Color32,RichText,ScrollArea};
 use std::time::Instant;
 
@@ -37,6 +37,13 @@ fn heading(text:impl Into<String>)->RichText{RichText::new(text.into()).size(13.
 fn chip(ui:&mut egui::Ui,text:&str,selected:bool)->egui::Response{
     ui.add(egui::Button::new(small(text,if selected{theme::WHITE}else{theme::GRAY})).corner_radius(6.0)
         .stroke(egui::Stroke::NONE).fill(Color32::from_white_alpha(if selected{29}else{9})))
+}
+fn connect_button(ui:&mut egui::Ui,label:&str)->egui::Response {
+    ui.scope(|ui|{
+        ui.spacing_mut().button_padding=egui::vec2(11.0,4.0);
+        ui.add(egui::Button::new(RichText::new(label).size(12.0).strong().color(Color32::from_rgb(18,39,58)))
+            .min_size(egui::vec2(0.0,26.0)).fill(ACCENT).corner_radius(8.0))
+    }).inner
 }
 fn wrap(ui:&mut egui::Ui,text:&str,size:f32,col:Color32){
     ui.add(egui::Label::new(RichText::new(text).size(size).color(col)).wrap());
@@ -78,6 +85,10 @@ impl App {
         if let Some(p)=std::env::current_exe().ok().and_then(|e|e.parent().map(|dir|dir.join("会话与消息.md"))).filter(|p|p.is_file()){
             self.pending.push(Cmd::Open(p));
         }else{self.pending.push(Cmd::OpenUrl("https://github.com/XUAN-JI-01/dabai-island-capsule/blob/main/integrations/doubao/README.md".into()));}
+    }
+    pub(crate) fn tool_connection_action(&mut self,agent:Agent,state:Connection) {
+        if matches!(state,Connection::Manual|Connection::Unreadable){self.open_agent_guide();}
+        else {self.desk.connect_agent(agent,state!=Connection::Configured);}
     }
     pub(crate) fn show_latest_message(&mut self,source:crate::messenger::Messenger){
         self.dabai.peek=None;
@@ -173,29 +184,72 @@ impl App {
     }
     pub(crate) fn draw_agent(&mut self,c:&Card){
         let height=self.desk.height(self.settings.notification_preview);
+        if self.desk.connections.is_none(){self.desk.detect_connections();}
+        let connections=self.desk.connections.clone().unwrap_or_default();
         if self.desk.setup{
-            let mut ui=region(c,"desk-setup",37.0,height-7.0);
-            ui.horizontal(|ui|{ui.label(heading("工具接入"));if chip(ui,"返回会话",false).clicked(){self.desk.setup=false;}});
-            wrap(&mut ui,"将事件接入当前用户的工具配置。重开工具后，在 /hooks 中确认。",11.5,theme::GRAY);
-            for agent in Agent::ALL {ui.push_id(agent.name(),|ui|ui.horizontal(|ui|{
-                ui.add_sized([102.0,24.0],egui::Label::new(heading(agent.name())));
-                if agent==Agent::Doubao{if chip(ui,"方舟接入说明",false).clicked(){self.open_agent_guide();}return;}
-                for (label,install) in [("接入",true),("移除",false)]{if chip(ui,label,install).clicked(){
-                    self.desk.feedback=crate::capsule_desk::configure(agent,install).unwrap_or_else(|e|e);
-                }}
-            }));}
-            if chip(&mut ui,"管理额度账号",false).clicked(){self.show_page(6);self.open_feature_settings(6);}
-            if !self.desk.feedback.is_empty(){wrap(&mut ui,&self.desk.feedback,11.0,ACCENT);}
+            let mut ui=region(c,"desk-setup",38.0,height-10.0);
+            ui.horizontal(|ui|{
+                ui.label(heading("工具连接"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if chip(ui,"返回会话",false).clicked(){self.desk.setup=false;}
+                    if chip(ui,"重新检测",false).clicked(){self.desk.detect_connections();self.desk.connection_feedback.clear();}
+                });
+            });
+            ui.add_space(4.0);
+            ScrollArea::vertical().id_salt("agent-connections").show(&mut ui,|ui|{
+                if connections.iter().any(|(agent,state)|state.connectable()&&self.settings.dabai.enabled(*agent)){
+                    if connect_button(ui,"连接已检测工具").clicked(){self.desk.connect_detected(&self.settings.dabai);}
+                    ui.add_space(2.0);
+                }
+                for &(agent,state) in &connections {
+                    let received=self.desk.sessions.iter().any(|s|s.event.agent==agent);
+                    let (label,tint)=match (state,received) {
+                        (Connection::Configured|Connection::Manual,true)=>("已收到会话",GREEN),
+                        (Connection::Configured,false)=>("已配置 · 等待会话",ACCENT),
+                        (Connection::Partial|Connection::Unreadable,_)=>(state.label(),AMBER),
+                        _=>(state.label(),theme::GRAY),
+                    };
+                    ui.push_id(agent.key(),|ui|ui.horizontal(|ui|{
+                        ui.set_min_height(26.0);
+                        ui.label(heading(agent.name()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                            if chip(ui,state.action(),state.connectable()).clicked(){self.tool_connection_action(agent,state);}
+                            ui.label(small(label,tint));
+                        });
+                    }));
+                    ui.separator();
+                }
+                let hint=if !self.desk.connection_feedback.is_empty(){&self.desk.connection_feedback}
+                    else if connections.contains(&(Agent::Codex,Connection::Configured)){"首次接入 Codex，在「设置 → Hooks」或 /hooks 确认，然后新开会话。"}
+                    else{"连接后，新开一个工具会话即可在岛上看到状态。"};
+                wrap(ui,hint,11.0,theme::GRAY);
+            });
             return;
         }
-        let mut ui=region(c,"desk-agent",36.0,height-8.0);
-        if self.settings.dabai.quota {
-            if self.settings.dabai.jimeng_enabled && !self.settings.dabai.hidden_agent_quotas.iter().any(|id|id=="@jimeng")
-                && self.dabai.jimeng.last.is_none_or(|t|t.elapsed()>=std::time::Duration::from_secs(300)){
+        let mut ui=region(c,"desk-agent",38.0,height-8.0);
+        let count=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)).count();
+        let show_jimeng=self.settings.dabai.jimeng_enabled && !self.settings.dabai.hidden_agent_quotas.iter().any(|id|id=="@jimeng");
+        let show_balances=self.settings.dabai.quota && (show_jimeng||self.quota.config.accounts.iter().any(|a|a.enabled&&!self.settings.dabai.hidden_agent_quotas.contains(&a.id)));
+        ui.horizontal(|ui|{
+            ui.label(heading("AI 会话").size(15.0));
+            if count>0{
+                let waiting=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)&&matches!(s.event.stage,Stage::Approval|Stage::Waiting)).count();
+                ui.label(small(if waiting>0{format!("{waiting} 个待回应")}else{format!("最近 {count} 个")},theme::GRAY));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                if chip(ui,"接入工具",false).clicked(){self.desk.setup=true;self.desk.detect_connections();}
+                if self.settings.dabai.quota && !show_balances {
+                    ui.menu_button(small("管理额度",theme::GRAY),|ui|{self.agent_quota_controls(ui);});
+                }
+            });
+        });
+        ui.add_space(2.0);
+        if show_balances {
+            if show_jimeng && self.dabai.jimeng.last.is_none_or(|t|t.elapsed()>=std::time::Duration::from_secs(300)){
                 self.refresh_jimeng(ui.ctx());
             }
             ui.horizontal(|ui|{
-                ui.menu_button("管理额度",|ui|{self.agent_quota_controls(ui);});
+                ui.menu_button(small("管理额度",theme::GRAY),|ui|{self.agent_quota_controls(ui);});
                 egui::ScrollArea::horizontal().id_salt("agent-account-strip").max_height(24.0).show(ui,|ui|{
                     ui.horizontal(|ui|{
                         for account in self.quota.config.accounts.iter().filter(|a|a.enabled && !self.settings.dabai.hidden_agent_quotas.contains(&a.id)) {
@@ -209,7 +263,7 @@ impl App {
                             quota_ring(ui,rings.first().map(|w|w.remaining),color);
                             ui.label(small(&format!("{caption} {amount}"),theme::WHITE)).on_hover_text(if self.quota.stale.contains_key(&account.id){"上次可用读数"}else{account.provider.name()});
                         }
-                        if self.settings.dabai.jimeng_enabled && !self.settings.dabai.hidden_agent_quotas.iter().any(|id|id=="@jimeng"){
+                        if show_jimeng{
                             let amount=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"—".into());
                             ui.label(small(&format!("即梦 {amount}"),ACCENT));
                         }
@@ -247,24 +301,48 @@ impl App {
             let desktop=self.desk.inbox.iter().find(|m|m.unread && !m.quiet && matches!(m.source.trim().to_ascii_lowercase().as_str(),"doubao"|"豆包"|"豆包电脑版")).map(|m|m.id);
             if let Some(id)=desktop{if chip(&mut ui,"豆包 · 查看桌面通知",false).clicked(){self.desk.select_message(id);self.desk.mark_read(id);}}
         }
-        if !self.desk.sessions.iter().any(|s|self.settings.dabai.enabled(s.event.agent)){
-            ui.label(heading("AI 会话"));ui.add_space(2.0);
-            ui.horizontal(|ui|{ui.label(small("等待已接入的 AI 工具发来会话",theme::GRAY));if chip(ui,"接入工具",false).clicked(){self.desk.setup=true;}});
+        if count==0 {
+            let detected:Vec<_>=connections.iter().filter(|(a,s)|s.connectable()&&self.settings.dabai.enabled(*a)).map(|(a,_)|a.name()).collect();
+            let configured=connections.iter().any(|(a,s)|*s==Connection::Configured&&self.settings.dabai.enabled(*a));
+            ui.separator();
+            ui.add_space(5.0);
+            if !detected.is_empty(){
+                ui.label(heading("连接你的 AI 工具"));
+                wrap(&mut ui,&format!("已检测到 {}",detected.join("、")),11.5,theme::GRAY);
+                ui.add_space(3.0);
+                if connect_button(&mut ui,"连接已检测工具").clicked(){self.desk.connect_detected(&self.settings.dabai);}
+            }else if configured{
+                ui.label(heading("等待新会话"));
+                if self.desk.connection_feedback.is_empty(){
+                    let hint=if connections.contains(&(Agent::Codex,Connection::Configured)){"首次接入 Codex，请在「设置 → Hooks」或 /hooks 确认，然后新开会话。"}else{"在已连接的工具中新开会话，运行进度会显示在这里。"};
+                    wrap(&mut ui,hint,11.5,theme::GRAY);
+                }
+            }else{
+                ui.label(heading("连接你的 AI 工具"));
+                wrap(&mut ui,"选择常用的工具，即可在岛上查看会话进度。",11.5,theme::GRAY);
+                if connect_button(&mut ui,"选择工具").clicked(){self.desk.setup=true;}
+            }
+            if !self.desk.connection_feedback.is_empty(){wrap(&mut ui,&self.desk.connection_feedback,11.0,ACCENT);}
         }else{
             ScrollArea::vertical().id_salt("desk-sessions").show(&mut ui,|ui|{
                 let mut rows:Vec<_>=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)).collect();
                 if self.settings.dabai.status_first {rows.sort_by_key(|row|match row.event.stage{Stage::Approval=>0,Stage::Waiting=>1,Stage::Running=>2,Stage::Ready=>3,_=>4});}
                 for row in rows{
                     let e=&row.event;let col=stage_color(e.stage);
-                    let short=e.session.chars().rev().take(7).collect::<Vec<_>>().into_iter().rev().collect::<String>();
                     ui.horizontal(|ui|{
                         let (rect,_)=ui.allocate_exact_size(egui::vec2(7.0,12.0),egui::Sense::hover());ui.painter().circle_filled(rect.center(),2.6,col);
-                        let name=if e.workspace.is_empty(){e.agent.name().into()}else{format!("{} · {}",e.workspace,e.agent.name())};
-                        ui.add(egui::Label::new(heading(name)).truncate()).on_hover_text(&e.session);ui.label(small(&short,theme::DIM));
+                        let name=if e.workspace.is_empty(){e.agent.name()}else{&e.workspace};
+                        ui.allocate_ui_with_layout(egui::vec2((ui.available_width()-66.0).max(24.0),18.0),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                            ui.add(egui::Label::new(heading(name)).truncate()).on_hover_text(&e.session);
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(small(e.stage.label(),col));});
                     });
-                    if !e.activity.is_empty(){ui.add(egui::Label::new(small(&e.activity,theme::GRAY)).truncate());}
-                    ui.add_space(3.0);
+                    ui.horizontal(|ui|{
+                        ui.add_space(8.0);
+                        let detail=if e.activity.is_empty(){format!("{} · {}",e.agent.name(),e.session)}else{format!("{} · {}",e.agent.name(),e.activity)};
+                        ui.add(egui::Label::new(small(&detail,theme::GRAY)).truncate()).on_hover_text(&e.session);
+                    });
+                    ui.add_space(2.0);
                 }
             });
         }

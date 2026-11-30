@@ -49,8 +49,8 @@ pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
 pub const BAR_H: f32 = 30.0; // 收起药丸高
 pub(crate) const HUD_W: f32 = 260.0;
-pub(crate) const LYRIC_BAR_W: f32 = 300.0;
-pub(crate) const LYRIC_ROW_H: f32 = 22.0;
+const LYRIC_LEADING: f32 = 23.0; // 封面与间距
+const LYRIC_TRAILING: f32 = 19.0; // 播放波形与间距
 pub(crate) const HUD_TRACK_X: f32 = 48.0;
 pub(crate) const HUD_TRACK_W: f32 = 150.0;
 pub const BAR_W_MIN: f32 = 44.0; // 极简小条
@@ -1278,9 +1278,12 @@ impl App {
 
     #[cfg(all(windows, feature = "sdk-material"))]
     pub fn material_spec(&self) -> Option<crate::material::Builtin> {
+        let mut params = [0.0; 32];
+        // 截图可见时，桌面合成器提供真实背景，壁纸只提供折射色与高光。
+        params[0] = if self.settings.exclude_from_capture { 0.0 } else { 1.0 };
         (self.settings.skin == model::Skin::Liquid).then_some(crate::material::Builtin {
             id: "capsule.liquid", source: include_str!("material/capsule_liquid.wgsl"),
-            options: crate::material::Options{controls:false,damping:0.6,glass_foreground:true,..Default::default()},
+            options: crate::material::Options{controls:false,damping:0.6,glass_foreground:true,params,..Default::default()},
         })
     }
 
@@ -2227,8 +2230,7 @@ impl App {
         (!text.is_empty()).then_some((index,text))
     }
 
-    fn update_island_lyric_layout(&mut self,ctx:&egui::Context) {
-        if !self.island_lyrics_active(){self.island_lyric_layout=None;return;}
+    fn update_island_lyric_layout(&mut self, ctx: &egui::Context, text_width: f32) -> f32 {
         let current=self.island_lyric();
         let limited=self.music_lyrics_limited();
         let lyrics=self.ly.lyrics.as_ref().filter(|lyrics|!limited && lyric_key_matches(&self.ly.key,&self.media)
@@ -2243,14 +2245,16 @@ impl App {
         let layout=|text:String| {
             // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换，否则折行后第一行会是句子的结尾（#200）。
             let font=theme::font(11.0,W::Semibold);
-            let text=crate::rtl_text::display_wrapped(&text,LYRIC_BAR_W-80.0,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
-            let mut job=egui::text::LayoutJob::simple(text,font,ink,LYRIC_BAR_W-80.0);
+            let text=crate::rtl_text::display_wrapped(&text,text_width,|s|ctx.fonts(|fonts|fonts.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x)).into_owned();
+            let mut job=egui::text::LayoutJob::simple(text,font,ink,text_width);
             job.halign=egui::Align::Center;
             job.wrap.break_anywhere=true;
             if title {job.wrap.max_rows=1;}
             ctx.fonts(|fonts|fonts.layout_job(job))
         };
         let mut galley=layout(text.to_owned());
+        // 同一句分段播放时保持岛宽，短句则按字形的实测宽度收拢。
+        let width = if galley.rows.len() > 1 || galley.elided { text_width } else { galley.size().x.ceil() };
         if let Some((index,_))=current.filter(|_|galley.rows.len()>1) {
             let lyrics=self.ly.lyrics.as_ref().unwrap();
             let start=lyrics.lines[index].t;
@@ -2264,6 +2268,7 @@ impl App {
             galley=layout(segment.trim().to_owned());
         }
         self.island_lyric_layout=Some(galley);
+        width
     }
 
     pub(crate) fn effective_minimal(&self)->bool {self.dabai.peek.is_none() && (self.settings.minimal || self.browser_minimal_active || self.dabai.hidden)}
@@ -2295,9 +2300,7 @@ impl App {
             // 左右停靠：竖向胶囊（通知仍是贴边滑出的横向卡片，见上）。
             return self.side_base_size(self.effective_minimal()&&self.notification_bell().is_none());
         }
-        if self.island_lyrics_active() {
-            (self.resident.target.width.max(LYRIC_BAR_W).min(self.resident_limit()),BAR_H+LYRIC_ROW_H)
-        } else if self.effective_minimal()&&self.notification_bell().is_none() {
+        if !self.island_lyrics_active() && self.effective_minimal() && self.notification_bell().is_none() {
             (BAR_W_MIN, BAR_H_MIN)
         } else {
             (self.resident.target.width.min(self.resident_limit()), BAR_H)
@@ -2522,6 +2525,19 @@ impl App {
             self.pinned_displays = displays;
             self.visible_plugin_pins.clear();
         }
+        if self.opts.fetch_lyrics { self.poll_lyrics(); }
+        if self.island_lyrics_active() && layout.x[bar::MUSIC].is_some() {
+            if self.effective_minimal() && !self.open && self.dabai.peek.is_none() {
+                layout.only_music();
+            }
+            let fixed = LYRIC_LEADING + LYRIC_TRAILING;
+            let bare_music = layout.widths[bar::MUSIC];
+            let budget = (self.resident_limit() - layout.width + bare_music - fixed).max(54.0);
+            let text_width = self.update_island_lyric_layout(&ctx, budget);
+            layout.widen(bar::MUSIC, fixed + text_width - bare_music);
+        } else {
+            self.island_lyric_layout = None;
+        }
         if !self.settings.resident_order.is_empty() {
             let order: Vec<_> = self.settings.resident_order.iter().filter_map(|item| match item {
                 bar::ResidentItem::Builtin(slot) => Some(*slot),
@@ -2538,10 +2554,6 @@ impl App {
         }
         let centered=self.notice.is_none() || self.open;
         self.resident.step(layout,dt,ctx.style().animation_time>0.0&&bar::animations_enabled(),centered);
-        if self.opts.fetch_lyrics {
-            self.poll_lyrics();
-        }
-        self.update_island_lyric_layout(&ctx);
 
         // 胶囊皮肤悬浮在屏幕顶边下方。
         let pill = self.settings.island_shape==model::IslandShape::Pill;
@@ -2947,7 +2959,7 @@ impl App {
         }
         let pet_alpha=self.pet_a*(1.0-smoothstep(0.0,0.3,pc));
         if pet_alpha>0.004 && !minimal_pill && self.dabai.peek.is_none() {
-            let y=if self.island_lyrics_active() && self.notice.is_none(){0.0}else{(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0};
+            let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
             let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
             let face_card=base.scaled(cx-origin.x,15.0,fit).shifted(0.0,y);
@@ -3960,28 +3972,44 @@ impl App {
         let fit = self.resident_fit();
         let fitted=base.scaled(local_cx,15.0,lerp(fit,1.0,p));
         let base=&fitted;
-        if self.island_lyrics_active() && self.dabai.peek.is_none() && self.notice.is_none() {
-            let alpha=1.0-smoothstep(0.0,0.32,p);
-            if let Some(galley)=self.island_lyric_layout.clone().filter(|_|alpha>0.003){
-                let lyric=base.faded(alpha);
-                let y=BAR_H+LYRIC_ROW_H/2.0;
-                let width=(self.w.pos/fit.max(0.5)).min(LYRIC_BAR_W);
-                let left=local_cx-width/2.0+14.0;
+        let layout = self.resident.current();
+        let lyric_alpha = if self.island_lyric_layout.is_some() && self.dabai.peek.is_none() && (self.notice.is_none() || self.compact_notices()) {
+            1.0 - smoothstep(0.0, 0.32, p)
+        } else { 0.0 };
+        if lyric_alpha > 0.003 {
+            if let (Some(galley), Some((left, right))) = (&self.island_lyric_layout, layout.music_span()) {
+                let (left, right) = (local_cx + left, local_cx + right);
+                let center_y = BAR_H / 2.0;
+                let lyric = base.clipped(left, 0.0, right - left, BAR_H).faded(lyric_alpha);
                 if let Some((image,texture))=&self.music_artwork {
                     let [w,h]=image.size;
                     let crop=if w>h{egui::vec2(h as f32/w as f32,1.0)}else{egui::vec2(1.0,w as f32/h as f32)};
                     let uv=Rect::from_center_size(Pos2::new(0.5,0.5),crop);
-                    lyric.painter.add(egui::epaint::RectShape::filled(lyric.rect(left,y-7.0,14.0,14.0),3.5*lyric.s,Color32::WHITE).with_texture(texture.id(),uv));
-                }else{paint::note(&lyric,left+7.0,y,11.0,theme::GRAY);}
+                    lyric.painter.add(egui::epaint::RectShape::filled(lyric.rect(left,center_y-8.0,16.0,16.0),4.0*lyric.s,Color32::WHITE).with_texture(texture.id(),uv));
+                } else { paint::note(&lyric,left+8.0,center_y,12.0,theme::GRAY); }
                 let index=self.island_lyric().map_or(0,|(i,_)|i) as f32;
                 let id=egui::Id::new("island-lyric-line");
-                if !self.ly.island_animation_started{
-                    lyric.ui.ctx().animate_value_with_time(id,index,0.0);self.ly.island_animation_started=true;
+                if !self.ly.island_animation_started {
+                    lyric.ui.ctx().animate_value_with_time(id,index,0.0);
+                    self.ly.island_animation_started=true;
                 }
                 let shown=lyric.ui.ctx().animate_value_with_time(id,index,0.18);
-                let pos=lyric.pos(local_cx,y-galley.size().y/2.0+(index-shown).abs().min(1.0)*3.0);
-                lyric.painter.galley(pos,galley,theme::WHITE);
-                paint::playback_bars(&lyric,2.0*local_cx-left-7.0,y,self.t,self.media.playing,theme::GRAY);
+                let text_left = left + LYRIC_LEADING;
+                let text_right = right - LYRIC_TRAILING;
+                if text_right > text_left {
+                    let text = lyric.clipped(text_left, 0.0, text_right - text_left, BAR_H);
+                    let center = egui::vec2((text_left + text_right) / 2.0, center_y + (index-shown).abs().min(1.0)*3.0);
+                    let origin = center - galley.rect.center().to_vec2();
+                    let pos = text.pos(origin.x, origin.y);
+                    if (text.s - 1.0).abs() < 0.001 {
+                        text.painter.galley(pos, galley.clone(), theme::WHITE);
+                    } else {
+                        let mut shape = egui::Shape::galley(Pos2::ZERO, galley.clone(), theme::WHITE);
+                        shape.transform(egui::emath::TSTransform::new(pos.to_vec2(), text.s));
+                        text.painter.add(shape);
+                    }
+                }
+                paint::playback_bars(&lyric,right-7.0,center_y,self.t,self.media.playing,theme::GRAY);
             }
         }
         let m = anim::ease_in_out(smoothstep(0.0, 0.85, p));
@@ -4006,7 +4034,6 @@ impl App {
         let hc = hd + (date_w + 8.0)*fit;
         // 药丸起点布局
         let has_music=self.media.is_music();
-        let layout=self.resident.current();
         let pb=(local_cx+layout.x[bar::BATTERY].unwrap_or(0.0),15.0);
         let pcx=layout.x[bar::CLOCK].map_or(hc,|x|{
             let width=if resident_day.is_some(){layout.widths[bar::CLOCK]}else{
@@ -4070,9 +4097,10 @@ impl App {
             }
         }
         if has_music && (p>0.1 || layout.x[bar::MUSIC].is_some()) {
-            let x=lerp(local_cx+layout.x[bar::MUSIC].unwrap_or(0.0),367.0-self.header_music_shift(),m);
+            let wave = layout.x[bar::MUSIC].unwrap_or(0.0) + layout.widths[bar::MUSIC]/2.0 - 7.0;
+            let x=lerp(local_cx+wave,367.0-self.header_music_shift(),m);
             let y=lerp(15.0,18.0,m);
-            paint::playback_bars(base,x,y,self.t,self.media.playing,theme::WHITE);
+            if lyric_alpha < 0.997 { paint::playback_bars(&base.faded(1.0-lyric_alpha),x,y,self.t,self.media.playing,theme::WHITE); }
             if self.open && reveal>0.6 && base.hit(x-13.0,y-14.0,26.0,28.0,"header-music")
                 .on_hover_text(crate::tr!("返回音乐播放页", "Back to Music"))
                 .on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){self.show_page(0);}

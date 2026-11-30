@@ -17,30 +17,27 @@ impl App {
         if ui.button("添加或移除额度账户…").clicked(){self.open_feature_settings(6);ui.close_menu();}
     }
     pub(crate) fn agent_settings(&mut self,ui:&mut egui::Ui) {
+        if self.desk.connections.is_none(){self.desk.detect_connections();}
+        let connections=self.desk.connections.clone().unwrap_or_default();
         settings_card(ui,|ui|{
             setting_row(ui,"AI 状态感知","在岛上显示会话、待审批操作，让大白的表情随会话变化。",&mut self.settings.dabai.agent);
         });
         settings_label(ui,"会话来源");
         settings_card(ui,|ui|{
             ui.add_enabled_ui(self.settings.dabai.agent,|ui|{
-                for agent in crate::agent_bridge::Agent::ALL{
+                for &(agent,state) in &connections{
                     ui.push_id(agent.name(),|ui|{
                         ui.horizontal(|ui|{
                             let toggle=match agent{crate::agent_bridge::Agent::Claude=>&mut self.settings.dabai.claude,crate::agent_bridge::Agent::Codex=>&mut self.settings.dabai.codex,crate::agent_bridge::Agent::Kimi=>&mut self.settings.dabai.kimi,crate::agent_bridge::Agent::WorkBuddy=>&mut self.settings.dabai.workbuddy,crate::agent_bridge::Agent::Doubao=>&mut self.settings.dabai.doubao};
                             ui.checkbox(toggle,agent.name());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                if agent==crate::agent_bridge::Agent::Doubao{
-                                    if ui.small_button("方舟接入说明").clicked(){self.open_agent_guide();}
-                                }else{
-                                    for (label,on) in [("移除",false),("接入",true)]{if ui.small_button(label).clicked(){
-                                        self.desk.feedback=crate::capsule_desk::configure(agent,on).unwrap_or_else(|e|e);
-                                    }}
-                                }
+                                if ui.small_button(state.action()).clicked(){self.tool_connection_action(agent,state);}
+                                ui.weak(state.label());
                             });
                         });
                     });ui.add_space(4.0);
                 }
-                if !self.desk.feedback.is_empty(){settings_hint(ui,&self.desk.feedback);}
+                if !self.desk.connection_feedback.is_empty(){settings_hint(ui,&self.desk.connection_feedback);}
             });
         });
         settings_label(ui,"岛上显示");

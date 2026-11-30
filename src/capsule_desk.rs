@@ -34,6 +34,8 @@ pub(crate) struct Approval {pub id:u64,pub delivery:Delivery}
 pub(crate) struct Desk {
     pub view:View, pub inbox:VecDeque<Message>, pub sessions:VecDeque<Session>, pub approvals:Vec<Approval>,
     pub selected:Option<u64>, pub source:Option<String>, pub approval:Option<u64>,
+    pub connections: Option<Vec<(Agent, Connection)>>,
+    pub connection_feedback: String,
     pub setup:bool,pub feedback:String,pub overflow:bool,pub message_focus:Option<u64>,
     pub pending:Option<(u64,Instant)>,pub muted:HashSet<String>,
     pub receiver:Option<mpsc::Receiver<Delivery>>, pub activation:Option<mpsc::Receiver<String>>,
@@ -183,6 +185,7 @@ impl Desk {
         }
         self.sessions.push_front(Session{event,seen:Instant::now()}); self.sessions.truncate(128);
         if d.reply.is_some()&&!locked {
+            if self.view==View::Agent {self.setup=false;}
             self.approvals.push(Approval{id,delivery:d});
             if self.approval.is_none(){self.approval=Some(id);}
         }
@@ -217,9 +220,10 @@ impl Desk {
     }
     pub fn height(&self,preview:bool)->f32 {
         match self.view {
-            View::Agent if self.setup=>290.0,
-            View::Agent if !self.approvals.is_empty()=>246.0,
-            View::Agent=> (115.0+36.0*self.sessions.len().max(1) as f32).clamp(155.0,302.0),
+            View::Agent if self.setup=>312.0,
+            View::Agent if !self.approvals.is_empty()=>278.0,
+            View::Agent if self.sessions.is_empty()=>196.0,
+            View::Agent=> (118.0+44.0*self.sessions.len() as f32).clamp(176.0,310.0),
             View::Messages=>if let Some(m)=self.inbox.iter().find(|m|Some(m.id)==self.selected){
                 let lines=if preview {m.lines as f32}else{1.0};
                 (137.0+18.0*lines).clamp(155.0,330.0)
@@ -229,19 +233,110 @@ impl Desk {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Connection { Missing, Available, Configured, Partial, Unreadable, Manual }
+
+impl Connection {
+    pub fn label(self)->&'static str {
+        match self { Self::Missing=>"未发现配置", Self::Available=>"待连接", Self::Configured=>"已配置",
+            Self::Partial=>"待修复", Self::Unreadable=>"配置无法读取", Self::Manual=>"API 接入" }
+    }
+    pub fn connectable(self)->bool { matches!(self,Self::Available|Self::Partial) }
+    pub fn action(self)->&'static str {
+        match self { Self::Missing|Self::Available=>"连接", Self::Partial=>"修复", Self::Configured=>"断开",
+            Self::Unreadable|Self::Manual=>"查看说明" }
+    }
+}
+
+const EVENTS:[&str;7]=["SessionStart","UserPromptSubmit","PreToolUse","PostToolUse","PermissionRequest","Stop","SessionEnd"];
+fn last_event(agent:Agent)->&'static str {if agent==Agent::Codex{"Interrupt"}else{"Notification"}}
+
+fn json_hook_path(agent:Agent,profile:&std::path::Path)->std::path::PathBuf {
+    use std::path::PathBuf;
+    match agent {
+        Agent::Claude=>std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(||profile.join(".claude")).join("settings.json"),
+        Agent::Codex=>std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(||profile.join(".codex")).join("hooks.json"),
+        Agent::WorkBuddy=>profile.join(".codebuddy/settings.json"),
+        Agent::Kimi|Agent::Doubao=>unreachable!(),
+    }
+}
+
+fn handler_matches(h:&serde_json::Value, exe:&str, provider:&str, command:&str)->bool {
+    h["type"]=="command" && (h["command"]==command ||
+        (h["command"]==exe && h["args"]==serde_json::json!(["--agent-hook",provider])))
+}
+
+fn connection(agent:Agent, profile:&std::path::Path, exe:&str)->Connection {
+    use Connection::*;
+    if agent==Agent::Doubao{return Manual;}
+    let command=format!("\"{}\" --agent-hook {}",exe.replace('\\',"/"),agent.key());
+    let files=if agent==Agent::Kimi {crate::agent_sources::kimi_roots(profile).into_iter().map(|d|d.join("config.toml")).collect()}
+        else{vec![json_hook_path(agent,profile)]};
+    let mut matched=0;
+    for file in &files {
+        let meta=match std::fs::metadata(file) {
+            Ok(meta)=>meta, Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{continue;}, Err(_)=>return Unreadable,
+        };
+        if meta.len()>2*1024*1024{return Unreadable;}
+        let Ok(text)=std::fs::read_to_string(file) else{return Unreadable;};
+        let text=text.trim_start_matches('\u{feff}');
+        if agent==Agent::Kimi {
+            match crate::agent_sources::kimi_hook_matches(text,&command) {Some(true)=>{},Some(false)=>return Partial,None=>continue}
+        } else {
+            let Ok(doc)=serde_json::from_str::<serde_json::Value>(text) else{return Unreadable;};
+            if !doc.is_object() || doc.get("hooks").is_some_and(|v|!v.is_object()) {return Unreadable;}
+            let count=EVENTS.into_iter().chain([last_event(agent)]).filter(|&event|{
+                doc["hooks"][event].as_array().into_iter().flatten()
+                   .filter_map(|g|g["hooks"].as_array()).flatten().any(|h|handler_matches(h,exe,agent.key(),&command))
+            }).count();
+            if count==0 {continue;} else if count!=EVENTS.len()+1 {return Partial;}
+        }
+        matched+=1;
+    }
+    if matched==files.len(){Configured} else if matched>0{Partial}
+    else if files.iter().any(|f|f.parent().is_some_and(|d|d.is_dir())){Available}else{Missing}
+}
+
+impl Desk {
+    pub fn detect_connections(&mut self) {
+        let profile=std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+        let exe=std::env::current_exe().ok();
+        self.connections=Some(Agent::ALL.into_iter().map(|agent|{
+            let state=profile.as_deref().zip(exe.as_deref().and_then(|p|p.to_str()))
+                .map_or(Connection::Unreadable,|(p,e)|connection(agent,p,e));
+            (agent,state)
+        }).collect());
+    }
+    pub fn connect_agent(&mut self, agent:Agent, install:bool) {
+        self.connection_feedback=configure(agent,install).unwrap_or_else(|e|format!("{}：{e}",agent.name()));
+        self.detect_connections();
+    }
+    pub fn connect_detected(&mut self, prefs:&crate::dabai::Preferences) {
+        self.detect_connections();
+        let mut configured=Vec::new();let mut failed=Vec::new();
+        for &(agent,state) in self.connections.as_deref().unwrap_or_default() {
+            if state.connectable() && prefs.enabled(agent) {
+                match configure(agent,true) { Ok(_)=>configured.push(agent.name()), Err(e)=>failed.push(format!("{}：{e}",agent.name())) }
+            }
+        }
+        let mut parts=Vec::new();
+        if !configured.is_empty(){parts.push(format!("已配置 {}。",configured.join("、")));}
+        if configured.contains(&Agent::Codex.name()){parts.push("在 Codex「设置 → Hooks」或 /hooks 确认，然后新开会话。".into());}
+        else if !configured.is_empty(){parts.push("新开会话后即可在岛上查看。".into());}
+        parts.extend(failed);
+        self.connection_feedback=if parts.is_empty(){"检测完成，当前没有需要连接的工具。".into()}else{parts.join(" ")};
+        self.detect_connections();
+    }
+}
+
 pub(crate) fn configure(agent:Agent,install:bool)->Result<String,String>{
     let exe=std::env::current_exe().map_err(|e|e.to_string())?;
     let profile=std::env::var_os("USERPROFILE").ok_or("找不到用户配置目录")?;
     if agent==Agent::Kimi{return crate::agent_sources::kimi(std::path::Path::new(&profile),&exe,install);}
     if agent==Agent::Doubao{return Ok("在方舟 Responses 调用方转发生命周期事件，接入示例见「会话与消息.md」。".into());}
-    let (root,file)=match agent{
-        Agent::WorkBuddy=>(std::path::Path::new(&profile).join(".codebuddy"),"settings.json"),
-        Agent::Kimi|Agent::Doubao=>unreachable!(),
-        Agent::Claude=>(std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from).unwrap_or_else(||std::path::Path::new(&profile).join(".claude")),"settings.json"),
-        Agent::Codex=>(std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(||std::path::Path::new(&profile).join(".codex")),"hooks.json"),
-    };
-    std::fs::create_dir_all(&root).map_err(|e|e.to_string())?;
-    let path=root.join(file);
+    let path=json_hook_path(agent,std::path::Path::new(&profile));
+    if !install && !path.exists() {return Ok("已断开".into());}
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e|e.to_string())?;
     let old=match std::fs::read(&path){Ok(b)=>Some(b),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.to_string())};
     let mut doc:serde_json::Value=match &old{Some(b)=>serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(b)).map_err(|_|"原有配置无法解析，已保留原文件")?,None=>serde_json::json!({})};
     let obj=doc.as_object_mut().ok_or("原有配置格式不兼容")?;
@@ -251,15 +346,15 @@ pub(crate) fn configure(agent:Agent,install:bool)->Result<String,String>{
     // Codex accepts a command string on Windows. Avoid shell expansion in unusual install paths.
     if exe.contains(['%','!','"','\n','\r','$','`']) {return Err("请将程序移至路径只含常规字符的目录再接入".into());}
     let command=format!("\"{}\" --agent-hook {provider}",exe.replace('\\',"/"));
-    let common=["SessionStart","UserPromptSubmit","PreToolUse","PostToolUse","PermissionRequest","Stop","SessionEnd"];
-    let extra=if agent!=Agent::Codex{"Notification"}else{"Interrupt"};
-    for event in common.into_iter().chain([extra]){
+    for event in EVENTS.into_iter().chain([last_event(agent)]){
         if !install&&!hooks.contains_key(event){continue;}
         let groups=hooks.entry(event).or_insert_with(||serde_json::json!([])).as_array_mut().ok_or("原有事件配置格式不兼容")?;
-        for group in groups.iter_mut(){
-            if let Some(handlers)=group.get_mut("hooks").and_then(|v|v.as_array_mut()){handlers.retain(|h|!((h["command"]==command)||(h["command"]==exe&&h["args"]==serde_json::json!(["--agent-hook",provider]))));}
-        }
-        groups.retain(|g|!g["hooks"].as_array().is_some_and(|arr|arr.is_empty()));
+        groups.retain_mut(|group|{
+            let Some(handlers)=group.get_mut("hooks").and_then(|v|v.as_array_mut()) else{return true;};
+            let before=handlers.len();
+            handlers.retain(|h|!handler_matches(h,exe,provider,&command));
+            before==0 || !handlers.is_empty()
+        });
         if install{
             let timeout=if event=="PermissionRequest"{65}else{3};
             let h=if agent==Agent::Claude{serde_json::json!({"type":"command","command":exe,"args":["--agent-hook",provider],"timeout":timeout})}
@@ -271,6 +366,11 @@ pub(crate) fn configure(agent:Agent,install:bool)->Result<String,String>{
     }
     if std::fs::read(&path).ok()!=old{return Err("配置刚被其他程序修改，请重试".into());}
     let mut data=serde_json::to_vec_pretty(&doc).map_err(|e|e.to_string())?;data.push(b'\n');
-    crate::model::atomic_write(&path,&data).map_err(|e|e.to_string())?;
-    Ok(if install{"接入已写入。重开工具，在 /hooks 中确认。"}else{"已移除此版本的接入。重开工具后生效。"}.into())
+    if old.as_deref().is_some_and(|bytes|bytes.starts_with(&[0xef,0xbb,0xbf])){data.splice(..0,[0xef,0xbb,0xbf]);}
+    if old.as_deref()!=Some(data.as_slice()){crate::model::atomic_write(&path,&data).map_err(|e|e.to_string())?;}
+    Ok(if !install {format!("已断开 {}。",agent.name())} else {match agent {
+        Agent::Codex=>"Codex 已配置。在 Codex 的「设置 → Hooks」或 /hooks 确认，然后新开会话。".into(),
+        Agent::Claude=>"Claude Code 已配置。新开会话，在工具提示时确认 Hook。".into(),
+        _=>format!("{} 已配置。新开会话后即可查看状态。",agent.name()),
+    }})
 }

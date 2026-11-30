@@ -40,10 +40,21 @@ fn kimi_config(old:&str,command:&str,install:bool)->Result<String,String>{
     }
     Ok(output)
 }
-pub(crate) fn kimi(profile:&Path,exe:&Path,install:bool)->Result<String,String>{
+pub(crate) fn kimi_hook_matches(text:&str,command:&str)->Option<bool> {
+    let Some((_,rest))=text.split_once(BEGIN) else{return text.contains(END).then_some(false);};
+    let Some((block,_))=rest.split_once(END) else{return Some(false);};
+    let expected=kimi_config("",command,true).ok()?;
+    let owned=expected.strip_prefix(BEGIN)?.trim().strip_suffix(END)?.trim();
+    Some(block.trim().lines().map(str::trim).eq(owned.lines().map(str::trim)))
+}
+pub(crate) fn kimi_roots(profile:&Path)->Vec<PathBuf>{
     let mut roots=vec![profile.join(".kimi-code"),profile.join(".kimi")];
     let known:Vec<PathBuf>=roots.iter().filter(|p|p.join("config.toml").is_file()).cloned().collect();
     if !known.is_empty(){roots=known;}else{roots.truncate(1);}
+    roots
+}
+pub(crate) fn kimi(profile:&Path,exe:&Path,install:bool)->Result<String,String>{
+    let roots=kimi_roots(profile);
     let path=exe.to_string_lossy().replace('\\',"/");
     if path.contains(['"','%','!','$','\n','\r','\u{60}']){return Err("请将程序放在常规路径后接入".into());}
     let command=format!("\"{path}\" --agent-hook kimi");
@@ -67,6 +78,8 @@ pub(crate) fn kimi(profile:&Path,exe:&Path,install:bool)->Result<String,String>{
 fn capsule_desk_kimi_config_and_ark_lifecycle(){
     let old="model = \"kimi\"\n[[hooks]]\nevent = \"Stop\"\ncommand = \"other\"\n";
     let once=kimi_config(old,"island --agent-hook kimi",true).unwrap();
+    assert_eq!(kimi_hook_matches(&once,"island --agent-hook kimi"),Some(true));
+    assert_eq!(kimi_hook_matches(&once.replace("PermissionResult","Stop"),"island --agent-hook kimi"),Some(false));
     assert_eq!(kimi_config(&once,"island --agent-hook kimi",true).unwrap(),once);
     assert_eq!(kimi_config(&once,"island --agent-hook kimi",false).unwrap(),old);
     assert_eq!(ark_event(&serde_json::json!({"type":"response.completed","response":{"id":"resp_123","model":"doubao"}})).unwrap().stage,Stage::Complete);

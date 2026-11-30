@@ -125,6 +125,27 @@ impl Layout {
         for value in x.iter_mut().flatten() {*value-=width/2.0;}
         Self {width:width.max(96.0),x,widths,quotas}
     }
+    pub fn only_music(&mut self) {
+        self.x.fill(None);
+        self.x[MUSIC] = Some(0.0);
+        self.width = self.widths[MUSIC] + 32.0;
+    }
+
+    /// 弹簧换位时让相邻常驻项先让开，再显示新露出的歌词。
+    pub fn music_span(&self) -> Option<(f32, f32)> {
+        let center = self.x[MUSIC]?;
+        let half = self.widths[MUSIC] / 2.0;
+        let (mut left, mut right) = (center - half, center + half);
+        for (slot, other) in self.x.iter().enumerate() {
+            if slot == MUSIC { continue; }
+            if let Some(x) = *other {
+                if x < center { left = left.max(x + self.widths[slot]/2.0 + 4.0); }
+                else { right = right.min(x - self.widths[slot]/2.0 - 4.0); }
+            }
+        }
+        (right > left).then_some((left, right))
+    }
+
     pub fn add_performance(&mut self,width:f32) {
         let extra=width+12.0;
         for x in self.x.iter_mut().flatten() {*x-=extra/2.0;}

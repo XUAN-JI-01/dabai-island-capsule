@@ -64,5 +64,11 @@ fn material(input: MaterialIn) -> vec4<f32> {
     let shadow_lip=exp(-pow((depth/scale-2.5)/1.35,2.0));
     color*=1.0-shadow_lip*(0.065+light_surface*(0.075+0.14*(1.0-light)));
     color=mix(color,vec3<f32>(0.98,0.99,1.0),reflection*(1.0-0.20*light_surface));
-    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * coverage, coverage);
+    // The live capture contains the real desktop pixels. In screenshot-visible
+    // mode the wallpaper cannot stand in for another window: composite a thin
+    // tinted surface over the window and give the optical rim a higher opacity.
+    let tint = mix(0.27, 0.40, frame.shape.y);
+    let film = min(0.92, tint + 0.15 * bevel + 0.49 * lip + 0.10 * light * soft_edge);
+    let alpha = coverage * select(1.0, film, param(0u) > 0.5);
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
 }

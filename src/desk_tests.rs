@@ -53,6 +53,63 @@ fn capsule_desk_config_merges_existing_hooks_and_removes_only_its_handlers(){
         if let Some(old)=previous{std::env::set_var(key,old);}else{std::env::remove_var(key);}
     }
 }
+#[test]
+fn capsule_desk_one_click_connections_show_actual_first_session(){
+    use crate::capsule_desk::Connection;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let profile=std::env::temp_dir().join(format!("dabai-connect-{}-{}",std::process::id(),rand_id()));
+    let claude=profile.join(".claude");
+    let codex=profile.join(".codex");
+    for dir in [&claude,&codex]{std::fs::create_dir_all(dir).unwrap();}
+    std::fs::write(claude.join("settings.json"),b"{\"theme\":\"dark\"}").unwrap();
+    struct Restore(Vec<(&'static str,Option<std::ffi::OsString>)>);
+    impl Drop for Restore{
+        fn drop(&mut self){for (key,previous) in self.0.drain(..){match previous{
+            Some(value)=>std::env::set_var(key,value),None=>std::env::remove_var(key)
+        }}}
+    }
+    let mut restore=Restore(Vec::new());
+    for (key,path) in [("USERPROFILE",&profile),("CLAUDE_CONFIG_DIR",&claude),("CODEX_HOME",&codex)]{
+        restore.0.push((key,std::env::var_os(key)));std::env::set_var(key,path);
+    }
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
+    h.app.dabai.foreground=Some(crate::dabai::Tab::Agent);
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    capture(&mut h,&mut raster,"agent-start.png");
+    assert!(!codex.join("hooks.json").exists());
+    h.click_text("连接已检测工具");
+    for agent in [Agent::Claude,Agent::Codex]{
+        assert!(h.app.desk.connections.as_ref().unwrap().contains(&(agent,Connection::Configured)));
+    }
+    assert!(h.app.desk.connection_feedback.contains("/hooks"));
+    assert!(!profile.join(".codebuddy").exists()&&!profile.join(".kimi-code").exists());
+    let labels=|h:&H|h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_owned()),_=>None}).collect::<Vec<_>>();
+    capture(&mut h,&mut raster,"agent-waiting.png");assert!(labels(&h).iter().any(|s|s=="等待新会话"));
+    h.app.desk.receive(event(Agent::Claude,"real-hook",Stage::Running,"检查音乐界面").0,false);
+    capture(&mut h,&mut raster,"agent-connected.png");h.click_text("接入工具");
+    capture(&mut h,&mut raster,"agent-connections.png");
+    assert!(h.app.desk.setup);
+    for expected in ["已收到会话","已配置 · 等待会话","未发现配置","API 接入"]{
+        assert!(labels(&h).iter().any(|label|label==expected),"{expected}");
+    }
+    h.click_text("断开");
+    assert!(h.app.desk.connections.as_ref().unwrap().contains(&(Agent::Claude,Connection::Available)));
+    let persisted:serde_json::Value=serde_json::from_slice(&std::fs::read(claude.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(persisted["theme"],"dark");
+    capture(&mut h,&mut raster,"agent-disconnected.png");
+    h.click_text("返回会话");assert!(!h.app.desk.setup);
+    let file=codex.join("hooks.json");
+    let mut doc:serde_json::Value=serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    doc["hooks"].as_object_mut().unwrap().remove("Stop");
+    std::fs::write(&file,serde_json::to_vec(&doc).unwrap()).unwrap();
+    h.app.desk.detect_connections();assert!(h.app.desk.connections.as_ref().unwrap().contains(&(Agent::Codex,Connection::Partial)));
+    std::fs::write(&file,b"invalid-json").unwrap();
+    h.app.desk.connect_detected(&h.app.settings.dabai);
+    assert!(h.app.desk.connections.as_ref().unwrap().contains(&(Agent::Codex,Connection::Unreadable)));
+    assert_eq!(std::fs::read(&file).unwrap(),b"invalid-json");
+}
 fn capture(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str){
     let width=WIN_W as usize;let height=WIN_H as usize;
     let mut final_shape=None;

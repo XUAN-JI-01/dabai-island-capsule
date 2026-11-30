@@ -2314,7 +2314,7 @@ impl App {
                                     self.settings.glass_blur = choice == Skin::GlassDark;
                                 }
                             }
-                            settings_hint(ui, self.settings.skin.description());
+                            settings_hint(ui, &format!("{} · {}", self.settings.skin.label(), self.settings.skin.description()));
                             if ui.data(|data| data.get_temp::<bool>(confirmation).unwrap_or(false)) {
                                 let mut dismiss = false;
                                 let modal = egui::Modal::new(confirmation.with("dialog"))
@@ -2322,8 +2322,8 @@ impl App {
                                         ui.set_width(320.0);
                                         dismiss = settings_modal_title(ui, crate::tr!("启用液态玻璃？", "Enable Liquid Glass?"));
                                         settings_hint(ui, crate::tr!(
-                                            "胶囊会在本机取样身后的桌面来绘制折射。切换主题时会重新打开胶囊。",
-                                            "The capsule samples the desktop behind it locally to draw refraction. It reopens when the rendering mode changes."
+                                            "胶囊会自动重新打开。允许截图时，桌面窗口会透过玻璃；开启截图隐藏时，会使用本机桌面画面绘制折射。",
+                                            "The capsule reopens automatically. With captures enabled, windows show through the glass. With capture exclusion enabled, the capsule refracts the live desktop."
                                         ));
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
@@ -2438,7 +2438,7 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                             settings_label(ui,crate::tr!("歌词", "Lyrics"));
                             settings_card(ui,|ui|{
-                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("播放时收起的岛显示当前句，其他常驻图标暂时隐藏；无同步歌词时显示封面和歌名", "Show the current lyric while collapsed, or show artwork and the track title when synced lyrics are unavailable."),&mut self.settings.island_lyrics);
+                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("歌词与常驻图标在同一行，胶囊随句长伸缩。无同步歌词时显示封面和歌名。", "Show lyrics alongside status icons and resize the capsule to fit. When synced lyrics are unavailable, show the artwork and track title."),&mut self.settings.island_lyrics);
                                 ui.separator();
                                 setting_row(ui,crate::tr!("展开时显示歌词", "Lyrics in Expanded View"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
                                 self.show_lyrics=self.settings.lyrics_enabled;

@@ -2440,7 +2440,8 @@ fn failed_lyrics_can_be_retried_from_the_music_page(){
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),duration:120.0,..Default::default()};
     h.app.ly.key="Track|Artist|120".into();
     h.app.ly.error=Some(crate::lyrics::FetchError::Unavailable("HTTP 502".into()));
-    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    h.hover(H::local(180.0,42.0),1.0);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="暂未获取歌词，请重试")),"展开内应保留歌词错误提示");
     h.click(H::local(310.0,68.0));
     assert!(h.app.ly.key.is_empty(),"点击错误提示后应允许重新请求当前歌曲");
@@ -2471,7 +2472,8 @@ fn music_lyrics_show_in_a_separate_right_column() {
     let mut h=H::new();
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:7.0,duration:120.0,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:01]上一句\n[00:05]当前歌词\n[00:10]下一句"));
-    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    h.hover(H::local(180.0,42.0),1.0);
     let current=h.shapes.iter().find_map(|shape|match &shape.shape {
         egui::Shape::Text(text) if text.galley.text()=="当前歌词"=>Some(text.pos),_=>None,
     }).expect("展开页应显示同步歌词");
@@ -2480,7 +2482,7 @@ fn music_lyrics_show_in_a_separate_right_column() {
         egui::Shape::Text(text) if text.galley.text()=="Track"=>Some(text.pos),_=>None,
     }).unwrap();
     assert!(title.x<H::local(233.0,0.0).x);
-    h.click(H::local(74.0,118.0));
+    h.click_text("词");
     assert!(!h.app.show_lyrics);
     h.frame(vec![]);
     assert!(!h.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()=="当前歌词")));
@@ -2612,7 +2614,7 @@ fn music_lyrics_island_toggle_is_independent_and_persistent() {
     h.hover(Pos2::new(WIN_W-2.0,WIN_H-2.0),1.0);
     assert!(!h.app.open);
     assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("当前歌词"));
-    assert!(h.app.current_width()+2.0>=crate::app::LYRIC_BAR_W.min(h.app.resident_limit()));
+    assert!(h.app.current_width() > crate::app::BAR_W_MIN && h.app.current_width() <= h.app.resident_limit()+1.0);
 }
 
 #[test]
@@ -2727,12 +2729,14 @@ fn expanded_and_segmented_lyrics_share_the_early_display_time(){
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     let next=h.shapes.iter().find_map(|shape|match &shape.shape{egui::Shape::Text(text)if text.galley.text()=="下一句"=>Some(text),_=>None}).unwrap();
     assert_eq!(next.galley.job.sections[0].format.font_id.size,12.0,"展开歌词也应在开唱前高亮下一句");
-    h.hover(Pos2::new(WIN_W/2.0,PH+30.0),1.0);
-    let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光";
+    h.hover(Pos2::new(WIN_W-2.0,WIN_H-2.0),5.0);
+    assert!(!h.app.open);
+    let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光。清晨穿过街角，夜色落入窗前，沿途的风景仍在眼前。";
     h.media.position=6.0;h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
     for _ in 0..60{h.frame(vec![]);}
     let shown=|h:&H|h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if line.contains(t.galley.text())&&!t.galley.text().is_empty()=>Some(t.galley.text().to_owned()),_=>None}).unwrap();
     let first=shown(&h);
+    assert!(first.chars().count()<line.chars().count(),"样例必须触发单行分段");
     let boundary=5.0+10.0*first.chars().count()as f64/line.chars().count()as f64;
     h.media.position=boundary-0.2;for _ in 0..30{h.frame(vec![]);}
     assert_ne!(shown(&h),first,"长句的后半段也应使用相同的提前量");
@@ -2755,10 +2759,11 @@ fn lyric_short_gap_and_line_switch_keep_text_visible(){
 }
 
 #[test]
-fn island_lyrics_center_segments_in_a_fixed_height(){
+fn island_lyrics_share_the_resident_row_and_grow_with_the_line(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_lyrics=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:7.0,duration:120.0,playing:true,..Default::default()};
+    let mut widths = Vec::new();
     for line in ["晚风","愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光","晚风"] {
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
         for _ in 0..90 {
@@ -2767,22 +2772,23 @@ fn island_lyrics_center_segments_in_a_fixed_height(){
         let text=h.shapes.iter().find_map(|shape|match &shape.shape {
             egui::Shape::Text(text) if !text.galley.text().is_empty() && line.contains(text.galley.text())=>Some(text),_=>None,
         }).expect("岛上应显示当前歌词的一段");
-        let center=text.pos.x+text.galley.rect.center().x;
-        assert!((center-WIN_W/2.0).abs()<1.5,"歌词应在独立行居中");
+        widths.push(h.app.current_width());
         let clock=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()=="09:41"=>Some(t.visual_bounding_rect()),_=>None}).unwrap();
-        assert!(clock.bottom()<text.visual_bounding_rect().top(),"常驻时钟与歌词应占用不重叠的行");
+        let bounds=text.visual_bounding_rect();
+        assert!((clock.center().y-bounds.center().y).abs()<5.0 && clock.right()+4.0<bounds.left(),"时钟和歌词应在同一行并留有间距");
         assert!(!text.galley.elided,"显示段应完整显示");
         assert_eq!(text.galley.rows.len(),1,"每次只显示一段歌词");
-        assert!((h.hit.height()-(crate::app::BAR_H+crate::app::LYRIC_ROW_H+4.0)).abs()<0.1,"岛应保持双行高度");
-        assert!(text.visual_bounding_rect().bottom()<=h.hit.bottom(),"文字应完整显示在岛内");
+        assert!((h.hit.height()-(crate::app::BAR_H+4.0)).abs()<0.1,"岛应保持单行高度");
+        assert!(h.hit.contains_rect(bounds),"文字应完整显示在岛内");
     }
+    assert!(widths[1] > widths[0]+80.0 && (widths[2]-widths[0]).abs()<1.0,"胶囊应随句长伸缩");
 }
 
 #[test]
 fn island_lyric_segments_follow_playback_pause_and_seek(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_lyrics=true;
-    let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光";
+    let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光。清晨穿过街角，夜色落入窗前，沿途的风景仍在眼前。";
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:6.0,duration:120.0,playing:true,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
     let shown=|h:&H|h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t)=>Some(t.galley.text().to_owned()),_=>None}).unwrap();
@@ -2818,7 +2824,7 @@ fn island_lyrics_keep_title_fallback_and_intro_and_gaps(){
         if let Some(error)=&h.app.ly.error {
             assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==error.label())),"歌词错误提示只应在展开内显示");
         }
-        assert!((h.app.current_width()-crate::app::LYRIC_BAR_W).abs()<2.0,"状态 {state} 应保持音乐信息岛宽度");
+        assert!(h.app.current_width() <= h.app.resident_limit()+1.0 && h.app.current_width() > crate::app::BAR_W_MIN,"状态 {state}");
         assert!(h.region.height()>30.0);
         if state>=2 {
             assert!(h.app.compact_notices(),"歌名兜底仍属于岛上歌词模式");
@@ -2887,12 +2893,18 @@ fn island_lyrics_layout_gallery(){
             else {egui::Color32::from_rgb(68+y as u8,114+y as u8,151+y as u8/2)};
     }}
     let cover=std::sync::Arc::new(cover);
-    for name in ["lyrics","loading","missing","no-cover","long-title","paused","intro","gap","idle"] {
+    for name in ["short-line","long-line","lyrics","loading","missing","no-cover","long-title","paused","intro","gap","idle"] {
         let mut h=H::new();h.app.settings.island_lyrics=true;
+        if name.ends_with("-line") {
+            h.app.settings.island_shape=crate::model::IslandShape::Pill;
+            h.app.settings.skin=crate::model::Skin::Classic;
+        }
         h.media=crate::smtc::NowPlaying{title:"晚风与星光".into(),artist:"示例歌手".into(),position:7.0,duration:120.0,playing:name!="paused",artwork:Some(cover.clone()),..Default::default()};
         if name=="long-title" {h.media.title="愿每一个认真生活的人都能在平凡的日子里找到属于自己的光（钢琴独奏版）".into();}
         h.app.ly.key=format!("{}|{}|120",h.media.title,h.media.artist);
         match name {
+            "short-line"=>h.app.set_lyrics("晚风与星光","示例歌手",120.0,crate::lyrics::parse_lrc("[00:05]晚风初起")),
+            "long-line"=>h.app.set_lyrics("晚风与星光","示例歌手",120.0,crate::lyrics::parse_lrc("[00:05]风穿过窗前的树影，远处的灯一盏一盏亮起")),
             "lyrics"|"paused"=>h.app.set_lyrics("晚风与星光","示例歌手",120.0,crate::lyrics::parse_lrc("[00:05]愿你在平凡的日子里，找到自己的光")),
             "loading"=>h.app.ly.loading=true,
             "intro"=>h.app.set_lyrics("晚风与星光","示例歌手",120.0,crate::lyrics::parse_lrc("[00:20]晚风")),
@@ -2916,7 +2928,7 @@ fn island_lyrics_layout_gallery(){
                 raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
                 let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
                 let image=image::RgbaImage::from_raw(1280,540,rgba).unwrap();
-                image::imageops::crop_imm(&image,220,0,840,110).to_image().save(dest.join(format!("{name}.png"))).unwrap();
+                image::imageops::crop_imm(&image,0,0,1280,110).to_image().save(dest.join(format!("{name}.png"))).unwrap();
             }
             raster.free_textures(&output.textures_delta);
         }
@@ -4878,13 +4890,15 @@ fn mascot_and_album_share_the_single_line_lyric_island(){
         artwork:Some(std::sync::Arc::new(egui::ColorImage::new([32,32],egui::Color32::from_rgb(70,120,220)))),..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:05]晚风吹过了山岗\n[00:15]下一句"));
     for _ in 0..120 {h.frame(vec![]);}
-    assert!((h.app.current_width()-348.0).abs()<0.1,"专辑、大白的岛-灵动胶囊与原有歌词宽度一起保留");
     let texture=h.app.music_artwork.as_ref().unwrap().1.id();
-    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b|b.fill_texture_id==texture))),"专辑封面不能被大白的岛-灵动胶囊替代");
+    let cover=h.shapes.iter().find_map(|s|match &s.shape {
+        egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b|b.fill_texture_id==texture)=>Some(r.rect), _=>None,
+    }).expect("显示专辑封面");
     let text=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()=="晚风吹过了山岗"=>Some(t),_=>None}).unwrap();
     assert_eq!(text.galley.rows.len(),1,"保留单行歌词");
-    assert!((text.pos.x+text.galley.rect.center().x-WIN_W/2.0-24.0).abs()<1.5,"歌词在封面和大白的岛-灵动胶囊右侧居中");
-    assert!(h.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Path(p) if p.points.len()==13 && (2.79..=3.61).contains(&p.stroke.width))).count()>=2);
+    let bounds=text.visual_bounding_rect();
+    assert!(cover.right()+3.0<bounds.left() && (cover.center().y-bounds.center().y).abs()<4.0);
+    assert!(h.app.resident.current().x[crate::bar_layout::PET].is_some() && h.hit.contains_rect(bounds));
 }
 
 #[test]
@@ -5436,13 +5450,13 @@ fn starting_timer_keeps_lyrics_album_and_mascot_with_a_compact_countdown(){
             h.frame(vec![]);
             assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("晚风吹过了山岗"),"计时不能关闭岛上歌词");
             assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="晚风吹过了山岗" && t.galley.rows.len()==1)));
-            assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="09:41")));
+            assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="09:41")));
         }
         let texture=h.app.music_artwork.as_ref().unwrap().1.id();
         assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b|b.fill_texture_id==texture))));
         let secs=h.app.pomo.remaining.ceil() as u32;let countdown=format!("{:02}:{:02}",secs/60,secs%60);
         assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==countdown)),"歌词模式中也应显示计时");
-        assert!(h.app.current_width()<=PW+0.1);assert!((h.hit.height()-34.0).abs()<0.1);
+        assert!(h.app.current_width()<=h.app.resident_limit()+0.1);assert!((h.hit.height()-34.0).abs()<0.1);
     }
     h.app.pomo.running=false;for _ in 0..90 {h.frame(vec![]);}
     assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("晚风吹过了山岗"));
@@ -5469,7 +5483,7 @@ fn timer_keeps_the_existing_lyric_segments_and_content_bounds(){
             let timer=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()==countdown=>Some(t.visual_bounding_rect()),_=>None}).unwrap();
             assert!(bounds.right()+20.0<timer.left(),"歌词与倒计时之间应留出波形和图标的位置");
             assert!(timer.right()<h.hit.right() && bounds.top()>=h.hit.top() && bounds.bottom()<h.hit.bottom());
-            assert!((h.app.current_width()-if pet{418.0}else{370.0}).abs()<0.1);
+            assert!(h.app.current_width()<=h.app.resident_limit()+0.1 && (timer.center().y-bounds.center().y).abs()<5.0);
         }
     }
 }
@@ -5811,30 +5825,18 @@ fn lyric_app_notification_respects_preview_and_restores_current_lyrics(){
         h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,position:7.0,duration:120.0,..Default::default()};
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:00]首句歌词\n[00:20]后续歌词"));
         for _ in 0..60{h.frame(vec![]);}
-        h.app.receive_notification("测试消息".into(),"notice.test".into(),"下午一起开会".into());
-        h.frame(vec![]);let at=h.app.notice.as_ref().unwrap().at;
-        let mut slopes=Vec::new();
-        for elapsed in [0.35,0.60,1.0]{
-            h.t=at+elapsed;h.frame(vec![]);
-            let slope=h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Path(p)if p.points.len()==17=>Some(p.points[13].y-p.points[16].y),_=>None}).expect("应绘制通知铃铛");
-            slopes.push(slope);
-        }
-        assert!(slopes[0]*slopes[1]<0.0,"铃铛应向左右两个方向摆动");assert!(slopes[2].abs()<0.01,"摆动结束后应回正");
-        for _ in 0..60{h.frame(vec![]);}
-        let visible=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label&&t.opacity_factor>0.9&&s.clip_rect.contains_rect(t.visual_bounding_rect())));
+        h.app.notification_apps.items.push(("notice.test".into(),"测试消息".into(),true));
+        h.app.receive_notification("测试消息".into(),"notice.test".into(),"小满\n下午一起开会".into());
+        for _ in 0..60 { h.frame(vec![]); }
+        let visible=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(label)));
+        let (_,until)=h.app.dabai.peek.expect("消息预览应优先于歌词");
+        assert!(visible(&h,if preview{"下午一起开会"}else{"你收到了一条新消息"}));
+        assert!(!visible(&h,"首句歌词") && !h.app.open);
         assert_eq!(visible(&h,"下午一起开会"),preview);
-        assert_eq!(visible(&h,"首句歌词"),!preview);
-        assert_eq!(h.app.compact_notices(),!preview);
-        assert!(h.region.height()<70.0,"通知应留在岛内，不能自动弹出下方卡片");
-        assert!(!h.app.open);
-        if !preview {assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c)if c.fill==egui::Color32::from_rgb(255,72,72))),"通知铃铛应有红点");}
-        let active=h.app.notice.as_ref().unwrap();h.t=active.at+active.duration-0.1;h.media.position=25.0;
-        h.frame(vec![]);assert!(h.app.notice.is_some());
-        for _ in 0..90{
-            h.frame(vec![]);
-            if h.app.notice.is_none(){assert!(!visible(&h,"Track")&&!visible(&h,"Artist"),"恢复歌词不能闪出播放器");}
-        }
-        assert!(h.app.notice.is_none());assert!(!visible(&h,"下午一起开会"));assert!(visible(&h,"后续歌词"));
+        h.media.position=25.0; h.t=until+0.1;
+        for _ in 0..90 { h.frame(vec![]); }
+        assert!(h.app.dabai.peek.is_none() && visible(&h,"后续歌词"));
+        assert!(!visible(&h,"下午一起开会") && (h.hit.height()-(crate::app::BAR_H+4.0)).abs()<0.2);
     }
 }
 
@@ -5926,13 +5928,15 @@ fn lyric_caps_lock_notice_keeps_one_glass_outline(){
         h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,position:7.0,duration:120.0,..Default::default()};
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:00]晚风吹过了山岗"));
         let mut raster=crate::preview_raster::Raster::new((crate::app::CANVAS_W*ppp) as usize,(WIN_H*ppp) as usize);
+        let mut resting_height=0.0;
         for frame in 0..360{
             h.t=frame as f64/60.0;
             if frame==60{h.app.alert("大写锁定","已开启",5,false);}if frame==105{h.app.alert("大写锁定","已关闭",5,false);}
             let env=Env{t:h.t,clock:"09:41:00".into(),media:h.media.clone(),backdrop:Some([0.94,0.95,0.97]),glass_blur:true,..Default::default()};
             let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(crate::app::CANVAS_W,WIN_H))),time:Some(h.t),viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(ppp),..Default::default()})).collect(),..Default::default()};
             let mut glass=None;
-            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{glass=h.app.frame(ui,Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H)),&env).glass;});});
+            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{let out=h.app.frame(ui,Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H)),&env); h.hit=out.hit; glass=out.glass;});});
+            if frame==59 { resting_height=h.hit.height(); }
             let contours=glass.unwrap();
             assert_eq!(contours.len(),1,"{skin:?} {shape:?} 倍率 {ppp} 第 {frame} 帧：提示与原岛应共用外轮廓，避免拼接处出现内圈");
             if shape==crate::model::IslandShape::Pill{
@@ -5947,7 +5951,7 @@ fn lyric_caps_lock_notice_keeps_one_glass_outline(){
             }}}
             raster.free_textures(&output.textures_delta);
         }
-        assert!(h.app.notice.is_none());assert!((h.app.current_width()-crate::app::LYRIC_BAR_W).abs()<1.0,"提示结束后应恢复原有宽度");
+        assert!(h.app.notice.is_none());assert!(resting_height>0.0 && (h.hit.height()-resting_height).abs()<0.5,"{skin:?} {shape:?} {ppp}: {resting_height} -> {}",h.hit.height());
     }}}
 }
 
@@ -6035,7 +6039,8 @@ fn an_open_page_and_lyrics_can_coexist_with_notifications_and_the_bell(){
     for _ in 0..90{h.frame(vec![]);}
     h.app.notification_apps.items.push(("mail.test".into(),"邮件".into(),true));h.app.settings.read_notifications=true;h.app.receive_notification("邮件".into(),"mail.test".into(),"收到新邮件".into());h.frame(vec![]);
     assert!(h.app.island_lyric().is_some(),"通知铃铛不能关闭岛上歌词");
-    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);h.hover(H::local(300.0,60.0),0.5);assert!(h.app.open);
+    let (_,until)=h.app.dabai.peek.expect("新消息应先展示"); h.t=until+0.1; h.frame(vec![]);
+    h.app.show_page(crate::app::MUSIC_PAGE); h.hover(H::local(300.0,60.0),0.5); assert!(h.app.open);
     h.app.alert("键盘输入语言","中文",5,false);for _ in 0..60{h.frame(vec![]);}
     assert!(h.app.open);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="Track")),"展开页面保留歌曲信息");
@@ -7722,7 +7727,7 @@ fn calendar_notice_overrides_island_lyrics_and_restores_the_current_line(){
         if h.app.notice.is_none(){assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Track" || t.galley.text()=="Artist")),"恢复歌词时不能闪出展开的播放器");}
     }
     assert!(h.app.notice.is_none() && h.app.settings.island_lyrics && h.app.compact_notices());
-    assert!((h.hit.height()-(crate::app::BAR_H+crate::app::LYRIC_ROW_H+4.0)).abs()<0.2,"提醒结束后应恢复双行高度");
+    assert!((h.hit.height()-(crate::app::BAR_H+4.0)).abs()<0.2,"提醒结束后应恢复单行高度");
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="后续歌词")),"应恢复当前进度的歌词");
 }
 
