@@ -2,6 +2,20 @@ use crate::{app::App,dabai::Tab,extras::{setting_row,settings_card,settings_hint
 use eframe::egui;
 
 impl App {
+    pub(crate) fn agent_quota_controls(&mut self,ui:&mut egui::Ui) {
+        let mut rows:Vec<_>=self.quota.config.accounts.iter().filter(|a|a.enabled).map(|a|(a.id.clone(),if a.alias.is_empty(){a.provider.name().to_owned()}else{a.alias.clone()})).collect();
+        if self.settings.dabai.jimeng_enabled{rows.push(("@jimeng".into(),"即梦积分".into()));}
+        let mut changed=false;
+        for (id,label) in rows{
+            let hidden=&mut self.settings.dabai.hidden_agent_quotas;
+            let mut shown=!hidden.contains(&id);
+            if ui.push_id(&id,|ui|ui.checkbox(&mut shown,label)).inner.changed(){
+                hidden.retain(|key|key!=&id);if !shown{hidden.push(id);}changed=true;
+            }
+        }
+        if changed{self.settings.save();ui.ctx().request_repaint_of(egui::ViewportId::ROOT);}
+        if ui.button("添加或移除额度账户…").clicked(){self.open_feature_settings(6);ui.close_menu();}
+    }
     pub(crate) fn agent_settings(&mut self,ui:&mut egui::Ui) {
         settings_card(ui,|ui|{
             setting_row(ui,"AI 状态感知","在岛上显示会话、待审批操作，让大白的表情随会话变化。",&mut self.settings.dabai.agent);
@@ -32,12 +46,22 @@ impl App {
         settings_label(ui,"岛上显示");
         settings_card(ui,|ui|{ui.add_enabled_ui(self.settings.dabai.agent,|ui|{
             setting_row(ui,"显示额度环","显示已接入来源最近一次可用的额度读数",&mut self.settings.dabai.quota);
+            if self.settings.dabai.quota {self.agent_quota_controls(ui);}
             setting_row(ui,"需要回应的会话排在前面","关闭后按最近活动排序",&mut self.settings.dabai.status_first);
         });});
     }
     pub(crate) fn edge_settings(&mut self,ui:&mut egui::Ui){
         settings_label(ui,"隐私指示");
-        settings_card(ui,|ui|setting_row(ui,"显示权限指示点","摄像头为绿、麦克风为橙、定位为蓝。",&mut self.settings.dabai.privacy_lights));
+        settings_card(ui,|ui|{
+            let p=&mut self.settings.dabai;
+            setting_row(ui,"未读消息","红色",&mut p.unread_light);
+            setting_row(ui,"显示权限指示点","跟随 Windows 上报的使用状态",&mut p.privacy_lights);
+            ui.add_enabled_ui(p.privacy_lights,|ui|{
+                setting_row(ui,"摄像头","绿色",&mut p.camera_light);
+                setting_row(ui,"麦克风","橙色",&mut p.mic_light);
+                setting_row(ui,"定位","蓝色",&mut p.location_light);
+            });
+        });
         settings_label(ui,"贴边隐藏");
         settings_card(ui,|ui|{
             settings_segmented(ui,&mut self.settings.dabai.auto_edge,&[(false,"永不自动贴边"),(true,"闲置时贴边")],92.0);

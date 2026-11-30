@@ -1,8 +1,8 @@
 #pragma code_page(65001)
 1 ICON "assets/dabai.ico"
 1 VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 1,0,0,2
+ PRODUCTVERSION 1,0,0,2
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x2L
  FILEOS 0x40004L
@@ -18,7 +18,7 @@ BEGIN
             VALUE "OriginalFilename", "大白的岛-灵动胶囊.exe"
             VALUE "ProductName", "大白的岛-灵动胶囊"
             VALUE "ProductVersion", "V1.0（尝鲜版）"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.0.2"
         END
     END
     BLOCK "VarFileInfo"

@@ -2260,19 +2260,14 @@ impl App {
                             let supported = crate::native::Window::capture_exclusion_supported();
                             #[cfg(not(windows))]
                             let supported = false;
-                            #[cfg(all(windows,feature="sdk-material"))]
-                            let material_forced = self.material_capture_forced;
-                            #[cfg(not(all(windows,feature="sdk-material")))]
-                            let material_forced = false;
-                            let mut enabled = self.settings.exclude_from_capture || material_forced;
-                            ui.add_enabled_ui(supported && !material_forced, |ui| {
-                                setting_row(ui, crate::tr!("在截图和录屏中隐藏大白的岛-灵动胶囊", "Hide 大白的岛-灵动胶囊 from Screen Capture"), crate::tr!("桌面上照常显示，支持的截图和录屏工具会略过大白的岛-灵动胶囊。", "Keep 大白的岛-灵动胶囊 on your desktop while hiding it from supported capture tools."), &mut enabled);
+                            let mut enabled = self.settings.exclude_from_capture;
+                            ui.add_enabled_ui(supported, |ui| {
+                                setting_row(ui,crate::tr!("在截图和录屏中隐藏胶囊","Hide island in screenshots and recordings"),
+                                    crate::tr!("关闭后，截图可见胶囊。液态玻璃将使用桌面壁纸作为折射底图。","When off, captures include the island. Liquid Glass uses the wallpaper for refraction."),&mut enabled);
                             });
-                            if material_forced {
-                                settings_hint(ui,crate::tr!("材质生效时需隐藏大白的岛-灵动胶囊自身，才能读取它背后的画面。停用材质后恢复原设置。", "The material needs a capture of the desktop behind 大白的岛-灵动胶囊. Turning it off restores your original setting."));
-                            } else if enabled != self.settings.exclude_from_capture {
-                                self.capture_exclusion_request = Some(enabled);
-                                self.capture_exclusion_error = None;
+                            if enabled != self.settings.exclude_from_capture {
+                                self.capture_exclusion_request=Some(enabled);
+                                self.capture_exclusion_error=None;
                             }
                             let error = self.capture_exclusion_error.as_deref()
                                 .or((!supported).then_some(crate::tr!("当前系统不支持在截图和录屏中隐藏大白的岛-灵动胶囊。", "This version of Windows cannot hide 大白的岛-灵动胶囊 from screen capture.")));
@@ -3053,8 +3048,12 @@ impl App {
                             });
                             ui.add_space(6.0);
                             egui::CollapsingHeader::new(crate::tr!("更新日志", "Changelog (Chinese)")).default_open(true).show(ui,|ui|{
-                                for line in include_str!("../CHANGELOG.md").lines().filter(|s|s.starts_with("- ")){
-                                    ui.add(egui::Label::new(line.trim_start_matches("- ")).wrap());
+                                for line in include_str!("../CHANGELOG.md").lines(){
+                                    if let Some(heading)=line.strip_prefix("## "){
+                                        ui.add_space(6.0);ui.strong(heading);
+                                    }else if let Some(item)=line.strip_prefix("- "){
+                                        ui.add(egui::Label::new(item).wrap());
+                                    }
                                 }
                             });
                             ui.add_space(6.0);

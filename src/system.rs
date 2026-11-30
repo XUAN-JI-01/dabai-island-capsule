@@ -500,6 +500,16 @@ unsafe fn visible_avoidance_rect(hwnd:HWND)->Option<RECT> {
     Some(rect)
 }
 
+pub(crate) fn foreground_app_identity()->Option<(String,String)> {unsafe{
+    let window=GetForegroundWindow();if window.0.is_null(){return None;}
+    let mut pid=0;GetWindowThreadProcessId(window,Some(&mut pid));
+    if pid==0||pid==GetCurrentProcessId(){return None;}
+    let path=process_image_path(pid)?;
+    let file=std::path::Path::new(&path).file_name()?.to_string_lossy().into_owned();
+    let mut text=[0u16;260];let n=GetWindowTextW(window,&mut text).max(0) as usize;
+    Some((file,String::from_utf16_lossy(&text[..n])))
+}}
+
 unsafe fn process_image_path(pid:u32)->Option<String> {
     let process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?;
     let mut path=vec![0u16;32768];let mut length=path.len() as u32;

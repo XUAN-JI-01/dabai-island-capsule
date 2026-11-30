@@ -69,7 +69,7 @@ pub(crate) fn lights(body:Rect,screen:Rect,dock:Dock,minimal:bool,folded:bool,un
         (folded&&unread,UNREAD,"有未读消息"),
         (privacy&CAMERA!=0,Color32::from_rgb(61,211,122),"摄像头正在使用"),
         (privacy&MICROPHONE!=0,Color32::from_rgb(255,168,61),"麦克风正在使用"),
-        (privacy&LOCATION!=0,Color32::from_rgb(78,167,255),"定位正在使用"),
+        (privacy&LOCATION!=0,Color32::from_rgb(78,167,255),"定位活动"),
     ];
     let side=matches!(dock,Dock::Left|Dock::Right);
     let radius=if minimal{2.7}else{2.6};
@@ -87,10 +87,13 @@ pub(crate) fn lights(body:Rect,screen:Rect,dock:Dock,minimal:bool,folded:bool,un
             let first=(body.right()+6.0).min(clip.right()-span);
             egui::pos2(first+offset,body.center().y)
         }else if folded && side{
-            egui::pos2(body.center().x,body.bottom()-10.0-span+offset)
+            let first=if body.top()-7.0-span>=clip.top(){body.top()-7.0-span}else{(body.bottom()+7.0).min(clip.bottom()-span)};
+            egui::pos2(body.center().x,first+offset)
+        }else if folded{
+            let first=if body.left()-7.0-span>=clip.left(){body.left()-7.0-span}else{(body.right()+7.0).min(clip.right()-span)};
+            egui::pos2(first+offset,body.center().y)
         }else{
-            let end=if folded{body.right()-15.0}else{body.center().x+span/2.0};
-            egui::pos2(end-span+offset,body.bottom()-4.0)
+            egui::pos2(body.center().x-span/2.0+offset,body.top()+4.5)
         };
         result.push(Light{bounds:Rect::from_center_size(clip.clamp(pos),Vec2::splat(radius*2.0)),color,label});
     }

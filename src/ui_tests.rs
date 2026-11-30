@@ -2591,7 +2591,7 @@ fn island_lyrics_pause_returns_to_resident_and_resume_follows_current_position()
         assert!(!visible(&h,"下一句歌词"));
         h.media.playing=true;for _ in 0..90 {h.frame(vec![]);}
         assert!(visible(&h,if synced{"下一句歌词"}else{"Track"}),"继续播放后应按最新进度恢复歌词或歌名");
-        assert!(!visible(&h,"09:41"));
+        if !minimal {assert!(visible(&h,"09:41"),"歌词与常驻时钟应同时可见");}
         assert_eq!(h.app.media_poll_interval(),crate::smtc::POLL_LYRICS);
     }}
 }
@@ -2604,16 +2604,15 @@ fn music_lyrics_island_toggle_is_independent_and_persistent() {
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:7.0,duration:120.0,playing:true,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:05]当前歌词\n[00:10]下一句"));
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
-    h.click(H::local(313.0,118.0));
+    h.click_text("岛上歌词");
     assert!(h.app.settings.island_lyrics);
     assert!(!h.app.show_lyrics && !h.app.settings.lyrics_enabled);
     let saved=crate::model::Settings::load();
     assert!(saved.island_lyrics && !saved.lyrics_enabled);
-    h.hover(Pos2::new(WIN_W/2.0,PH+30.0),1.0);
+    h.hover(Pos2::new(WIN_W-2.0,WIN_H-2.0),1.0);
     assert!(!h.app.open);
     assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("当前歌词"));
-    let pet_width=if h.app.pet_enabled(){48.0}else{0.0};
-    assert!((h.app.current_width()-crate::app::LYRIC_BAR_W-pet_width).abs()<2.0);
+    assert!(h.app.current_width()+2.0>=crate::app::LYRIC_BAR_W.min(h.app.resident_limit()));
 }
 
 #[test]
@@ -2764,17 +2763,17 @@ fn island_lyrics_center_segments_in_a_fixed_height(){
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
         for _ in 0..90 {
             h.frame(vec![]);
-            assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="09:41")),"切换显示段时应保持歌词布局");
         }
         let text=h.shapes.iter().find_map(|shape|match &shape.shape {
             egui::Shape::Text(text) if !text.galley.text().is_empty() && line.contains(text.galley.text())=>Some(text),_=>None,
         }).expect("岛上应显示当前歌词的一段");
         let center=text.pos.x+text.galley.rect.center().x;
-        let offset=if h.app.pet_enabled(){24.0}else{0.0};
-        assert!((center-WIN_W/2.0-offset).abs()<1.5,"歌词应在内容区居中");
+        assert!((center-WIN_W/2.0).abs()<1.5,"歌词应在独立行居中");
+        let clock=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()=="09:41"=>Some(t.visual_bounding_rect()),_=>None}).unwrap();
+        assert!(clock.bottom()<text.visual_bounding_rect().top(),"常驻时钟与歌词应占用不重叠的行");
         assert!(!text.galley.elided,"显示段应完整显示");
         assert_eq!(text.galley.rows.len(),1,"每次只显示一段歌词");
-        assert!((h.hit.height()-(crate::app::BAR_H+4.0)).abs()<0.1,"岛应保持固定高度");
+        assert!((h.hit.height()-(crate::app::BAR_H+crate::app::LYRIC_ROW_H+4.0)).abs()<0.1,"岛应保持双行高度");
         assert!(text.visual_bounding_rect().bottom()<=h.hit.bottom(),"文字应完整显示在岛内");
     }
 }
@@ -7723,7 +7722,7 @@ fn calendar_notice_overrides_island_lyrics_and_restores_the_current_line(){
         if h.app.notice.is_none(){assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Track" || t.galley.text()=="Artist")),"恢复歌词时不能闪出展开的播放器");}
     }
     assert!(h.app.notice.is_none() && h.app.settings.island_lyrics && h.app.compact_notices());
-    assert!(h.hit.height()<35.0,"提醒结束后应恢复歌词条高度");
+    assert!((h.hit.height()-(crate::app::BAR_H+crate::app::LYRIC_ROW_H+4.0)).abs()<0.2,"提醒结束后应恢复双行高度");
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="后续歌词")),"应恢复当前进度的歌词");
 }
 

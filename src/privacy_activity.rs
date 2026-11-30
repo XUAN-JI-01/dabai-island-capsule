@@ -10,19 +10,21 @@ pub(crate) const LOCATION:u8=4;
 pub(crate) struct Watch {
     pub bits:Arc<AtomicU8>,
     stop:Option<Arc<AtomicBool>>,
+    mask:u8,
 }
 impl Watch {
-    pub fn enabled(&mut self,enabled:bool,ctx:&eframe::egui::Context) {
-        if !enabled {
+    pub fn enabled(&mut self,mask:u8,ctx:&eframe::egui::Context) {
+        if mask!=self.mask || mask==0 {
             if let Some(stop)=self.stop.take(){stop.store(true,Ordering::Release);}
             self.bits.store(0,Ordering::Release);
-            return;
+            self.mask=mask;
+            if mask==0{return;}
         }
         #[cfg(all(windows,not(test)))]
         if self.stop.is_none() {
             let stop=Arc::new(AtomicBool::new(false));
             self.bits=Arc::new(AtomicU8::new(0));
-            let args=(stop.clone(),self.bits.clone(),ctx.clone());
+            let args=(stop.clone(),self.bits.clone(),ctx.clone(),mask);
             if std::thread::Builder::new().name("privacy-indicators".into()).spawn(move||native::run(args)).is_ok() {
                 self.stop=Some(stop);
             }
@@ -35,9 +37,9 @@ impl Drop for Watch {
 }
 
 fn active(start:Option<u64>,stop:Option<u64>,boot:u64,now:u64)->bool {
-    // A zero stop time is the in-use marker. An absent stop, a completed entry and an
-    // unclosed record from a previous boot must all remain silent.
-    start.is_some_and(|t|t!=0 && t>=boot.saturating_sub(20_000_000) && t<=now) && stop==Some(0)
+    // A few desktop clients leave their previous stop timestamp in place until closing.
+    start.is_some_and(|t|t!=0 && t>=boot.saturating_sub(20_000_000) && t<=now &&
+        stop.map_or_else(||now-t<50_000_000,|end|end<t))
 }
 #[cfg(windows)]
 mod native {
@@ -59,9 +61,11 @@ mod native {
         let mut data=0u64;let mut bytes=8;
         (RegGetValueW(key,PCWSTR::null(),name,RRF_RT_REG_QWORD,None,Some((&mut data as *mut u64).cast()),Some(&mut bytes))==ERROR_SUCCESS && bytes==8).then_some(data)
     }}
-    fn in_use(k:&Key,depth:u8,boot:u64,now:u64)->bool {
+    fn in_use(k:&Key,depth:u8,boot:u64,now:u64,location:bool)->bool {
         let start=qword(k.0,w!("LastUsedTimeStart"));
-        if start.is_some() && active(start,qword(k.0,w!("LastUsedTimeStop")),boot,now){return true;}
+        let end=qword(k.0,w!("LastUsedTimeStop"));
+        if active(start,end,boot,now) || location && start.is_some_and(|s|s>=boot && s<=now) &&
+            end.is_some_and(|e|e>0 && e<=now && now-e<50_000_000){return true;}
         if depth==0{return false;}
         // Package IDs and the individual entries underneath NonPackaged are at most two deep.
         let mut name=[0u16;256];
@@ -69,21 +73,25 @@ mod native {
             let mut len=name.len() as u32;
             if unsafe{RegEnumKeyExW(k.0,index,PWSTR(name.as_mut_ptr()),&mut len,None,PWSTR::null(),None,None)}!=ERROR_SUCCESS{break;}
             name[len as usize]=0;
-            if key(k.0,PCWSTR(name.as_ptr())).is_some_and(|child|in_use(&child,depth-1,boot,now)){return true;}
+            if key(k.0,PCWSTR(name.as_ptr())).is_some_and(|child|in_use(&child,depth-1,boot,now,location)){return true;}
         }
         false
     }
-    fn snapshot(root:&Key)->u8{
+    fn snapshot(root:&Key,mask:u8)->u8{
         let now=116444736000000000u64 + SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64/100;
         let boot=now.saturating_sub(unsafe{GetTickCount64()}.saturating_mul(10_000));
         [(w!("webcam"),CAMERA),(w!("microphone"),MICROPHONE),(w!("location"),LOCATION)].into_iter()
-            .filter(|(name,_)|key(root.0,*name).is_some_and(|k|in_use(&k,2,boot,now)))
+            .filter(|(name,flag)|mask&flag!=0 && key(root.0,*name).is_some_and(|k|in_use(&k,4,boot,now,*flag==LOCATION)))
             .fold(0,|bits,(_,flag)|bits|flag)
     }
-    pub(super) fn run((stop,bits,ctx):(Arc<AtomicBool>,Arc<AtomicU8>,eframe::egui::Context)){
+    pub(super) fn run((stop,bits,ctx,mask):(Arc<AtomicBool>,Arc<AtomicU8>,eframe::egui::Context,u8)){
+        use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
+        let com=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.is_ok();
+        let sensor=(com && mask&CAMERA!=0).then(super::devices::Camera::start).flatten();
         let path=HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore");
         let event=unsafe{CreateEventW(None,false,false,None)}.ok().map(Event);
         let mut root=None;
+        let machine=key(HKEY_LOCAL_MACHINE,PCWSTR(path.as_ptr()));
         let mut due=Instant::now();
         let mut armed=false;
         while !stop.load(Ordering::Acquire) {
@@ -94,10 +102,12 @@ mod native {
                         armed=unsafe{RegNotifyChangeKeyValue(k.0,true,REG_NOTIFY_CHANGE_NAME|REG_NOTIFY_CHANGE_LAST_SET,ev.0,true)}==ERROR_SUCCESS;
                     }
                 }
-                let next=root.as_ref().map_or(0,snapshot);
+                let mut next=root.as_ref().map_or(0,|k|snapshot(k,mask)) | machine.as_ref().map_or(0,|k|snapshot(k,mask));
+                if sensor.as_ref().is_some_and(|s|s.streaming()){next|=CAMERA;}
+                if com && mask&MICROPHONE!=0 && next&MICROPHONE==0 && super::devices::microphone_streaming(){next|=MICROPHONE;}
                 if bits.swap(next,Ordering::AcqRel)!=next{ctx.request_repaint();}
                 if !armed{root=None;}
-                due=Instant::now()+Duration::from_secs(if armed{60}else{5});
+                due=Instant::now()+Duration::from_secs(2);
             }
             if let Some(ev)=event.as_ref().filter(|_|armed) {
                 if unsafe{WaitForSingleObject(ev.0,1000)}==WAIT_OBJECT_0{
@@ -105,14 +115,20 @@ mod native {
                 }
             }else{std::thread::sleep(Duration::from_secs(1));}
         }
+        drop(sensor); if com {unsafe{CoUninitialize();}}
     }
 }
+#[cfg(windows)]
+#[path="privacy_devices.rs"]
+mod devices;
 #[cfg(test)]
 #[test]
 fn capsule_desk_privacy_uses_current_access_only(){
     let boot=100_000_000;let now=200_000_000;
     assert!(active(Some(150_000_000),Some(0),boot,now));
-    for (start,stop) in [(None,None),(Some(0),Some(0)),(Some(2),Some(0)),(Some(now+1),Some(0)),(Some(now),None),(Some(150_000_000),Some(now))]{
+    assert!(active(Some(now-1),None,boot,now));
+    assert!(active(Some(now-10),Some(now-100),boot,now));
+    for (start,stop) in [(None,None),(Some(0),Some(0)),(Some(2),Some(0)),(Some(now+1),Some(0)),(Some(boot+1),None),(Some(150_000_000),Some(now))]{
         assert!(!active(start,stop,boot,now));
     }
 }

@@ -158,11 +158,6 @@ impl Shell {
 
     #[cfg(windows)]
     fn sync_capture_exclusion(app: &mut App, window: Option<&mut daozai::native::Window>) -> bool {
-        #[cfg(feature = "sdk-material")]
-        if app.material_capture_forced {
-            app.capture_exclusion_request = None;
-            return false;
-        }
         let was_enabled = app.settings.exclude_from_capture;
         let requested = app.capture_exclusion_request.take();
         let desired = requested.unwrap_or(was_enabled);
@@ -673,6 +668,7 @@ impl eframe::App for Shell {
         let foreground_changed=self.native.as_mut().is_some_and(|window|window.take_foreground_change());
         #[cfg(windows)]
         if foreground_changed {
+            self.app.refresh_front_app();
             // 切到别的程序：收起，并在光标离开前不再自动展开
             self.app.foreground_changed(ctx);
         }
@@ -1093,9 +1089,9 @@ impl eframe::App for Shell {
         #[cfg(all(windows, feature = "sdk-material"))]
         if let Some((material, window)) = self.material.as_mut().zip(self.native.as_mut()) {
             // 原生定位、裁剪及样式更新完毕后，再确认截图排除和采样位置。
-            match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor) {
+            match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor, self.app.settings.exclude_from_capture) {
                 Ok(delay) => {
-                    self.app.material_capture_forced |= material.capture_ready();
+                    self.app.material_capture_forced = material.capture_ready();
                     if let Some(delay) = delay { schedule_repaint(ctx, delay); }
                 }
                 Err(error) => {

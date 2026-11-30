@@ -91,7 +91,7 @@ impl App {
     pub(crate) fn tick_desk(&mut self,ctx:&egui::Context,env:&crate::app::Env){
         let quiet=env.screen_locked||env.fullscreen_hidden;
         self.poll_jimeng();
-        self.dabai.privacy.enabled(self.settings.dabai.privacy_lights&&!env.screen_locked,ctx);
+        self.dabai.privacy.enabled(if env.screen_locked{0}else{self.settings.dabai.privacy_mask()},ctx);
         #[cfg(windows)]
         if self.settings.wechat_notifications && self.settings.notifications && !quiet {
             self.desk.poll_wechat(self.settings.notification_preview);
@@ -189,20 +189,34 @@ impl App {
             return;
         }
         let mut ui=region(c,"desk-agent",36.0,height-8.0);
-        ui.horizontal(|ui|{
-            for (agent,provider,col) in [(Agent::Claude,crate::quota::Provider::Claude,AMBER),(Agent::Codex,crate::quota::Provider::Codex,ACCENT)]{
-                if !self.settings.dabai.quota||!self.settings.dabai.enabled(agent){continue;}
-                let ac=self.quota.config.accounts.iter().find(|a|a.enabled&&a.provider==provider);
-                let snapshot=ac.and_then(|a|self.quota.rows.get(&a.id)).and_then(|r|r.as_ref().ok());
-                let values=snapshot.map(|s|s.windows.iter().take(2).map(|w|w.value_text()).collect::<Vec<_>>().join(" / ")).filter(|s|!s.is_empty());
-                let detail=snapshot.map(|s|s.windows.iter().map(|w|w.summary()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-                let stale=ac.is_some_and(|a|self.quota.stale.contains_key(&a.id));
-                let label=format!("{}  {}",provider.name(),values.as_deref().unwrap_or(if ac.is_some(){"暂无读数"}else{"未接入"}));
-                quota_ring(ui,snapshot.and_then(|s|s.windows.first()).map(|w|w.remaining),col);
-                let b=ui.add(egui::Button::new(small(&label,if values.is_some(){theme::WHITE}else{theme::GRAY})).frame(false));
-                if b.on_hover_text(if detail.is_empty(){format!("{} 额度设置",agent.name())}else{format!("{}{}",if stale{"上次记录\n"}else{"剩余额度\n"},detail)}).clicked(){self.open_feature_settings(6);}
+        if self.settings.dabai.quota {
+            if self.settings.dabai.jimeng_enabled && !self.settings.dabai.hidden_agent_quotas.iter().any(|id|id=="@jimeng")
+                && self.dabai.jimeng.last.is_none_or(|t|t.elapsed()>=std::time::Duration::from_secs(300)){
+                self.refresh_jimeng(ui.ctx());
             }
-        });
+            ui.horizontal(|ui|{
+                ui.menu_button("管理额度",|ui|{self.agent_quota_controls(ui);});
+                egui::ScrollArea::horizontal().id_salt("agent-account-strip").max_height(24.0).show(ui,|ui|{
+                    ui.horizontal(|ui|{
+                        for account in self.quota.config.accounts.iter().filter(|a|a.enabled && !self.settings.dabai.hidden_agent_quotas.contains(&a.id)) {
+                            let snapshot=self.quota.rows.get(&account.id).and_then(|row|row.as_ref().ok());
+                            let rings=snapshot.map(|s|s.rings()).unwrap_or_default();
+                            let amount=self.quota.balance_text(&account.id).or_else(||{
+                                (!rings.is_empty()).then(||rings.iter().take(2).map(|w|w.value_text()).collect::<Vec<_>>().join(" / "))
+                            }).unwrap_or_else(||"—".into());
+                            let caption=if account.alias.trim().is_empty(){account.provider.name()}else{account.alias.as_str()};
+                            let color=crate::quota_ui::accent_colors(&self.quota.config,account)[0];
+                            quota_ring(ui,rings.first().map(|w|w.remaining),color);
+                            ui.label(small(&format!("{caption} {amount}"),theme::WHITE)).on_hover_text(if self.quota.stale.contains_key(&account.id){"上次可用读数"}else{account.provider.name()});
+                        }
+                        if self.settings.dabai.jimeng_enabled && !self.settings.dabai.hidden_agent_quotas.iter().any(|id|id=="@jimeng"){
+                            let amount=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"—".into());
+                            ui.label(small(&format!("即梦 {amount}"),ACCENT));
+                        }
+                    });
+                });
+            });
+        }
         ui.add_space(3.0);
         if !self.desk.approvals.is_empty(){
             let mut choice=None;let mut selected=self.desk.approval;

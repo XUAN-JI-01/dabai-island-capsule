@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "1.0.0-preview.1"
+version = "1.0.0-preview.2"
 edition = "2021"
 license = "MIT"
 description = "大白的岛-灵动胶囊 · Windows 桌面助手"
@@ -87,7 +87,9 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 clipboard-win = "5.4.3"
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
 memmap2 = "0.9.12"
+windows-core = "0.58"
 windows = { version = "0.58", features = [
+  "implement", "Win32_Media_MediaFoundation",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",

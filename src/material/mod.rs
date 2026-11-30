@@ -344,6 +344,7 @@ impl Runtime {
         out: &mut FrameOut,
         time: f64,
         screen_pointer: Option<(i32, i32)>,
+        exclude_from_capture: bool,
     ) -> Result<Option<Duration>, String> {
         let Some(layer) = out.material_layer.take() else {
             return Ok(None);
@@ -356,11 +357,12 @@ impl Runtime {
             return Ok(Some(Duration::from_millis(20)));
         }
         let started = Instant::now();
-        if window.ensure_material_capture_exclusion()? {
+        let renewed=exclude_from_capture && window.ensure_material_capture_exclusion()?;
+        if self.capture_ready!=exclude_from_capture || renewed {
             // 原生样式恢复后，旧的抓屏会话可能含有岛体画面。
             self.clear_backdrop();
         }
-        self.capture_ready = true;
+        self.capture_ready = exclude_from_capture;
         let ppp = ctx.pixels_per_point();
         let Some((geometry, viewport)) =
             Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
@@ -405,7 +407,10 @@ impl Runtime {
         );
         let interval = self.cadence.interval(started, moving || controls.animating);
         let backdrop = self.backdrop.get_or_insert_with(Backdrop::default);
-        let plate = if self.screen != Some(geometry.screen)
+        let plate = if !exclude_from_capture {
+            self.cadence.last_sample=Some(started);
+            Some(backdrop.wallpaper_plate(geometry))
+        } else if self.screen != Some(geometry.screen)
             || self.cadence.remaining(started, interval).is_zero()
         {
             self.cadence.last_sample = Some(started);

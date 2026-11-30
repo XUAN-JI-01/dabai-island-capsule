@@ -11,18 +11,27 @@ pub(crate) struct Preferences {
     pub auto_edge:bool, pub edge_delay:u32, pub dwell:f32, pub click_only:bool,
     pub keep_agent:bool, pub keep_music:bool, pub keep_timer:bool, pub privacy_lights:bool,
     pub toolbar:Vec<String>,
+    pub camera_light:bool, pub mic_light:bool, pub location_light:bool, pub unread_light:bool,
+    pub hidden_agent_quotas:Vec<String>,
 }
 impl Default for Preferences {
     fn default()->Self {Self{workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
-        keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new()}}
+        keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new()}}
 }
 impl Preferences {
+    pub fn privacy_mask(&self)->u8 {
+        if !self.privacy_lights{return 0;}
+        u8::from(self.camera_light)*crate::privacy_activity::CAMERA |
+        u8::from(self.mic_light)*crate::privacy_activity::MICROPHONE |
+        u8::from(self.location_light)*crate::privacy_activity::LOCATION
+    }
     pub fn enabled(&self,agent:Agent)->bool {self.agent && match agent {Agent::Claude=>self.claude,Agent::Codex=>self.codex,Agent::WorkBuddy=>self.workbuddy,Agent::Kimi=>self.kimi,Agent::Doubao=>self.doubao}}
 }
 #[derive(Default)]
 pub(crate) struct Runtime {
     pub privacy:crate::privacy_activity::Watch,
+    pub foreground:Option<Tab>, pub last_tab:Option<Tab>,
     pub jimeng:crate::jimeng::State,
     pub colors:crate::settings_theme::WindowsColors, pub hidden:bool, pub last_touch:Option<f64>,
     pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub taps:usize,
@@ -55,10 +64,51 @@ impl App {
     }
     pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{Tab::Agent=>"AI Agent",Tab::Messages=>"消息",Tab::Clipboard=>"剪贴板",Tab::Page(i)=>self.navigation_page_name(*i)}}
     pub(crate) fn choose_tab(&mut self,tab:&Tab) {
+        self.dabai.last_tab=Some(tab.clone());
         self.desk.overflow=false;self.desk.setup=false;self.desk.selected=None;self.desk.message_focus=None;self.desk.feedback.clear();
         self.dabai.peek=None;
         match tab {Tab::Agent=>self.desk.view=View::Agent,Tab::Messages=>self.desk.view=View::Messages,Tab::Clipboard=>{self.show_page(3);self.shelf_tab=1;},
             Tab::Page(i)=>{self.show_page(*i);if *i==3{self.shelf_tab=0;}}}
+    }
+    pub(crate) fn foreground_tab(executable:&str,title:&str)->Option<Tab> {
+        let exe=executable.to_ascii_lowercase();
+        let title=title.to_lowercase();
+        if crate::messenger::Messenger::ALL.iter().any(|app|app.adapter().process_names.iter().any(|p|p.eq_ignore_ascii_case(&exe))) {return Some(Tab::Messages);}
+        match exe.as_str() {
+            "outlook.exe"|"olk.exe"|"thunderbird.exe"|"hxoutlook.exe"|"foxmail.exe"|"mailmaster.exe" => Some(Tab::Messages),
+            "spotify.exe"|"cloudmusic.exe"|"qqmusic.exe"|"kuwo.exe"|"kugou.exe"|"applemusic.exe"|"music.ui.exe"|"foobar2000.exe"|"vlc.exe" => Some(Tab::Page(0)),
+            "claude.exe"|"codex.exe"|"chatgpt.exe"|"workbuddy.exe"|"codebuddy.exe"|"kimi.exe"|"doubao.exe" => Some(Tab::Agent),
+            "explorer.exe" if !title.is_empty() && title!="program manager" => Some(Tab::Page(3)),
+            "taskmgr.exe"|"resmon.exe" => Some(Tab::Page(9)),
+            "hxcalendarappimm.exe"|"calendar.exe" => Some(Tab::Page(7)),
+            "ms-clock.exe"|"time.exe" => Some(Tab::Page(1)),
+            "windowsterminal.exe"|"powershell.exe"|"pwsh.exe"|"cmd.exe"|"conhost.exe"|"wezterm-gui.exe"|"code.exe"|"cursor.exe" if ["codex","claude","kimi","workbuddy","codebuddy"].iter().any(|s|title.contains(s)) => Some(Tab::Agent),
+            "chrome.exe"|"msedge.exe"|"firefox.exe"|"brave.exe"|"arc.exe" => {
+                if ["即梦","dreamina"].iter().any(|s|title.contains(s)){Some(Tab::Page(6))}
+                else if ["gmail","outlook","邮箱","飞书","wechat","微信"].iter().any(|s|title.contains(s)){Some(Tab::Messages)}
+                else if ["spotify","网易云音乐","qq音乐","youtube music","apple music"].iter().any(|s|title.contains(s)){Some(Tab::Page(0))}
+                else if ["claude","codex","chatgpt","kimi","豆包"].iter().any(|s|title.contains(s)){Some(Tab::Agent)}else{None}
+            }
+            _=>None,
+        }
+    }
+    #[cfg(windows)]
+    pub fn refresh_front_app(&mut self){
+        if let Some((file,title))=crate::system::foreground_app_identity(){
+            self.dabai.foreground=Self::foreground_tab(&file,&title);
+        }
+    }
+    pub(crate) fn open_context_page(&mut self){
+        if let Some(id)=self.desk.message_focus.take(){self.dabai.peek=None;self.desk.select_message(id);return;}
+        #[cfg(all(windows,not(test)))] self.refresh_front_app();
+        let available=|tab:&Tab| match tab {Tab::Agent=>self.settings.dabai.agent,Tab::Page(i)=>self.module_on(*i),Tab::Clipboard=>self.settings.clipboard_history,Tab::Messages=>true};
+        let active_agent=self.desk.sessions.iter().any(|s|self.settings.dabai.enabled(s.event.agent)&&matches!(s.event.stage,Stage::Running|Stage::Waiting|Stage::Approval));
+        let choice=self.dabai.foreground.as_ref().filter(|t|available(t)).cloned()
+            .or_else(||self.dabai.last_tab.as_ref().filter(|t|available(t)).cloned())
+            .unwrap_or_else(||if self.media.playing&&self.module_on(0){Tab::Page(0)}else if self.pomo.running&&self.module_on(1){Tab::Page(1)}else if active_agent{Tab::Agent}else{Tab::Messages});
+        let hold=self.forced_open_until;
+        self.choose_tab(&choice);
+        self.forced_open_until=hold;
     }
     pub(crate) fn idle_edge(&mut self,ctx:&egui::Context,inside:bool,t:f64,drag:bool) {
         let p=&self.settings.dabai;

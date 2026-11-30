@@ -516,7 +516,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "daozai"
-version = "1.0.0-preview.1"
+version = "1.0.0-preview.2"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -553,6 +553,7 @@ dependencies = [
  "wasmi",
  "wgpu",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "zip",
  "zstd",

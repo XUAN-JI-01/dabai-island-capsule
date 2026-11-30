@@ -1,0 +1,194 @@
+Unicode true
+RequestExecutionLevel user
+ManifestSupportedOS all
+SetCompressor /SOLID lzma
+CRCCheck force
+AllowSkipFiles off
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+!define PRODUCT "大白的岛-灵动胶囊"
+!define UNEXE "卸载大白的岛.exe"
+!ifndef PAYLOAD_DIR
+  !error "Specify /DPAYLOAD_DIR=<absolute portable directory>"
+!endif
+!ifndef OUTPUT_EXE
+  !error "Specify /DOUTPUT_EXE=<absolute output exe>"
+!endif
+!ifdef QA_SHELL
+  !define DESK "${QA_SHELL}\Desktop"
+  !define MENU "${QA_SHELL}\Programs\大白的岛"
+  !define REGKEY "Software\DabaiCapsule\InstallerQA\Preview2"
+!else
+  !define DESK "$DESKTOP"
+  !define MENU "$SMPROGRAMS\大白的岛"
+  !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DabaiIslandCapsule"
+!endif
+!ifdef SIGN_TOOL
+  !ifndef SIGN_SHA1
+    !error "Specify the publisher certificate thumbprint"
+  !endif
+  !uninstfinalize '"${SIGN_TOOL}" sign /sha1 ${SIGN_SHA1} /fd SHA256 /td SHA256 /tr https://timestamp.digicert.com "%1"' = 0
+!endif
+
+Name "${PRODUCT}"
+Caption "${PRODUCT} · 安装"
+UninstallCaption "${PRODUCT} · 卸载"
+BrandingText "XUAN-JI"
+OutFile "${OUTPUT_EXE}"
+InstallDir "$LOCALAPPDATA\Programs\DabaiIslandCapsule"
+InstallDirRegKey HKCU "${REGKEY}" "InstallLocation"
+VIProductVersion "1.0.0.2"
+VIAddVersionKey /LANG=2052 "ProductName" "${PRODUCT}"
+VIAddVersionKey /LANG=2052 "ProductVersion" "V1.0（尝鲜版） · Preview 2"
+VIAddVersionKey /LANG=2052 "FileVersion" "1.0.0.2"
+VIAddVersionKey /LANG=2052 "FileDescription" "${PRODUCT} Windows x64 安装程序"
+VIAddVersionKey /LANG=2052 "CompanyName" "XUAN-JI"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "XUAN-JI 及上游贡献者，详见随附许可"
+!define MUI_ICON "${PAYLOAD_DIR}\assets\dabai.ico"
+!define MUI_UNICON "${PAYLOAD_DIR}\assets\dabai.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${__FILEDIR__}\wizard.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${__FILEDIR__}\wizard.bmp"
+!define MUI_WELCOMEPAGE_TITLE "安装大白的岛"
+!define MUI_WELCOMEPAGE_TEXT "V1.0（尝鲜版） · 第二版$\r$\n$\r$\n在桌面边缘查看会话、消息、音乐和额度。$\r$\n$\r$\n胶囊将安装到当前 Windows 账户，并在桌面和开始菜单创建快捷方式。更新前，请先从托盘退出旧版。"
+!insertmacro MUI_PAGE_WELCOME
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择胶囊专用的程序文件夹。设置、待办和本地记录单独保存在当前账户的数据目录。"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "大白的岛已安装"
+!define MUI_FINISHPAGE_TEXT "从桌面或开始菜单打开胶囊。将鼠标移到胶囊上即可展开。"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT}.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "现在打开大白的岛"
+!insertmacro MUI_PAGE_FINISH
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "将移除安装的程序、桌面快捷方式和开始菜单项。个人设置、待办、中转站文件和即梦登录状态将保留。"
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE "大白的岛已卸载"
+!define MUI_FINISHPAGE_TEXT "个人数据已保留。以后重新安装可继续使用。"
+!insertmacro MUI_UNPAGE_FINISH
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Function .onInit
+  SetShellVarContext current
+FunctionEnd
+Function un.onInit
+  SetShellVarContext current
+FunctionEnd
+
+; Refuse nonempty unrelated directories, including when installing silently.
+Function CheckFolder
+  StrCpy $2 1
+  IfFileExists "$INSTDIR\${UNEXE}" done
+  ClearErrors
+  FindFirst $0 $1 "$INSTDIR\*"
+  IfErrors done
+  scan:
+  StrCmp $1 "." next
+  StrCmp $1 ".." next
+  StrCpy $2 0
+  Goto close
+  next:
+  FindNext $0 $1
+  IfErrors close scan
+  close:
+  FindClose $0
+  done:
+FunctionEnd
+!macro CheckDestination
+  Call CheckFolder
+  StrCmp $2 1 checkedTarget
+  MessageBox MB_ICONSTOP|MB_OK "此文件夹已有其他文件。请为胶囊选择一个新的专用文件夹。" /SD IDOK
+  SetErrorLevel 2
+  Abort
+  checkedTarget:
+!macroend
+Function .onVerifyInstDir
+  Call CheckFolder
+  StrCmp $2 1 done
+  Abort
+  done:
+FunctionEnd
+!macro EnsureClosed
+  IfFileExists "$INSTDIR\${PRODUCT}.exe" 0 ready
+  StrCpy $2 0
+  retryClose:
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\${PRODUCT}.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0)p.r0'
+  StrCmp $0 -1 0 closeHandle
+  IntOp $2 $2 + 1
+  IntCmp $2 5 prompt wait prompt
+  wait:
+  Sleep 200
+  Goto retryClose
+  prompt:
+  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "请从系统托盘退出大白的岛，再点「重试」。" /SD IDCANCEL IDRETRY retryClose
+  SetErrorLevel 3
+  Abort
+  closeHandle:
+  System::Call 'kernel32::CloseHandle(p r0)'
+  ready:
+!macroend
+
+; The same manifest drives installation and uninstallation.
+!macro Payload action
+  !insertmacro ${action} "" "${PRODUCT}.exe"
+  !insertmacro ${action} "" "daozai-codex-adapter.exe"
+  !insertmacro ${action} "" "使用说明.md"
+  !insertmacro ${action} "" "会话与消息.md"
+  !insertmacro ${action} "" "CHANGELOG.md"
+  !insertmacro ${action} "" "LICENSE"
+  !insertmacro ${action} "" "PRIVACY.md"
+  !insertmacro ${action} "" "THIRD_PARTY_NOTICES.txt"
+  !insertmacro ${action} "\assets" "dabai.ico"
+  !insertmacro ${action} "\assets" "dabai-mark.png"
+  !insertmacro ${action} "\assets\desk-lucide" "LICENSE"
+  !insertmacro ${action} "\integrations\doubao" "README.md"
+  !insertmacro ${action} "\integrations\doubao" "island_events.py"
+!macroend
+!macro InstallFile dir name
+  SetOutPath "$INSTDIR${dir}"
+  File "${PAYLOAD_DIR}${dir}\${name}"
+!macroend
+!macro RemoveFile dir name
+  Delete "$INSTDIR${dir}\${name}"
+!macroend
+Section "胶囊"
+  !insertmacro CheckDestination
+  !insertmacro EnsureClosed
+  !insertmacro Payload InstallFile
+  SetOutPath "$INSTDIR"
+  WriteUninstaller "$INSTDIR\${UNEXE}"
+  CreateDirectory "${MENU}"
+  CreateShortcut "${DESK}\${PRODUCT}.lnk" "$INSTDIR\${PRODUCT}.exe"
+  CreateShortcut "${MENU}\${PRODUCT}.lnk" "$INSTDIR\${PRODUCT}.exe"
+  CreateShortcut "${MENU}\${UNEXE}.lnk" "$INSTDIR\${UNEXE}"
+  WriteRegStr HKCU "${REGKEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "1.0.0-preview.2"
+  WriteRegStr HKCU "${REGKEY}" "Publisher" "XUAN-JI"
+  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${PRODUCT}.exe,0"
+  WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\${UNEXE}"'
+  WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\${UNEXE}" /S'
+  WriteRegStr HKCU "${REGKEY}" "URLInfoAbout" "https://github.com/XUAN-JI-01/dabai-island-capsule"
+  WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
+  SectionGetSize 0 $1
+  WriteRegDWORD HKCU "${REGKEY}" "EstimatedSize" $1
+SectionEnd
+Section "Uninstall"
+  !insertmacro EnsureClosed
+  ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+  StrCmp $0 "$INSTDIR" 0 programFiles
+  Delete "${DESK}\${PRODUCT}.lnk"
+  Delete "${MENU}\${PRODUCT}.lnk"
+  Delete "${MENU}\${UNEXE}.lnk"
+  RMDir "${MENU}"
+  DeleteRegKey HKCU "${REGKEY}"
+  programFiles:
+  !insertmacro Payload RemoveFile
+  Delete "$INSTDIR\${UNEXE}"
+  RMDir "$INSTDIR\integrations\doubao"
+  RMDir "$INSTDIR\integrations"
+  RMDir "$INSTDIR\assets\desk-lucide"
+  RMDir "$INSTDIR\assets"
+  RMDir "$INSTDIR"
+SectionEnd

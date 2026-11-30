@@ -177,6 +177,7 @@ pub struct CleanPlate {
 /// 主岛专用抓屏会话。创建时无副作用，在主岛线程首次调用 `capture` 时打开。
 #[derive(Default)]
 pub struct Backdrop {
+    wallpaper: Option<Wallpaper>,
     source: Option<Wgc>,
     topology: Option<Vec<(isize, ScreenRect)>>,
     next_topology_check: Option<Instant>,
@@ -188,6 +189,9 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    pub(super) fn wallpaper_plate(&mut self, geometry: Geometry)->&CleanPlate {
+        self.wallpaper.get_or_insert_with(Wallpaper::new).sample(geometry)
+    }
     pub(super) fn current(&self, geometry: Geometry) -> Option<&CleanPlate> {
         self.plate
             .as_ref()
@@ -310,6 +314,61 @@ impl Backdrop {
             return Err("WGC 未能提供可用的桌面帧".into());
         }
         Ok(())
+    }
+}
+
+struct Wallpaper {
+    image: Option<image::RgbImage>,
+    pending: std::sync::mpsc::Receiver<Option<image::RgbImage>>,
+    source_rect: Option<ScreenRect>,
+    plate: CleanPlate,
+    fallback: [u8; 3],
+}
+
+impl Wallpaper {
+    fn new() -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        let (tx,pending)=std::sync::mpsc::channel();
+        let _=std::thread::Builder::new().name("island-wallpaper".into()).spawn(move || {
+            let read=|| {
+                let mut path=[0u16;1024];
+                unsafe {SystemParametersInfoW(SPI_GETDESKWALLPAPER,path.len() as u32,Some(path.as_mut_ptr().cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))}.ok()?;
+                let path=String::from_utf16_lossy(&path[..path.iter().position(|&c|c==0)?]);
+                let path=std::path::Path::new(&path);
+                if !path.is_absolute() || std::fs::metadata(path).ok()?.len()>32*1024*1024{return None;}
+                let reader=image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+                Some(reader.decode().ok()?.thumbnail(640,360).to_rgb8())
+            };
+            let _=tx.send(read());
+        });
+        let rgb=unsafe{GetSysColor(COLOR_DESKTOP)};
+        let screen=ScreenRect{x:0,y:0,width:72,height:36};
+        Self{image:None,pending,source_rect:None,fallback:[rgb as u8,(rgb>>8) as u8,(rgb>>16) as u8],
+            plate:CleanPlate{geometry:Geometry{screen,body:[0.0;4],pixels_per_point:1.0},bgra:vec![0;72*36*4],brightness:0.3,revision:0}}
+    }
+
+    fn sample(&mut self, geometry:Geometry)->&CleanPlate {
+        if let Ok(image)=self.pending.try_recv(){self.image=image;self.source_rect=None;}
+        let rect=geometry.screen;
+        if self.source_rect==Some(rect){return &self.plate;}
+        self.source_rect=Some(rect);
+        let bounds=Monitor::for_rect(rect).map_or(rect,|m|m.bounds);
+        let (w,h)=(self.plate.geometry.screen.width as usize,self.plate.geometry.screen.height as usize);
+        let mut luminance=0.0;
+        for (i,out) in self.plate.bgra.chunks_exact_mut(4).enumerate(){
+            let fx=(rect.x-bounds.x) as f32+((i%w) as f32+0.5)*rect.width as f32/w as f32;
+            let fy=(rect.y-bounds.y) as f32+((i/w) as f32+0.5)*rect.height as f32/h as f32;
+            let [r,g,b]=self.image.as_ref().map_or(self.fallback,|im|{
+                let x=(fx/bounds.width.max(1) as f32*im.width() as f32).clamp(0.0,(im.width()-1) as f32);
+                let y=(fy/bounds.height.max(1) as f32*im.height() as f32).clamp(0.0,(im.height()-1) as f32);
+                im.get_pixel(x as u32,y as u32).0
+            });
+            out.copy_from_slice(&[b,g,r,255]);
+            luminance+=0.2126*r as f32+0.7152*g as f32+0.0722*b as f32;
+        }
+        self.plate.brightness=luminance/(255.0*(w*h) as f32);
+        self.plate.revision=self.plate.revision.wrapping_add(1);
+        &self.plate
     }
 }
 
