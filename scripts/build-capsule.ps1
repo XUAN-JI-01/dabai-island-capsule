@@ -1,4 +1,4 @@
-﻿param([string]$Target='x86_64-pc-windows-msvc')
+﻿param([string]$Target='x86_64-pc-windows-msvc', [string]$MakeNsis)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $root
@@ -23,4 +23,11 @@ try {
         Copy-Item -LiteralPath (Join-Path (Join-Path $root 'assets') $asset) -Destination (Join-Path $out 'assets')
     }
     Write-Output $out
+    if ($MakeNsis) {
+        $packageVersion = ($meta.packages | Where-Object { $_.name -eq 'daozai' }).version
+        $download = Join-Path $root "dist/Dabai-Island-v$packageVersion-windows-x64.exe"
+        & $MakeNsis /V2 /INPUTCHARSET UTF8 "/DPAYLOAD_DIR=$out" "/DOUTPUT_EXE=$download" (Join-Path $root 'installer/portable.nsi')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the self-extracting Windows download.' }
+        Write-Output $download
+    }
 } finally {Pop-Location}

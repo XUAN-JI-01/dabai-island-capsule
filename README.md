@@ -2,6 +2,8 @@
 
 **V1.0（尝鲜版）** · XUAN-JI · Windows x64
 
+**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.0.0-preview.1/Dabai-Island-v1.0.0-preview.1-windows-x64.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v1.0.0-preview.1)
+
 鼠标移到屏幕边缘的胶囊，可以看正在工作的 AI、读新消息、切歌或把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
 ![桌面胶囊与独立消息入口](docs/images/capsule.png)
@@ -10,7 +12,9 @@
 
 ## 下载与启动
 
-在 [GitHub Releases](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v1.0.0-preview.1) 下载 **Dabai-Island-v1.0.0-preview.1-windows-x64.zip**。解压整个目录，再运行 **大白的岛-灵动胶囊.exe**。便携包中的 Codex 适配器请与主程序放在一起。需要核对文件时，可运行 `Get-FileHash .\Dabai-Island-v1.0.0-preview.1-windows-x64.zip`，将结果和发布页的 `SHA256SUMS.txt` 对照。
+双击上方下载的 `.exe`，选好存放文件夹，在完成页点「完成」即可打开胶囊。以后直接运行该文件夹中的 **大白的岛-灵动胶囊.exe**。下载包已包含 Codex 适配器和使用说明。
+
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.0.0-preview.1/Dabai-Island-v1.0.0-preview.1-windows-x64.zip)。EXE 与 ZIP 解压后的程序文件完全相同。两种下载的 SHA-256 校验值见发布页。
 
 ## 岛上有哪些功能
 
@@ -35,6 +39,8 @@
 ~~~
 
 构建产物位于 `dist/大白的岛-灵动胶囊`。GCC 和 windres 环境也可用 `-Target x86_64-pc-windows-gnu`。发行构建仅启用内置材质功能 `sdk-material`。回归测试命令为 `cargo test --locked --release --lib --features sdk-material capsule_desk -- --test-threads=1`。
+
+生成单文件下载包时，安装 [NSIS 3](https://nsis.sourceforge.io/Download) 后运行 `./scripts/build-capsule.ps1 -MakeNsis 'C:\Program Files (x86)\NSIS\makensis.exe'`。自解压 `.exe` 会生成在 `dist` 目录。
 
 [使用说明](使用说明.md) · [会话与消息](会话与消息.md) · [更新日志](CHANGELOG.md) · [隐私说明](PRIVACY.md) · [反馈与贡献](CONTRIBUTING.md) · [安全问题](SECURITY.md)
 
