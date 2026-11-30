@@ -345,6 +345,7 @@ impl Runtime {
         time: f64,
         screen_pointer: Option<(i32, i32)>,
         exclude_from_capture: bool,
+        compositor_luma: Option<f32>,
     ) -> Result<Option<Duration>, String> {
         let Some(layer) = out.material_layer.take() else {
             return Ok(None);
@@ -409,7 +410,10 @@ impl Runtime {
         let backdrop = self.backdrop.get_or_insert_with(Backdrop::default);
         let plate = if !exclude_from_capture {
             self.cadence.last_sample=Some(started);
-            Some(backdrop.wallpaper_plate(geometry))
+            Some(match compositor_luma {
+                Some(luma) => backdrop.compositor_plate(luma),
+                None => backdrop.wallpaper_plate(geometry),
+            })
         } else if self.screen != Some(geometry.screen)
             || self.cadence.remaining(started, interval).is_zero()
         {

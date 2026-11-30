@@ -1279,11 +1279,11 @@ impl App {
     #[cfg(all(windows, feature = "sdk-material"))]
     pub fn material_spec(&self) -> Option<crate::material::Builtin> {
         let mut params = [0.0; 32];
-        // 截图可见时，桌面合成器提供真实背景，壁纸只提供折射色与高光。
+        // 允许截图时直接透出 DWM 下层窗口，仅绘制无色的镜面高光。
         params[0] = if self.settings.exclude_from_capture { 0.0 } else { 1.0 };
         (self.settings.skin == model::Skin::Liquid).then_some(crate::material::Builtin {
             id: "capsule.liquid", source: include_str!("material/capsule_liquid.wgsl"),
-            options: crate::material::Options{controls:false,damping:0.6,glass_foreground:true,params,..Default::default()},
+            options: crate::material::Options{controls:false,damping:0.6,glass_foreground:true,shadow:Some(0.28),params,..Default::default()},
         })
     }
 
@@ -2847,7 +2847,7 @@ impl App {
             let notch=(!pill).then_some((flare,flare_h));
             let fallback = if self.glassy() {
                 egui::Shape::Rect(egui::epaint::RectShape::new(
-                    body, radius, self.material_glass_fill(225),
+                    body, radius, Color32::from_black_alpha(33),
                     egui::Stroke::new(1.0, Color32::from_white_alpha(80)), egui::StrokeKind::Inside,
                 ))
             } else { egui::Shape::Noop };
@@ -3478,8 +3478,8 @@ impl App {
 
     #[cfg(all(windows, feature = "sdk-material"))]
     fn material_glass_fill(&self, alpha: u8) -> Color32 {
-        let (r, g, b) = if self.material_appearance.light { (248, 248, 250) } else { (24, 27, 33) };
-        Color32::from_rgba_unmultiplied(r, g, b, alpha)
+        let gray = if self.material_appearance.light { 248 } else { 26 };
+        Color32::from_rgba_unmultiplied(gray, gray, gray, alpha)
     }
 
     fn island_overlay_fill(&self) -> Color32 {
@@ -3527,7 +3527,8 @@ impl App {
             model::Skin::GlassLight=>{let [r,g,b]=glass::LIGHT_GROUND.map(|v|(v*255.0).round() as u8);Color32::from_rgba_unmultiplied(r,g,b,alpha)}
             model::Skin::Cream=>{let [r,g,b]=crate::skin_paint::CREAM.paper;Color32::from_rgb(r,g,b)}
             model::Skin::Classic if !self.settings.settings_theme.dark(self.dabai.colors.dark)=>Color32::from_rgb(246,246,248),
-            model::Skin::Classic|model::Skin::Liquid=>Color32::BLACK,
+            model::Skin::Liquid=>Color32::from_black_alpha(33),
+            model::Skin::Classic=>Color32::BLACK,
             model::Skin::Fluid=>self.fluid.compose(0.5,0.5,1.0,1.0,0.0),
         }
     }

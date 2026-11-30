@@ -1,20 +1,20 @@
 # 大白的岛-灵动胶囊
 
-**V1.2（尝鲜版）** · XUAN-JI · Windows x64
+**V1.2.1（尝鲜版）** · XUAN-JI · Windows x64
 
-**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.2.0/Dabai-Island-v1.2.0-windows-x64-Setup.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v1.2.0)
+**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.2.1/Dabai-Island-v1.2.1-windows-x64-Setup.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v1.2.1)
 
 鼠标移到屏幕边缘的胶囊，可以看正在工作的 AI、读新消息、切歌或把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
-![Windows 桌面上的液态玻璃胶囊，背景窗口的光带透过 AI 会话页](docs/images/liquid-glass-windows.png)
+![黑色、灰色和蓝色窗口上的液态玻璃实拍](docs/images/liquid-glass-windows.png)
 
-这是 V1.2 的 Windows 实机截图。胶囊后方是独立的彩色测试窗口，会话使用示例数据。动图中可以看到光带从窗口延伸到胶囊内部。[观看液态玻璃桌面实录](docs/images/liquid-glass-windows.webp)
+这是 V1.2.1 在 Windows 上的实拍，胶囊后方依次是纯黑、灰色和蓝色的测试窗口，会话使用示例数据。[逐张查看三种背景](docs/images/liquid-glass-windows.webp)
 
 ## 下载与启动
 
 双击 Windows x64 安装程序，按向导完成安装。从桌面或开始菜单即可打开胶囊。安装程序包含 Codex 适配器和使用说明。卸载入口位于 Windows「设置 → 应用 → 已安装的应用」。
 
-习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.2.0/Dabai-Island-v1.2.0-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v1.2.1/Dabai-Island-v1.2.1-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
 
 ## 岛上有哪些功能
 
@@ -35,7 +35,7 @@
 
 ## 外观与资源开销
 
-在「设置 → 外观 → 主题」选择材质。经典的图形开销最低，磨砂玻璃使用 Windows 原生模糊，液态玻璃需要支持 Direct3D 12 的显卡。液态玻璃在允许截图时透出下方窗口，并以壁纸颜色塑造边缘高光。开启截图隐藏后，玻璃会直接采样并折射桌面窗口。
+在「设置 → 外观 → 主题」选择材质。经典的图形开销最低，磨砂玻璃使用 Windows 原生模糊，液态玻璃需要支持 Direct3D 12 的显卡。允许截图时，胶囊透出下方窗口的原色，边缘带有无色高光。开启截图隐藏后，玻璃会直接采样并折射桌面窗口。
 
 ## 从源码构建
 

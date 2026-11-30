@@ -2263,7 +2263,7 @@ impl App {
                             let mut enabled = self.settings.exclude_from_capture;
                             ui.add_enabled_ui(supported, |ui| {
                                 setting_row(ui,crate::tr!("在截图和录屏中隐藏胶囊","Hide island in screenshots and recordings"),
-                                    crate::tr!("关闭后，截图可见胶囊。液态玻璃将使用桌面壁纸作为折射底图。","When off, captures include the island. Liquid Glass uses the wallpaper for refraction."),&mut enabled);
+                                    crate::tr!("关闭后，截图可见胶囊，玻璃透出下方窗口的原色。开启后，液态玻璃可实时折射窗口内容。","When off, captures include the island and underlying windows show through in their own colors. When on, Liquid Glass refracts the desktop in real time."),&mut enabled);
                             });
                             if enabled != self.settings.exclude_from_capture {
                                 self.capture_exclusion_request=Some(enabled);

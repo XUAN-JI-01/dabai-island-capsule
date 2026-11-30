@@ -747,18 +747,7 @@ impl eframe::App for Shell {
                 self.fullscreen=observation.fullscreen;
             }
             self.hidden=!self.app.dragging_position() && daozai::display_layout::hide_for_fullscreen(self.app.settings.hide_fullscreen,self.fullscreen,daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id).map(|d|d.bounds));
-            // 毛玻璃：在岛体左右两侧和画布底边（都在窗口区域之外）取样，估计岛背后的明暗。
-            if self.app.effective_skin().is_glass() && !self.hidden {
-                let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
-                let ppp=ctx.pixels_per_point();
-                if let Some(origin)=self.native.as_ref().and_then(|w|w.logical_origin(ppp)) {
-                    let points=self.app.backdrop_points(self.horizontal_width);
-                    sampler.set_points(points.iter().map(|&(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)).collect());
-                }
-            } else {
-                self.backdrop=None;
-            }
-            mark!("系统状态与取样");
+            mark!("系统状态");
             let wireless_on=self.app.module_on(app::BLUETOOTH_PAGE);
             if self.app.settings.bluetooth_notifications || wireless_on {
                 if self.bt_rx.is_none() {self.bt_rx=Some(daozai::bt::spawn(self.app.wireless_compat_store()));}
@@ -872,6 +861,21 @@ impl eframe::App for Shell {
         }
         mark!("消息客户端");
         let env = self.env(ctx);
+        #[cfg(windows)]
+        {
+            let skin=self.app.effective_skin();
+            let needs_brightness=skin.is_glass() || (skin==daozai::model::Skin::Liquid && !self.app.settings.exclude_from_capture);
+            if needs_brightness && !self.hidden && !env.screen_locked {
+                let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
+                let ppp=ctx.pixels_per_point();
+                if let Some(origin)=self.native.as_ref().and_then(|w|w.logical_origin(ppp)) {
+                    let points=self.app.backdrop_points(self.horizontal_width);
+                    sampler.set_points(points.iter().map(|&(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)).collect());
+                }
+            } else {
+                self.backdrop=None;
+            }
+        }
         mark!("环境");
         #[cfg(windows)]
         if self.native.as_ref().is_some_and(|w|w.page_scroll_cancelled()) {self.app.cancel_page_scroll();}
@@ -1089,7 +1093,9 @@ impl eframe::App for Shell {
         #[cfg(all(windows, feature = "sdk-material"))]
         if let Some((material, window)) = self.material.as_mut().zip(self.native.as_mut()) {
             // 原生定位、裁剪及样式更新完毕后，再确认截图排除和采样位置。
-            match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor, self.app.settings.exclude_from_capture) {
+            let compositor_luma=(!self.material_debug && self.app.effective_skin()==daozai::model::Skin::Liquid && !self.app.settings.exclude_from_capture)
+                .then(||env.backdrop.map_or(0.30,|[r,g,b]|0.2126*r+0.7152*g+0.0722*b));
+            match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor, self.app.settings.exclude_from_capture, compositor_luma) {
                 Ok(delay) => {
                     self.app.material_capture_forced = material.capture_ready();
                     if let Some(delay) = delay { schedule_repaint(ctx, delay); }

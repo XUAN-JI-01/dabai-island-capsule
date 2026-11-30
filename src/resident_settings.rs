@@ -73,7 +73,9 @@ impl crate::app::App {
         let draw_strip=|ui:&mut egui::Ui| {
             let (stage,_)=ui.allocate_exact_size(Vec2::new(strip_width,100.0),egui::Sense::hover());
             let visible=stage.intersect(ui.clip_rect());
-            ui.painter().rect_filled(stage,10.0,Color32::from_rgb(19,25,36));
+            let liquid=self.effective_skin()==crate::model::Skin::Liquid;
+            let surface=if liquid {Color32::from_gray(28)}else{Color32::from_rgb(19,25,36)};
+            ui.painter().rect_filled(stage,10.0,surface);
             let scale=((stage.width()-28.0)/layout.width).min(1.0);
             let origin=Pos2::new(stage.center().x-layout.width*scale/2.0,stage.top());
             // 预览跟随当前的皮肤与形状。
@@ -83,7 +85,7 @@ impl crate::app::App {
             let fill=self.preview_fill();
             if pill {ui.painter().rect_filled(body,15.0*scale,fill);}
             else {crate::shape::fill(ui.painter(),body,8.0*scale,10.0*scale,12.0*scale,fill,1.0/ui.ctx().pixels_per_point());}
-            if self.effective_skin().is_glass() {
+            if liquid || self.effective_skin().is_glass() {
                 let rim=egui::Stroke::new(1.0_f32,Color32::from_white_alpha(60));
                 if pill {ui.painter().rect_stroke(body,15.0*scale,rim,egui::StrokeKind::Inside);}
                 else {

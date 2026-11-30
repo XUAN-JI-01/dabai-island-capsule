@@ -189,6 +189,16 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
+    /// The screenshot-visible lens only needs a bound texture for the pipeline.
+    /// Its RGB never enters the shader. Ambient brightness selects readable ink.
+    pub(super) fn compositor_plate(&mut self, brightness:f32)->&CleanPlate {
+        let plate=self.plate.get_or_insert_with(||CleanPlate{
+            geometry:Geometry{screen:ScreenRect{x:0,y:0,width:1,height:1},body:[0.0;4],pixels_per_point:1.0},
+            bgra:vec![0,0,0,255], brightness, revision:0,
+        });
+        plate.brightness=brightness;
+        plate
+    }
     pub(super) fn wallpaper_plate(&mut self, geometry: Geometry)->&CleanPlate {
         self.wallpaper.get_or_insert_with(Wallpaper::new).sample(geometry)
     }

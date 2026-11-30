@@ -613,13 +613,15 @@ mod tests {
         let capture=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w as f32,h as f32));
         let body=egui::Rect::from_min_size(egui::pos2(88.0,38.0),egui::vec2(464.0,138.0));
         let geometry=super::super::Geometry::from_rects(body,capture,(0,0),1.0).unwrap();
-        for (index,(name,light)) in [("light",true),("dark",false),("busy-light",true),("busy-dark",false)].into_iter().enumerate(){
+        for (index,(name,light)) in [("light",true),("dark",false),("busy-light",true),("busy-dark",false),
+            ("solid-black",false),("neutral-gray",false),("solid-blue",false)].into_iter().enumerate(){
             let mut bgra=Vec::with_capacity((w*h*4) as usize);
             for y in 0..h{for x in 0..w{
                 let sweep=(x as f32*0.027+y as f32*0.019).sin();
                 let rgb=match index{
                     0=>{let v=(235.0+14.0*sweep) as u8;if (x+2*y)%107<3{[117,144,169]}else{[v,v.saturating_add(2),v.saturating_add(6)]}},
                     1=>{let v=(28.0+19.0*sweep) as u8;if (x+2*y)%113<4{[76,102,152]}else{[v,v+7,v+21]}},
+                    4=>[0;3], 5=>[122;3], 6=>[24,83,166],
                     _=>{let on=((x/41+y/28)%2==0)^((x+2*y)%97<6);if on{[235,229,213]}else{[30,49,64]}}
                 };bgra.extend_from_slice(&[rgb[2],rgb[1],rgb[0],255]);
             }}
@@ -634,8 +636,20 @@ mod tests {
                 let cb = glass.callback(capture,transparent,&plate,Dock::Top).unwrap();
                 let film = render_pixels(&state,capture,cb);
                 let alpha = |x:usize,y:usize| film[(y*w as usize+x)*4+3];
-                assert!((48..=128).contains(&alpha(320,105)), "desktop must show through the center");
+                assert!((15..=42).contains(&alpha(320,105)), "desktop must show through the center");
                 assert!(alpha(320,39)>alpha(320,105)+45 && alpha(0,0)==0, "glass rim must stay visible");
+                for pixel in film.chunks_exact(4){
+                    assert!(pixel[0].abs_diff(pixel[1])<=1 && pixel[0].abs_diff(pixel[2])<=1,
+                        "visible lens must be neutral even with a colored texture bound: {name} {pixel:?}");
+                }
+                assert_eq!(film[4*(105*w as usize+320)],0,"clear area must add no reflected color");
+                if index==4 || index==5 {
+                    for pixel in pixels.chunks_exact(4) {
+                        assert!(pixel[0].abs_diff(pixel[1])<=1 && pixel[0].abs_diff(pixel[2])<=1,
+                            "real refraction must preserve neutral backgrounds: {name} {pixel:?}");
+                    }
+                    if index==4 {assert_eq!(&pixels[4*(105*w as usize+320)..][..3],&[0,0,0]);}
+                }
             }
             let linear=|v:u8|{let v=v as f32/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}};
             let mut low=f32::MAX;
