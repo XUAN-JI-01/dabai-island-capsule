@@ -13,11 +13,16 @@ pub(crate) struct Preferences {
     pub toolbar:Vec<String>,
     pub camera_light:bool, pub mic_light:bool, pub location_light:bool, pub unread_light:bool,
     pub hidden_agent_quotas:Vec<String>,
+    pub jimeng_pinned:bool, pub local_activity:bool, pub show_session_title:bool,
+    pub first_seen_sort:bool, pub group_sessions:u8,
+    pub popup_wait:bool, pub popup_done:bool, pub agent_sound:bool, pub island_approval:bool,
 }
 impl Default for Preferences {
     fn default()->Self {Self{workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
-        keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new()}}
+        keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new(),
+        jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,
+        popup_wait:true,popup_done:false,agent_sound:false,island_approval:true}}
 }
 impl Preferences {
     pub fn privacy_mask(&self)->u8 {
@@ -33,6 +38,7 @@ pub(crate) struct Runtime {
     pub privacy:crate::privacy_activity::Watch,
     pub foreground:Option<Tab>, pub last_tab:Option<Tab>,
     pub jimeng:crate::jimeng::State,
+    pub hover_tab:Option<(Tab,Option<String>)>,
     pub colors:crate::settings_theme::WindowsColors, pub hidden:bool, pub last_touch:Option<f64>,
     pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub taps:usize,
 }
@@ -59,6 +65,8 @@ impl App {
         }else{
             for i in visible.into_iter().filter(|i|*i!=5){tabs.push(Tab::Page(i));if i==3&&self.settings.clipboard_history{tabs.push(Tab::Clipboard);}}
         }
+        let mut seen=std::collections::HashSet::new();
+        tabs.retain(|tab|seen.insert(self.tab_key(tab)));
         tabs.sort_by_key(|tab|self.settings.dabai.toolbar.iter().position(|k|k==&self.tab_key(tab)).unwrap_or(usize::MAX));
         tabs
     }
@@ -98,8 +106,47 @@ impl App {
             self.dabai.foreground=Self::foreground_tab(&file,&title);
         }
     }
+    pub(crate) fn resident_session_title(&self)->Option<&str>{
+        if !self.settings.dabai.show_session_title{return None;}
+        self.desk.sessions.iter().find(|s|self.settings.dabai.enabled(s.event.agent)&&
+            (matches!(s.event.stage,Stage::Running|Stage::Approval|Stage::Waiting)||s.event.stage==Stage::Complete&&s.seen.elapsed()<Duration::from_secs(3)))
+            .map(|s|if s.event.workspace.is_empty(){s.event.agent.name()}else{s.event.workspace.as_str()})
+    }
+    pub(crate) fn resident_target(&self,pos:egui::Pos2,panel:egui::Rect)->Option<(Tab,Option<String>)>{
+        use crate::{bar_layout as bar,side_dock::SideItem};
+        let quota=|id:String|(Tab::Page(6),Some(id));
+        let account=|i:usize|self.quota.config.accounts.get(i).map(|a|quota(a.id.clone()));
+        let plain=|tab|Some((tab,None));
+        let target=if self.side(){
+            let items=self.side_items();let total:f32=items.iter().map(|i|i.height(self.settings.clock_seconds)).sum();
+            let scale=(self.resident_limit()/(total+14.0)).min(1.0);
+            let mut y=(pos.y-panel.center().y)/scale+total/2.0;
+            if y<0.0{return None;}
+            let item=items.into_iter().find(|i|{let h=i.height(self.settings.clock_seconds);if y<h{true}else{y-=h;false}})?;
+            match item{SideItem::Clock|SideItem::Focus=>plain(Tab::Page(1)),SideItem::Date(_)=>plain(Tab::Page(7)),
+                SideItem::Weather=>plain(Tab::Page(8)),SideItem::Wireless=>plain(Tab::Page(10)),SideItem::Music=>plain(Tab::Page(0)),
+                SideItem::Performance(_)|SideItem::Battery=>plain(Tab::Page(9)),SideItem::Bell=>plain(Tab::Messages),
+                SideItem::Quota(i,_)=>account(i),SideItem::Jimeng=>Some(quota("@jimeng".into())),SideItem::AgentTitle=>plain(Tab::Agent),#[allow(unreachable_patterns)] _=>None}
+        }else{
+            let layout=self.resident.current();let x=(pos.x-panel.center().x)/self.resident_fit().max(0.01);
+            let slot=layout.x.iter().enumerate().filter_map(|(i,v)|v.map(|cx|(i,(x-cx).abs())))
+                .filter(|(i,dx)|*dx<=layout.widths[*i]/2.0+2.0).min_by(|a,b|a.1.total_cmp(&b.1))?.0;
+            match slot{bar::CLOCK|bar::FOCUS=>plain(Tab::Page(1)),bar::MUSIC=>plain(Tab::Page(0)),bar::WEATHER=>plain(Tab::Page(8)),
+                bar::PET|bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
+                _=>{let n=layout.quota_slots().position(|s|s==slot)?;let ids=self.quota_bar_indices();
+                    if n==ids.len()&&self.jimeng_on_bar(){Some(quota("@jimeng".into()))}else{ids.get(n).and_then(|&i|account(i))}}}
+        };
+        target.filter(|(tab,_)|match tab{Tab::Agent=>self.settings.dabai.agent,Tab::Page(i)=>self.module_on(*i),_=>true})
+    }
     pub(crate) fn open_context_page(&mut self){
         if let Some(id)=self.desk.message_focus.take(){self.dabai.peek=None;self.desk.select_message(id);return;}
+        if let Some((target,source))=self.dabai.hover_tab.take(){
+            if let Some(id)=source {
+                self.dabai.jimeng.selected=id=="@jimeng";
+                if !self.dabai.jimeng.selected {self.quota.config.selected=id;}
+            }
+            let hold=self.forced_open_until;self.choose_tab(&target);self.forced_open_until=hold;return;
+        }
         #[cfg(all(windows,not(test)))] self.refresh_front_app();
         let available=|tab:&Tab| match tab {Tab::Agent=>self.settings.dabai.agent,Tab::Page(i)=>self.module_on(*i),Tab::Clipboard=>self.settings.clipboard_history,Tab::Messages=>true};
         let active_agent=self.desk.sessions.iter().any(|s|self.settings.dabai.enabled(s.event.agent)&&matches!(s.event.stage,Stage::Running|Stage::Waiting|Stage::Approval));
@@ -125,15 +172,18 @@ impl App {
     pub(crate) fn face_index(&self)->usize{
         use crate::pet::PetState::*;
         let prefs=&self.settings.dabai;
-        if self.dabai.peek.is_some(){return 3;}
+        if self.dabai.peek.is_some(){return 25;}
+        if self.drag_hot{return 27;}
+        if let Some((face,until))=self.dabai.reaction{if self.t<until{return face;}}
         if prefs.agent {
             if self.desk.approvals.iter().any(|a|prefs.enabled(a.delivery.event.agent)){return 5;}
-            for (stage,face) in [(Stage::Waiting,10),(Stage::Running,11),(Stage::Failed,21),(Stage::Complete,22)] {
+            for (stage,face) in [(Stage::Waiting,26),(Stage::Running,11),(Stage::Failed,21),(Stage::Complete,22)] {
                 if self.desk.sessions.iter().any(|s|prefs.enabled(s.event.agent)&&s.event.stage==stage
                     &&(!matches!(stage,Stage::Complete|Stage::Failed)||s.seen.elapsed()<Duration::from_secs(12))){return face;}
             }
         }
-        if let Some((face,until))=self.dabai.reaction{if self.t<until{return face;}}
+        if self.pomo.running&&self.pomo.remaining<=60.0{return 28;}
+        if self.resident_power.1 && matches!(self.pet.state,Awake|Satisfied) {return 29;}
         match self.pet.state {Awake=>0,Curious=>3,Waking=>1,Happy=>2,Satisfied=>20,Music=>13,Worried=>8,Focused=>12,Dozing|Sleeping=>14}
     }
     pub(crate) fn react_face(&mut self,face:usize){self.dabai.reaction=Some((face,self.t+4.0));}

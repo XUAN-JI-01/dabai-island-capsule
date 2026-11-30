@@ -41,7 +41,7 @@ fn parse(agent:Agent, v:&Value)->Option<Event>{
         "PreToolUse"|"PermissionResult"=>Stage::Running,
         "PermissionRequest" if matches!(agent,Agent::Kimi|Agent::WorkBuddy)=>Stage::Waiting,
         "PermissionRequest"=>Stage::Approval,
-        "Notification" if matches!(get("notification_type"),"idle_prompt"|"elicitation_dialog")=>Stage::Waiting,
+        "Notification" if matches!(get("notification_type"),"idle_prompt"|"permission_prompt"|"elicitation_dialog")=>Stage::Waiting,
         "Stop"|"AfterAgent"=>Stage::Complete, "StopFailure"|"Interrupt"=>Stage::Failed, "SessionEnd"=>Stage::Closed, _=>return None,
     };
     let details=if stage==Stage::Approval {

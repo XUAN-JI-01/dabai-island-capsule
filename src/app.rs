@@ -2315,7 +2315,7 @@ impl App {
         (self.w.pos/content.max(1.0)).clamp(0.5,1.0)
     }
 
-    fn resident_fit(&self) -> f32 {
+    pub(crate) fn resident_fit(&self) -> f32 {
         #[cfg(feature = "sdk-js")]
         if !self.pinned_displays.is_empty() { return 1.0; }
         (self.resident_limit() / self.resident.target.width).min(1.0) * self.resident_squeeze()
@@ -2467,7 +2467,7 @@ impl App {
         self.update_media(env,&ctx);
         let bell=self.notification_bell().is_some()&&!self.compact_notices();
         self.resident_power=(env.battery,env.charging);
-        let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
+        let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.bar_quota_count(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
         let performance_bar=self.performance_on_bar();
         let performance_visible=!env.fullscreen_hidden && !env.screen_locked &&
             (if self.open {self.page==PERFORMANCE_PAGE} else {performance_bar && self.notice.is_none()});
@@ -2524,6 +2524,12 @@ impl App {
             }
             self.pinned_displays = displays;
             self.visible_plugin_pins.clear();
+        }
+        if !self.settings.minimal && self.notice.is_none(){
+            if let Some(title)=self.resident_session_title(){
+                let width=ctx.fonts(|f|f.layout_no_wrap(title.to_owned(),theme::font(11.0,W::Semibold),theme::WHITE).size().x).min(112.0)+22.0;
+                if layout.width+width+12.0<=self.resident_limit(){layout.append_slot(bar::AGENT_TITLE,width);}
+            }
         }
         if self.opts.fetch_lyrics { self.poll_lyrics(); }
         if self.island_lyrics_active() && layout.x[bar::MUSIC].is_some() {
@@ -2613,6 +2619,11 @@ impl App {
         let previous_circles=self.source_circles(win,raw_panel.translate(offset),badge,notice,message_sources.len());
         let cx=win.center().x+offset.x;
         let hit = if side {self.side_hit_rect(win,p_prev,self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx, top, p_prev))};
+        if !self.open {
+            self.dabai.hover_tab=if self.position_drag.is_none() && self.notice.is_none() && self.dabai.peek.is_none() && !self.dabai.hidden{
+                env.cursor.filter(|p|hit.contains(*p)).and_then(|p|self.resident_target(p,raw_panel.translate(offset)))
+            }else{None};
+        }
         let page_before=self.page;
         let previous_menu=self.shelf_menu_rect.take();
         let inside = env.cursor.is_some_and(|c| hit.contains(c) || previous_menu.is_some_and(|r|r.contains(c)));
@@ -2965,10 +2976,10 @@ impl App {
             let face_card=base.scaled(cx-origin.x,15.0,fit).shifted(0.0,y);
             let pet_x=cx-origin.x+self.resident.position(bar::PET);
             if !self.open && self.notice.is_none() && face_card.hit(pet_x-18.0,3.0,36.0,24.0,"dabai-pet-touch").on_hover_text("大白").clicked(){
-                const TOUCH:[usize;10]=[2,3,4,15,16,18,17,6,7,20];
+                const TOUCH:[usize;12]=[2,3,4,15,16,18,17,6,7,20,25,26];
                 self.react_face(TOUCH[self.dabai.taps%TOUCH.len()]);self.dabai.taps=self.dabai.taps.wrapping_add(1);
             }
-            self.pet.dabai_face=self.face_index();
+            self.pet.select_face(self.face_index(),self.t);
             self.pet.draw(&face_card.faded(pet_alpha),pet_x,self.t,palette);
         }
         let previous_scroll=self.content_scroll.take();
@@ -4123,6 +4134,11 @@ impl App {
         if compact_alpha>0.004 {
             let c=base.faded(compact_alpha);let c=if compact_alpha<0.8{c.ghost()}else{c};
             self.draw_quota_bar(&c,local_cx,&layout);
+            if let Some((x,title))=layout.x[bar::AGENT_TITLE].zip(self.resident_session_title()){
+                let width=layout.widths[bar::AGENT_TITLE];let left=local_cx+x-width/2.0;
+                crate::desk_ui::icon(&c,"bot",left,8.0,14.0,self.tab_color(&crate::dabai::Tab::Agent));
+                c.text(left+18.0,19.0,&c.fit(title,11.0,W::Semibold,width-18.0),11.0,W::Semibold,theme::WHITE,H::Left);
+            }
             if let Some(x)=layout.x[bar::PERFORMANCE] {self.performance_bar(&c,local_cx+x);}
             self.draw_wireless_bar(&c,local_cx,&layout);
             if let Some(x)=layout.x[bar::WEATHER] { self.draw_pill_weather(&c,local_cx+x,&layout); }
@@ -4404,7 +4420,7 @@ impl App {
             3 => return,
             4 => (crate::tr!("待办", "Tasks"), crate::tr!("清单", ""), theme::GREEN),
             5 => (crate::tr!("邮箱", "Mail"), "", theme::CYAN),
-            6 => (crate::tr!("AI", "AI "), crate::tr!("额度", "Usage"), theme::SOFT_GREEN),
+            6 => (crate::tr!("AI", "AI "), crate::tr!("额度", "Usage"), self.quota_page_tint()),
             8 if self.weather.solar_open => (crate::tr!("日出", "Sunrise "), crate::tr!("日落", "& Sunset"), theme::YELLOW),
             PERFORMANCE_PAGE => (crate::tr!("系统", "Performance"), crate::tr!("性能", ""), crate::performance_ui::CPU_COLOR),
             8 => (crate::tr!("当地", "Local "), crate::tr!("天气", "Weather"), theme::CYAN),

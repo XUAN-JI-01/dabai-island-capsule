@@ -28,13 +28,15 @@ pub(crate) struct SourceBadge {
     pub key:String, pub name:String, pub client:Option<crate::messenger::Messenger>,
     pub mail:bool, pub count:usize, pub latest:u64,
 }
-pub(crate) struct Session {pub event:Event, pub seen:Instant}
+pub(crate) struct Session {pub event:Event, pub seen:Instant, pub first:Instant, pub at:i64}
 pub(crate) struct Approval {pub id:u64,pub delivery:Delivery}
 #[derive(Default)]
 pub(crate) struct Desk {
     pub view:View, pub inbox:VecDeque<Message>, pub sessions:VecDeque<Session>, pub approvals:Vec<Approval>,
     pub selected:Option<u64>, pub source:Option<String>, pub approval:Option<u64>,
     pub connections: Option<Vec<(Agent, Connection)>>,
+    pub hook_sources:Vec<Agent>, pub local_sources:Vec<Agent>, pub activity_alert:Option<Stage>,
+    #[cfg(windows)] pub monitor:Option<crate::local_sessions::Monitor>,
     pub connection_feedback: String,
     pub setup:bool,pub feedback:String,pub overflow:bool,pub message_focus:Option<u64>,
     pub pending:Option<(u64,Instant)>,pub muted:HashSet<String>,
@@ -177,24 +179,63 @@ impl Desk {
     pub fn redact(&mut self) {
         for row in &mut self.inbox {row.sender.clear();if !row.body.is_empty(){row.body="".into();row.lines=0;}}
     }
+    fn note_activity(&mut self,stage:Stage){
+        let priority=|s|match s {Stage::Approval=>4,Stage::Waiting=>3,Stage::Failed|Stage::Complete=>2,Stage::Running=>1,_=>0};
+        if self.activity_alert.is_none_or(|earlier|priority(stage)>=priority(earlier)){self.activity_alert=Some(stage);}
+    }
     pub fn receive(&mut self,d:Delivery,locked:bool) {
         let event=d.event.clone();let id=self.next();
+        if !self.hook_sources.contains(&event.agent){self.hook_sources.push(event.agent);}
+        let previous=self.sessions.iter().find(|s|s.event.agent==event.agent&&s.event.session==event.session);
+        let first=previous.map(|s|s.first).unwrap_or_else(Instant::now);
+        if !locked && previous.is_none_or(|s|s.event.stage!=event.stage){self.note_activity(event.stage);}
         self.sessions.retain(|s|!(s.event.agent==event.agent&&s.event.session==event.session));
         if matches!(event.stage,Stage::Closed|Stage::Failed|Stage::Complete){
             self.approvals.retain(|r|r.delivery.event.agent!=event.agent||r.delivery.event.session!=event.session);
         }
-        self.sessions.push_front(Session{event,seen:Instant::now()}); self.sessions.truncate(128);
+        self.sessions.push_front(Session{event,seen:Instant::now(),first,at:chrono::Utc::now().timestamp_millis()}); self.sessions.truncate(128);
         if d.reply.is_some()&&!locked {
             if self.view==View::Agent {self.setup=false;}
             self.approvals.push(Approval{id,delivery:d});
             if self.approval.is_none(){self.approval=Some(id);}
         }
     }
+    #[cfg(windows)]
+    pub fn poll_local(&mut self,ctx:&eframe::egui::Context,prefs:&crate::dabai::Preferences,quiet:bool){
+        let mask=(prefs.enabled(Agent::Codex),prefs.enabled(Agent::WorkBuddy));
+        if !prefs.local_activity||quiet||mask==(false,false){self.monitor=None;return;}
+        if self.monitor.as_ref().is_none_or(|monitor|monitor.mask!=mask){
+            self.monitor=Some(crate::local_sessions::Monitor::start(mask,ctx.clone()));
+        }
+        while let Some(batch)=self.monitor.as_ref().and_then(|m|m.events.try_recv().ok()){
+            for sample in batch{
+                let e=sample.event;
+                if !self.local_sources.contains(&e.agent){self.local_sources.push(e.agent);}
+                let prior=self.sessions.iter().position(|s|s.event.agent==e.agent&&s.event.session==e.session);
+                if self.approvals.iter().any(|a|a.delivery.event.agent==e.agent&&a.delivery.event.session==e.session){continue;}
+                if prior.is_some_and(|i|self.sessions[i].at>=sample.at){continue;}
+                let now=Instant::now();
+                let elapsed=chrono::Utc::now().timestamp_millis().saturating_sub(sample.at).clamp(0,86_400_000) as u64;
+                let seen=now.checked_sub(Duration::from_millis(elapsed)).unwrap_or(now);
+                let previous=prior.and_then(|i|self.sessions.remove(i));
+                if sample.notify&&previous.as_ref().is_none_or(|s|s.event.stage!=e.stage){self.note_activity(e.stage);}
+                let first=previous.map_or(seen,|s|s.first.min(seen));
+                self.sessions.push_front(Session{event:e,seen,first,at:sample.at});
+            }
+            self.sessions.make_contiguous().sort_by_key(|s|std::cmp::Reverse(s.at));
+            self.sessions.truncate(128);
+        }
+    }
+    pub fn receipt(&self,agent:Agent,state:Connection)->&'static str{
+        if self.hook_sources.contains(&agent){"已收到工具事件"}
+        else if self.local_sources.contains(&agent){"已读取本机会话"}
+        else if state==Connection::Configured{"等待首个事件"}else{state.label()}
+    }
     #[cfg(test)]
     pub fn poll(&mut self,locked:bool){self.poll_enabled(locked,&Default::default());}
     pub fn poll_enabled(&mut self,locked:bool,prefs:&crate::dabai::Preferences){
-        self.approvals.retain(|a|prefs.enabled(a.delivery.event.agent));
-        while let Some(d)=self.receiver.as_ref().and_then(|rx|rx.try_recv().ok()){if prefs.enabled(d.event.agent){self.receive(d,locked);}}
+        self.approvals.retain(|a|prefs.island_approval&&prefs.enabled(a.delivery.event.agent));
+        while let Some(d)=self.receiver.as_ref().and_then(|rx|rx.try_recv().ok()){if prefs.enabled(d.event.agent){let defer=locked||(!prefs.island_approval&&d.event.stage==Stage::Approval);self.receive(d,defer);}}
         let now=Instant::now();
         self.approvals.retain(|a|!locked && a.delivery.expires>now && a.delivery.alive.load(Ordering::Acquire));
         if !self.approvals.iter().any(|a|Some(a.id)==self.approval){self.approval=self.approvals.first().map(|a|a.id);}
@@ -243,7 +284,7 @@ impl Connection {
     }
     pub fn connectable(self)->bool { matches!(self,Self::Available|Self::Partial) }
     pub fn action(self)->&'static str {
-        match self { Self::Missing|Self::Available=>"连接", Self::Partial=>"修复", Self::Configured=>"断开",
+        match self { Self::Missing|Self::Available=>"连接", Self::Partial=>"修复", Self::Configured=>"移除钩子",
             Self::Unreadable|Self::Manual=>"查看说明" }
     }
 }
@@ -256,7 +297,7 @@ fn json_hook_path(agent:Agent,profile:&std::path::Path)->std::path::PathBuf {
     match agent {
         Agent::Claude=>std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(||profile.join(".claude")).join("settings.json"),
         Agent::Codex=>std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(||profile.join(".codex")).join("hooks.json"),
-        Agent::WorkBuddy=>profile.join(".codebuddy/settings.json"),
+        Agent::WorkBuddy=>profile.join(".workbuddy/settings.json"),
         Agent::Kimi|Agent::Doubao=>unreachable!(),
     }
 }
@@ -308,6 +349,7 @@ impl Desk {
         }).collect());
     }
     pub fn connect_agent(&mut self, agent:Agent, install:bool) {
+        if !install{self.hook_sources.retain(|a|*a!=agent);}
         self.connection_feedback=configure(agent,install).unwrap_or_else(|e|format!("{}：{e}",agent.name()));
         self.detect_connections();
     }
@@ -335,13 +377,31 @@ pub(crate) fn configure(agent:Agent,install:bool)->Result<String,String>{
     if agent==Agent::Kimi{return crate::agent_sources::kimi(std::path::Path::new(&profile),&exe,install);}
     if agent==Agent::Doubao{return Ok("在方舟 Responses 调用方转发生命周期事件，接入示例见「会话与消息.md」。".into());}
     let path=json_hook_path(agent,std::path::Path::new(&profile));
-    if !install && !path.exists() {return Ok("已断开".into());}
+    let exe=exe.to_str().ok_or("程序路径无法编码")?;
+    configure_json(&path,agent,exe,install)?;
+    if agent==Agent::WorkBuddy {
+        let legacy=std::path::Path::new(&profile).join(".codebuddy/settings.json");
+        // This path was used by V1.2. Only edit it if this installation registered a handler.
+        let command=format!("\"{}\" --agent-hook workbuddy",exe.replace('\\',"/"));
+        let owned=std::fs::read_to_string(&legacy).ok()
+            .and_then(|s|serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{feff}')).ok())
+            .is_some_and(|j|EVENTS.into_iter().chain([last_event(agent)]).any(|ev|j["hooks"][ev].as_array().into_iter().flatten()
+                .filter_map(|g|g["hooks"].as_array()).flatten().any(|h|handler_matches(h,exe,agent.key(),&command))));
+        if owned {configure_json(&legacy,agent,exe,false)?;}
+    }
+    Ok(if !install {format!("已断开 {}。",agent.name())} else {match agent {
+        Agent::Codex=>"Codex 钩子已写入。需要岛上审批时，在 Codex「设置 → Hooks」或 /hooks 确认。".into(),
+        Agent::Claude=>"Claude Code 已配置。新开会话，在工具提示时确认 Hook。".into(),
+        _=>format!("{} 已配置。新开会话后即可查看状态。",agent.name()),
+    }})
+}
+fn configure_json(path:&std::path::Path,agent:Agent,exe:&str,install:bool)->Result<(),String>{
+    if !install && !path.exists() {return Ok(());}
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e|e.to_string())?;
     let old=match std::fs::read(&path){Ok(b)=>Some(b),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.to_string())};
     let mut doc:serde_json::Value=match &old{Some(b)=>serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(b)).map_err(|_|"原有配置无法解析，已保留原文件")?,None=>serde_json::json!({})};
     let obj=doc.as_object_mut().ok_or("原有配置格式不兼容")?;
     let hooks=obj.entry("hooks").or_insert_with(||serde_json::json!({})).as_object_mut().ok_or("原有 hooks 格式不兼容")?;
-    let exe=exe.to_str().ok_or("程序路径无法编码")?;
     let provider=agent.key();
     // Codex accepts a command string on Windows. Avoid shell expansion in unusual install paths.
     if exe.contains(['%','!','"','\n','\r','$','`']) {return Err("请将程序移至路径只含常规字符的目录再接入".into());}
@@ -368,9 +428,5 @@ pub(crate) fn configure(agent:Agent,install:bool)->Result<String,String>{
     let mut data=serde_json::to_vec_pretty(&doc).map_err(|e|e.to_string())?;data.push(b'\n');
     if old.as_deref().is_some_and(|bytes|bytes.starts_with(&[0xef,0xbb,0xbf])){data.splice(..0,[0xef,0xbb,0xbf]);}
     if old.as_deref()!=Some(data.as_slice()){crate::model::atomic_write(&path,&data).map_err(|e|e.to_string())?;}
-    Ok(if !install {format!("已断开 {}。",agent.name())} else {match agent {
-        Agent::Codex=>"Codex 已配置。在 Codex 的「设置 → Hooks」或 /hooks 确认，然后新开会话。".into(),
-        Agent::Claude=>"Claude Code 已配置。新开会话，在工具提示时确认 Hook。".into(),
-        _=>format!("{} 已配置。新开会话后即可查看状态。",agent.name()),
-    }})
+    Ok(())
 }

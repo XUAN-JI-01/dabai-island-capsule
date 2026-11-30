@@ -5,8 +5,8 @@ macro_rules! pair {
         [include_bytes!(concat!("../assets/dabai-faces/",$n,"-0-ink.svg")).as_slice(), include_bytes!(concat!("../assets/dabai-faces/",$n,"-1-ink.svg")).as_slice()]
     ]};
 }
-const FACES:[[[&[u8];2];2];25]=[pair!("00"),pair!("01"),pair!("02"),pair!("03"),pair!("04"),pair!("05"),pair!("06"),pair!("07"),pair!("08"),pair!("09"),pair!("10"),pair!("11"),pair!("12"),pair!("13"),pair!("14"),pair!("15"),pair!("16"),pair!("17"),pair!("18"),pair!("19"),pair!("20"),pair!("21"),pair!("22"),pair!("23"),pair!("24")];
-pub(crate) const NAMES:[&str;25]=["平静","开心","脸红","眨眼","心动","注意","生气","哭泣","担心","惊喜","思考","灵感","专注","听歌","打盹","飞吻","调皮","用力","害羞","得意","抱心","受挫","庆祝","饼干","礼物"];
+const FACES:[[[&[u8];2];2];30]=[pair!("00"),pair!("01"),pair!("02"),pair!("03"),pair!("04"),pair!("05"),pair!("06"),pair!("07"),pair!("08"),pair!("09"),pair!("10"),pair!("11"),pair!("12"),pair!("13"),pair!("14"),pair!("15"),pair!("16"),pair!("17"),pair!("18"),pair!("19"),pair!("20"),pair!("21"),pair!("22"),pair!("23"),pair!("24"),pair!("25"),pair!("26"),pair!("27"),pair!("28"),pair!("29")];
+pub(crate) const NAMES:[&str;30]=["平静","开心","脸红","眨眼","心动","注意","生气","哭泣","担心","惊喜","思考","灵感","专注","听歌","打盹","飞吻","调皮","用力","害羞","得意","抱心","受挫","庆祝","饼干","礼物","收到来信","侧耳倾听","搬运文件","专注冲刺","充电中"];
 pub(crate) fn image(face:usize,blink:bool,dark_ink:bool)->egui::Image<'static>{
     let i=face.min(FACES.len()-1);let b=usize::from(blink);
     egui::Image::from_bytes(format!("bytes://dabai/face-{i}-{b}-{dark_ink}.svg"),FACES[i][usize::from(dark_ink)][b])

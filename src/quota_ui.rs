@@ -113,6 +113,8 @@ impl State {
     }
 }
 fn accent_color(accent:Accent,provider:Provider)->Color32{
+    if accent==Accent::Brand&&provider==Provider::Codex{return Color32::from_rgb(105,167,245);}
+    if accent==Accent::Brand&&provider==Provider::WorkBuddy{return Color32::from_rgb(46,193,143);}
     if accent==Accent::Brand&&provider==Provider::DeepSeek{return Color32::from_rgb(77,107,254);}
     let accent=if accent==Accent::Brand{match provider{Provider::Codex|Provider::OpenCodeGo|Provider::Kiro=>Accent::Violet,Provider::Claude=>Accent::Orange,Provider::Kimi=>Accent::Blue,Provider::GrokBot=>Accent::Green,Provider::Gemini=>Accent::Cyan,Provider::ZCode|Provider::Glm|Provider::Doubao=>Accent::Blue,Provider::WorkBuddy=>Accent::Green,Provider::DeepSeek=>Accent::Blue,Provider::MiniMax=>Accent::Pink,_=>Accent::Cyan}}else{accent};
     let (r,g,b)=match accent{Accent::Brand|Accent::Violet=>(142,67,255),Accent::Orange=>(255,116,26),Accent::Blue=>(40,126,255),Accent::Cyan=>(0,213,242),Accent::Pink=>(255,43,132),Accent::Gold=>(255,190,0),Accent::Green=>(52,221,145)};
@@ -503,30 +505,49 @@ impl App {
     pub fn quota_pending(&mut self,accounts:&[Account]){self.quota.busy.extend(accounts.iter().filter(|a|a.can_refresh()).map(|a|a.id.clone()));}
     pub fn quota_event(&mut self,event:quota::Event){self.quota.receive(event);}
     pub fn quota_set_source(&mut self,path:std::path::PathBuf){self.quota.source=path.to_string_lossy().into_owned();}
+    pub(crate) fn jimeng_on_bar(&self)->bool{
+        self.settings.dabai.jimeng_pinned && self.settings.dabai.jimeng_enabled && self.settings.visible_pages[6] &&
+            !self.settings.minimal && self.notification_bell().is_none()
+    }
+    pub(crate) fn bar_quota_count(&self)->usize{self.quota_bar_indices().len()+usize::from(self.jimeng_on_bar())}
+    fn jimeng_short(&self)->String{
+        self.dabai.jimeng.balance.map(|n|side_amount(n,"")).unwrap_or_else(||"—".into())
+    }
+    pub(crate) fn draw_jimeng_pin(&self,c:&Card,x:f32,y:f32){
+        crate::desk_ui::icon(c,"coins",x-7.5,y-7.5,15.0,crate::jimeng::BRAND);
+    }
     pub(crate) fn quota_bar_indices(&self)->Vec<usize>{
         if !self.quota.config.enabled || !self.quota.config.compact || !self.settings.visible_pages[6] || self.settings.minimal || self.notification_bell().is_some(){return vec![];}
         self.quota.config.pinned_indices()
     }
     /// 常驻胶囊里每个额度槽的实际宽度：图标右侧跟数字的账号需要额外占位。
     pub(crate) fn quota_balance_layout(&self,ctx:&egui::Context)->Vec<(usize,f32)>{
-        self.quota_bar_indices().iter().enumerate().filter_map(|(position,index)|{
+        let indices=self.quota_bar_indices();
+        let mut widths:Vec<_>=indices.iter().enumerate().filter_map(|(position,index)|{
             let account=&self.quota.config.accounts[*index];
-            let extra=if let Some(text)=self.quota.tail_text(&account.id){ctx.fonts(|fonts|fonts.layout_no_wrap(text,theme::font(theme::size::PILL_CLOCK,W::Bold),theme::WHITE).size().x).ceil()+6.0}
+            let extra=if let Some(text)=self.quota.tail_text(&account.id){ctx.fonts(|fonts|fonts.layout_no_wrap(text,theme::font(11.0,W::Semibold),theme::WHITE).size().x).ceil()+1.0}
                 else if account.provider.balance()&&self.quota.balance_loading(&account.id){22.0}
                 else{return None;};
             Some((position,extra))
-        }).collect()
+        }).collect();
+        if self.jimeng_on_bar(){
+            let width=ctx.fonts(|f|f.layout_no_wrap(self.jimeng_short(),theme::font(11.0,W::Semibold),theme::WHITE).size().x).ceil()+1.0;
+            widths.push((indices.len(),width));
+        }
+        widths
     }
     pub(crate) fn draw_quota_bar(&mut self,c:&Card,cx:f32,layout:&crate::bar_layout::Layout){
         let indices=self.quota_bar_indices();let mut chosen=None;
         for (position,i)in indices.iter().enumerate(){
-            let alpha=layout.pet_clearance(crate::bar_layout::quota_slot(position));
+            let slot=crate::bar_layout::quota_slot(position);
+            let Some(center)=layout.x.get(slot).copied().flatten() else{continue;};
+            let alpha=layout.pet_clearance(slot);
             let faded=c.faded(alpha);let faded=if alpha<0.8{faded.ghost()}else{faded};let c=&faded;
-            let a=&self.quota.config.accounts[*i];let x=cx+layout.x[crate::bar_layout::quota_slot(position)].unwrap();
+            let a=&self.quota.config.accounts[*i];let x=cx+center;
             let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
             if a.provider.balance(){
                 let wide=true;let extra=if wide{layout.widths[crate::bar_layout::quota_slot(position)]-27.0}else{0.0};let icon_x=x-extra/2.0;
-                if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(a),icon_x,15.0,22.0);}else{deepseek_badge(c,self.quota_badge_skin(),icon_x,15.0,24.0);}
+                if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(a),icon_x,15.0,16.0);}else{deepseek_badge(c,self.quota_badge_skin(),icon_x,15.0,17.0);}
                 let loading=self.quota.balance_loading(&a.id);let stale=self.quota.stale.contains_key(&a.id);
                 if stale||(!loading&&snapshot.is_none()){
                     c.circle(icon_x+9.0,24.0,3.8,Color32::BLACK);
@@ -536,7 +557,7 @@ impl App {
                     if let Some(text)=self.quota.balance_text(&a.id){
                         let wallet=snapshot.and_then(|s|s.wallet.as_ref());
                         let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
-                        c.text(icon_x+18.0,21.0,&text,theme::size::PILL_CLOCK,W::Bold,color,H::Left);
+                        c.text(icon_x+11.0,19.0,&text,11.0,W::Semibold,color,H::Left);
                     }else if loading{
                         let active=(self.t*3.0) as usize%3;
                         for dot in 0..3{c.circle(icon_x+20.0+dot as f32*5.0,15.0,1.65,theme::GRAY.gamma_multiply(if dot==active{1.0}else{0.35}));}
@@ -548,18 +569,37 @@ impl App {
             // 有具体点数的额度（如 Kiro）在环右侧跟一段剩余点数，与余额类的排布一致。
             let extra=(layout.widths[crate::bar_layout::quota_slot(position)]-27.0).max(0.0);
             let x=if extra>0.0{x-extra/2.0}else{x};
-            ring(c,a,snapshot,x,15.0,27.0,accent_colors(&self.quota.config,a));
-            if extra>0.0{let stale=self.quota.stale.contains_key(&a.id);if let Some(text)=self.quota.tail_text(&a.id){c.text(x+15.5,21.0,&text,theme::size::PILL_CLOCK,W::Bold,if stale{theme::GRAY}else{theme::WHITE},H::Left);}}
+            ring(c,a,snapshot,x,15.0,17.0,accent_colors(&self.quota.config,a));
+            if extra>0.0{let stale=self.quota.stale.contains_key(&a.id);if let Some(text)=self.quota.tail_text(&a.id){c.text(x+11.0,19.0,&text,11.0,W::Semibold,if stale{theme::GRAY}else{theme::WHITE},H::Left);}}
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(x+10.0,24.0,4.5,Color32::from_gray(225));c.text(x+10.0,26.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
             let summary=self.quota_ring_summary(a,snapshot);
             if bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){chosen=Some(a.id.clone());}
         }
+        if self.jimeng_on_bar(){
+            let slot=crate::bar_layout::quota_slot(indices.len());
+            if let Some(center)=layout.x.get(slot).copied().flatten(){
+                let width=layout.widths[slot];let left=cx+center-width/2.0;
+                let icon_x=left+13.5;
+                self.draw_jimeng_pin(c,icon_x,15.0);
+                c.text(icon_x+11.0,19.0,&self.jimeng_short(),11.0,W::Semibold,theme::WHITE,H::Left);
+                let tip=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"待更新".into());
+                if bar_tooltip(c.hit(left,1.0,width,28.0,"jimeng-pin"),format!("即梦积分 · {tip}")).clicked(){
+                    self.dabai.jimeng.selected=true;self.show_page(6);
+                }
+            }
+        }
         if let Some(id)=chosen{
+            self.dabai.jimeng.selected=false;
             #[cfg(feature = "sdk-js")]
             {self.quota.selected_plugin=None;}
             self.quota.config.selected=id;self.quota.config.save();self.show_page(6);
         }
+    }
+    pub(crate) fn quota_page_tint(&self)->Color32{
+        if self.dabai.jimeng.selected{return crate::jimeng::BRAND;}
+        self.quota.config.selected_index().and_then(|i|self.quota.config.accounts.get(i))
+            .map_or(crate::jimeng::BRAND,|a|accent_colors(&self.quota.config,a)[0])
     }
     pub(crate) fn page_quota(&mut self,c:&Card,header:&Card){
         if header.hit(303.0,8.0,32.0,21.0,"quota-refresh").on_hover_text(crate::tr!("刷新额度", "Refresh quota")).clicked(){
@@ -585,7 +625,7 @@ impl App {
                     let a=&self.quota.config.accounts[index];
                     (a.alias.as_str(),format!("quota-account-{}",a.id),format!("{} · {}",a.provider.display_name(),a.alias),accent_colors(&self.quota.config,a))
                 },
-                Source::Jimeng=>("即梦","quota-jimeng".into(),"即梦画布积分".into(),[Color32::from_rgb(40,154,136),Color32::from_rgb(110,218,190)]),
+                Source::Jimeng=>("即梦","quota-jimeng".into(),"即梦画布积分".into(),[crate::jimeng::BRAND,crate::jimeng::BRAND]),
             };
             let x=59.0+column as f32*99.0;let on=start+column==pos;let color=colors[0];
             let(r,b)=crate::paint::capsule(c,x,30.0,94.0,21.0,&hit,if on{Color32::from_rgb(color.r()/5,color.g()/5,color.b()/5)}else{Color32::BLACK},theme::BTN_HOVER);
@@ -621,12 +661,26 @@ impl App {
                 c.hit(x,y-6.0,width,8.0,("quota-update-time",&a.id)).on_hover_text(tooltip);
             }
         }
+        if a.provider==Provider::Codex{
+            let windows=snapshot.map(Snapshot::rings).unwrap_or_default();
+            let primary=windows.first();
+            let value=primary.map(|w|w.value_text()).unwrap_or_else(||"—".into());
+            let label=primary.map(|w|crate::tr!("{}剩余","{} remaining";w.display_label())).unwrap_or_else(||crate::tr!("剩余额度","Remaining quota").into());
+            let plan=snapshot.map(|s|s.plan.as_str()).filter(|s|!s.is_empty()).unwrap_or("Codex");
+            let mut details=vec![("套餐".into(),plan.to_string())];
+            for w in windows.iter().skip(1).take(2){details.push((w.display_label().to_string(),w.value_text()));}
+            let status=primary.and_then(|w|w.reset).map(|at|reset_text(Some(at),&chrono::Local::now()))
+                .or_else(||result.and_then(|r|r.as_ref().err().cloned())).unwrap_or_else(||if primary.is_none(){"等待更新额度".into()}else{String::new()});
+            crate::jimeng::summary(c,&label,&value,&status,&details,colors[0]);
+            return;
+        }
         if a.provider==Provider::WorkBuddy{
             let credits=snapshot.and_then(|s|s.credits.as_ref());
             let value=credits.map(|cr|crate::jimeng::amount(cr.remaining)).unwrap_or_else(||"—".into());
             let packages=credits.map(|cr|cr.packages.iter().map(|(k,v)|(k.clone(),crate::jimeng::amount(*v))).collect::<Vec<_>>()).unwrap_or_default();
             let details=if packages.is_empty(){vec![("来源".to_owned(),"WorkBuddy".to_owned())]}else{packages};
-            let status=self.quota.stale.get(&a.id).map(String::as_str).or_else(||result.and_then(|r|r.as_ref().err().map(String::as_str))).unwrap_or("WorkBuddy 积分");
+            let status=self.quota.stale.get(&a.id).map(String::as_str).or_else(||result.and_then(|r|r.as_ref().err().map(String::as_str)))
+                .unwrap_or(if credits.is_some(){""}else{"等待更新积分"});
             crate::jimeng::summary(c,"可用积分",&value,status,&details,colors[1]);
             return;
         }
@@ -1397,7 +1451,7 @@ impl App {
         let summary;
         if a.provider.balance(){
             let icon_y=mid-7.0;
-            if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(&a),cx,icon_y,20.0);}else{deepseek_badge(c,self.quota_badge_skin(),cx,icon_y,22.0);}
+            if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(&a),cx,icon_y,16.0);}else{deepseek_badge(c,self.quota_badge_skin(),cx,icon_y,17.0);}
             let loading=self.quota.balance_loading(&a.id);let stale=self.quota.stale.contains_key(&a.id);
             if stale||(!loading&&snapshot.is_none()){
                 c.circle(cx+8.0,icon_y+8.0,3.6,Color32::BLACK);
@@ -1420,7 +1474,7 @@ impl App {
                 summary=crate::tr!("正在更新", "Updating").into();
             }else{summary=crate::tr!("余额暂不可用", "Balance unavailable").into();}
         }else{
-            ring(c,&a,snapshot.as_ref(),cx,mid,26.0,accent_colors(&self.quota.config,&a));
+            ring(c,&a,snapshot.as_ref(),cx,mid,17.0,accent_colors(&self.quota.config,&a));
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(cx+10.0,mid+9.0,4.5,Color32::from_gray(225));c.text(cx+10.0,mid+11.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
             summary=self.quota_ring_summary(&a,snapshot.as_ref());

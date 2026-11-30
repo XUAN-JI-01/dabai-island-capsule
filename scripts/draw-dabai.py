@@ -1,4 +1,4 @@
-"""Vector redraw of XUAN-JI's 25 expressions. Coordinates share one optical grid."""
+"""Vector redraw of XUAN-JI's island expressions. Coordinates share one optical grid."""
 from pathlib import Path
 
 out=Path(__file__).resolve().parents[1]/'assets'/'dabai-faces'
@@ -56,9 +56,20 @@ def illustration(i,blink):
         f+=disc(33.5,30.5,8,'#e7a04c')
         for x,y in [(29,28),(33,25),(38,29),(32,32),(36,35)]:f+=disc(x,y,1,'#93572c')
     if i==24:f+=rect(24,27,20,11,1,yellow)+rect(23,25,22,4,1,'#ffac44')+rect(32,25,3,13,0,'#ff745e')+line('M34 25 Q25 25 29 21 Q31 20 34 25 Q37 19 40 22 Q42 25 34 25','#ff745e',1.5)
+    if i==25: # Mail arrived: a sealed envelope tipped toward the cheek.
+        f+=rect(43,4,16,11,2,'#73cda3')+line('M44 6 51 11 58 6',white,1.3)+line('M39 7 42 7 M37 11 40 11',blue,1.2)
+    if i==26: # Listening: three dots in a speech bubble.
+        f+=path('M45 4 Q45 2 48 2 H59 Q62 2 62 5 V10 Q62 13 59 13 H52 L48 16 V13 Q45 13 45 10Z','#bba2ec')
+        for x in (49,53.5,58):f+=disc(x,7.5,.95,black)
+    if i==27: # Carrying a file folder with both hands.
+        f+=path('M22 29 V24 H31 L33 27 H45 V37 H22Z','#dca959')+path('M21 29 H46 L44 37 H23Z','#ffe09b')+disc(23,32,2.3,white)+disc(44,32,2.3,white)
+    if i==28: # One minute left on the focus timer.
+        f+=disc(55,9,7,'#ffaf79')+line('M53 1 57 1 M55 5 55 9 58 10',black,1.5)+line('M45 5 42 4 M46 10 42 10',yellow,1.4)
+    if i==29: # A small charging spark.
+        f+=path('M56 0 48 10 H53 L51 16 61 6 H56Z','#7bd696')+sparkle(46,4,2,yellow)
     if i in (20,23,24):f+=disc(25,34,4.5,black)+disc(25,34,3.1,white)+disc(42,34,4.5,black)+disc(42,34,3.1,white)
     return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 67 40" width="67" height="40">'+f+'</svg>'
-for n in range(25):
+for n in range(30):
     for b in (0,1):
         art = illustration(n,b)
         (out/f'{n:02}-{b}.svg').write_text(art, encoding='utf-8')

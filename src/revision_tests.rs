@@ -126,6 +126,7 @@ fn capsule_desk_quota_strip_reacts_to_add_hide_remove_without_restart() {
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.dabai.agent=true;h.app.settings.dabai.quota=true;
     h.app.dabai.foreground=Some(crate::dabai::Tab::Agent);
+    h.app.choose_tab(&crate::dabai::Tab::Agent);h.app.reveal_unread();
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     h.app.quota.config.accounts.clear();
     let id=h.app.quota.config.connect_workbuddy("demo".into(),"测试余额".into());
@@ -136,4 +137,84 @@ fn capsule_desk_quota_strip_reacts_to_add_hide_remove_without_restart() {
     assert!(crate::model::Settings::load().dabai.hidden_agent_quotas.contains(&id));
     h.app.settings.dabai.hidden_agent_quotas.clear();h.frame(vec![]);assert!(visible(&h));
     h.app.quota.config.accounts.retain(|a|a.id!=id);h.frame(vec![]);assert!(!visible(&h));
+}
+
+#[test]
+fn capsule_desk_hover_selects_the_account_under_the_pointer() {
+    use crate::{bar_layout, dabai::Tab, quota::{Account, Provider, Snapshot, Window}};
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.visible_pages[6]=true;
+    h.app.settings.show_clock=true;
+    h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
+    h.app.settings.visible_pages[0]=true;
+    h.media=crate::smtc::NowPlaying{title:"示例歌曲".into(),artist:"示例音乐人".into(),source:"Spotify.exe".into(),playing:true,playback_type:crate::smtc::MediaKind::Music,..Default::default()};
+    h.app.settings.dabai.jimeng_enabled=true;
+    h.app.settings.dabai.jimeng_pinned=true;
+    h.app.dabai.jimeng.last=Some(Instant::now());
+    h.app.dabai.jimeng.balance=Some(3153.0);
+    h.app.dabai.jimeng.checked="09:41".into();
+    for (id,provider) in [("Codex",Provider::Codex),("WorkBuddy",Provider::WorkBuddy)] {
+        h.app.quota.config.accounts.push(Account{id:id.into(),provider,alias:id.into(),source:Default::default(),slot:None,enabled:true,pinned:true});
+        let snapshot=if provider==Provider::Codex {Snapshot{plan:"Plus".into(),windows:vec![
+            Window{label:"5 小时".into(),seconds:Some(18_000),remaining:79.0,reset:None,amount:None},
+            Window{label:"本周".into(),seconds:Some(604_800),remaining:53.0,reset:None,amount:None}],..Default::default()}}
+            else{crate::quota::workbuddy::parse(&serde_json::json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":3260}],
+                "CreditGroups":[{"Kind":"plan_base","CycleRemainCapacity":3000},{"Kind":"benefit","CycleRemainCapacity":260}]}})).unwrap()};
+        h.app.quota.rows.insert(id.into(),Ok(snapshot));
+    }
+    let win=Rect::from_min_size(Pos2::ZERO,egui::vec2(WIN_W,WIN_H));
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    h.app.reveal_unread();h.app.show_page(6);
+    capture(&mut h,&mut raster,"");
+    for (slot,page,source,shot) in [
+        (bar_layout::CLOCK,1,None,None),
+        (bar_layout::MUSIC,0,None,None),
+        (bar_layout::quota_slot(0),6,Some("Codex"),Some("v13-codex.png")),
+        (bar_layout::quota_slot(1),6,Some("WorkBuddy"),Some("v13-workbuddy.png")),
+        (bar_layout::quota_slot(2),6,Some("@jimeng"),Some("v13-jimeng.png"))] {
+        h.hover(Pos2::new(1.0,WIN_H-2.0),5.0);
+        assert!(!h.app.open,"resident slot {slot} should be closed before testing hover");
+        let layout=h.app.resident.current();
+        let pointer=Pos2::new(WIN_W/2.0+layout.x[slot].expect("visible bar item")*h.app.resident_fit(),12.0);
+        assert_eq!(h.app.resident_target(pointer,win),Some((Tab::Page(page),source.map(str::to_owned))));
+        h.hover(pointer,0.8);
+        assert!(h.app.open);assert_eq!(h.app.page(),page);
+        if let Some(name)=shot {
+            assert_eq!(h.app.dabai.jimeng.selected,source==Some("@jimeng"));
+            if !h.app.dabai.jimeng.selected {assert_eq!(Some(h.app.quota.config.selected.as_str()),source);}
+            h.frame(vec![egui::Event::PointerGone]);
+            let atlas=h.ctx.fonts(|f|f.image());
+            raster.update_textures(&egui::TexturesDelta{set:vec![(egui::TextureId::Managed(0),egui::epaint::ImageDelta::full(atlas,egui::TextureOptions::LINEAR))],free:vec![]});
+            capture(&mut h,&mut raster,name);
+        }
+    }
+    let all=h.app.toolbar(true);
+    assert_eq!(all.iter().filter(|t|**t==Tab::Page(10)).count(),1);
+    for (agent,id,project,stage,task) in [(Agent::Codex,"example-layout","桌面胶囊",Stage::Running,"调整常驻栏间距"),
+        (Agent::Claude,"example-review","主题设计",Stage::Waiting,"等待确认配色"),
+        (Agent::WorkBuddy,"example-assets","发布素材",Stage::Complete,"图标已整理")] {
+        let mut delivery=event(agent,id,stage,task).0;
+        delivery.event.workspace=project.into();
+        h.app.desk.receive(delivery,false);
+    }
+    h.app.choose_tab(&Tab::Agent);h.app.reveal_unread();
+    capture(&mut h,&mut raster,"v13-overview.png");
+}
+
+#[test]
+fn capsule_desk_old_page_order_recovers_one_wireless_page() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let dir=std::path::PathBuf::from(std::env::var_os("DAOZAI_DATA_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.txt"),"page_order=1,0,2,3,4,6,7,8,9,10,10\n").unwrap();
+    h.app.settings=crate::model::Settings::load();
+    let sorted=&h.app.settings.page_order;
+    assert_eq!(&sorted[..2],&[1,0]);
+    for i in 0..sorted.len(){assert_eq!(sorted.iter().filter(|&&p|p==i).count(),1);}
+    let all=h.app.toolbar(true);
+    assert_eq!(all.iter().filter(|t|**t==crate::dabai::Tab::Page(10)).count(),1);
 }

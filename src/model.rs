@@ -516,8 +516,10 @@ impl Settings {
                 "hide_page_arrows" => s.hide_page_arrows = v == "1",
                 "page_order" => {
                     if let Ok(order)=v.split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>() {
-                        if (8..=s.page_order.len()).contains(&order.len()) && (0..order.len()).all(|page|order.contains(&page)) {
-                            s.page_order[..order.len()].copy_from_slice(&order);
+                        if (8..=s.page_order.len()).contains(&order.len()) && order.iter().all(|&p|p<s.page_order.len()) {
+                            let mut pages=Vec::new();
+                            for page in order.into_iter().chain(s.page_order){if !pages.contains(&page){pages.push(page);}}
+                            s.page_order.copy_from_slice(&pages);
                         }
                     }
                 }

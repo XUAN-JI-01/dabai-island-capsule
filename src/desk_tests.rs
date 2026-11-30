@@ -77,6 +77,7 @@ fn capsule_desk_one_click_connections_show_actual_first_session(){
     h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
     h.app.dabai.foreground=Some(crate::dabai::Tab::Agent);
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    h.app.choose_tab(&crate::dabai::Tab::Agent);h.app.reveal_unread();
     capture(&mut h,&mut raster,"agent-start.png");
     assert!(!codex.join("hooks.json").exists());
     h.click_text("连接已检测工具");
@@ -91,10 +92,10 @@ fn capsule_desk_one_click_connections_show_actual_first_session(){
     capture(&mut h,&mut raster,"agent-connected.png");h.click_text("接入工具");
     capture(&mut h,&mut raster,"agent-connections.png");
     assert!(h.app.desk.setup);
-    for expected in ["已收到会话","已配置 · 等待会话","未发现配置","API 接入"]{
+    for expected in ["已收到工具事件","等待首个事件","未发现配置","API 接入"]{
         assert!(labels(&h).iter().any(|label|label==expected),"{expected}");
     }
-    h.click_text("断开");
+    h.click_text("移除钩子");
     assert!(h.app.desk.connections.as_ref().unwrap().contains(&(Agent::Claude,Connection::Available)));
     let persisted:serde_json::Value=serde_json::from_slice(&std::fs::read(claude.join("settings.json")).unwrap()).unwrap();
     assert_eq!(persisted["theme"],"dark");
@@ -122,7 +123,7 @@ fn capture(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str){
         raster.update_textures(&out.textures_delta);final_shape=Some(out.shapes);
     }
     h.shapes=final_shape.unwrap();
-    if let Some(dir)=std::env::var_os("CAPSULE_DESK_SHOTS"){
+    if let Some(dir)=std::env::var_os("CAPSULE_DESK_SHOTS").filter(|_|!filename.is_empty()){
         // Pointer frames handled by the interaction harness may have uploaded new glyphs.
         let atlas=h.ctx.fonts(|fonts|fonts.image());
         raster.update_textures(&egui::TexturesDelta{set:vec![(egui::TextureId::Managed(0),egui::epaint::ImageDelta::full(atlas,egui::TextureOptions::LINEAR))],free:vec![]});
@@ -153,6 +154,7 @@ fn capsule_desk_native_hover_preemption_and_actions(){
     h.app.desk.receive(event(Agent::Codex,"cx-72ac934",Stage::Waiting,"需要你确认测试范围").0,false);
     h.app.desk.receive(event(Agent::Codex,"cx-ac64d31",Stage::Complete,"已完成图标资源整理").0,false);
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    h.app.choose_tab(&crate::dabai::Tab::Agent);h.app.reveal_unread();
     capture(&mut h,&mut raster,"agent.png");assert_eq!(h.app.desk.view,View::Agent);assert!(h.app.progress()>0.95);
     let (pending,rx)=event(Agent::Claude,"cc-8e40b12",Stage::Approval,"Bash");h.app.desk.receive(pending,false);
     capture(&mut h,&mut raster,"approval.png");h.click_text("拒绝");assert_eq!(rx.try_recv().unwrap(),2);
@@ -238,7 +240,7 @@ fn capsule_desk_dabai_settings_window_pages() {
         *target.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
     });
     let mut raster=crate::preview_raster::Raster::new(720,620);
-    for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","显示额度环"]),
+    for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","会话来源"]),
         (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","作者   XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
         (14,crate::settings_theme::SettingsTheme::Dark,vec!["贴边隐藏","永不自动贴边","闲置时贴边","仅点击唤出"]),
         (10,crate::settings_theme::SettingsTheme::Light,vec!["页面管理","功能页面","展开时显示功能图标"])]{

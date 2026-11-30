@@ -21,7 +21,7 @@ pub(crate) fn icon(c:&Card,key:&str,x:f32,y:f32,size:f32,color:Color32){
 fn icon_button(c:&Card,key:&str,label:&str,id:impl std::hash::Hash,x:f32,active:bool,tint:Color32)->bool{
     let b=c.hit(x,4.0,23.0,23.0,id).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if active||b.hovered(){c.fill(x,4.0,23.0,23.0,7.0,Color32::from_white_alpha(if active{32}else{18}));}
-    icon(c,key,x+4.0,8.0,15.0,if active{tint}else{theme::GRAY});
+    icon(c,key,x+4.0,8.0,15.0,if active||b.hovered(){tint}else{tint.gamma_multiply(0.88)});
     c.live&&b.clicked()
 }
 fn region(c:&Card,id:impl std::hash::Hash,top:f32,bottom:f32)->egui::Ui{
@@ -60,18 +60,27 @@ fn request_text(details:&str)->String{
     }
     details.to_owned()
 }
+fn message_tint(source:&str)->Color32{
+    let s=source.to_lowercase();
+    let rgb=if s.contains("企业微信")||s.contains("wecom"){[76,153,248]}
+        else if s.contains("微信")||s.contains("wechat"){[49,199,115]}
+        else if s.contains("飞书")||s.contains("lark")||s.contains("feishu"){[85,140,255]}
+        else if s.contains("钉钉")||s.contains("ding"){[72,158,255]}
+        else if s.contains("qq"){[64,185,239]}else if s.contains("gmail"){[235,105,83]}
+        else if s.contains("邮箱")||s.contains("邮件")||s.contains("mail")||s.contains("outlook"){[91,165,243]}
+        else{[163,173,202]};
+    Color32::from_rgb(rgb[0],rgb[1],rgb[2])
+}
 fn stage_color(s:Stage)->Color32{
     match s {Stage::Running=>GREEN,Stage::Waiting=>PINK,Stage::Approval=>AMBER,Stage::Failed=>theme::RED_TOP,_=>theme::GRAY}
 }
-fn quota_ring(ui:&mut egui::Ui,remaining:Option<f32>,color:Color32){
-    let (rect,_)=ui.allocate_exact_size(egui::vec2(14.0,16.0),egui::Sense::hover());
-    let center=rect.center();
-    ui.painter().circle_stroke(center,5.3,egui::Stroke::new(1.6,Color32::from_white_alpha(55)));
-    if let Some(remaining)=remaining{
-        let arc=std::f32::consts::TAU*(remaining/100.0).clamp(0.0,1.0);
-        let points=(0..=24).map(|i|center+egui::Vec2::angled(-std::f32::consts::FRAC_PI_2+arc*i as f32/24.0)*5.3).collect();
-        ui.painter().add(egui::Shape::line(points,egui::Stroke::new(1.8,color)));
-    }else{ui.painter().circle_filled(center,1.5,color);}
+fn account_readout(ui:&mut egui::Ui,label:&str,value:&str,color:Color32)->egui::Response{
+    let (rect,mark)=ui.allocate_exact_size(egui::vec2(6.0,14.0),egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(),2.6,color);
+    let name=ui.label(small(label,theme::GRAY));
+    let amount=ui.label(small(value,theme::WHITE).strong());
+    ui.add_space(4.0);
+    mark.union(name).union(amount)
 }
 fn page_icon(app:&App,page:usize)->&'static str{
     if let Some(key)=TABS.get(page){return key;}
@@ -108,6 +117,9 @@ impl App {
             self.desk.poll_wechat(self.settings.notification_preview);
             if self.desk.previews.values().any(|(_,at,_)|at.is_some()){ctx.request_repaint_after(std::time::Duration::from_millis(200));}
         }else{self.desk.previews.clear();}
+        #[cfg(all(windows,not(test)))]
+        self.desk.poll_local(ctx,&self.settings.dabai,env.screen_locked);
+        if !quiet && self.jimeng_on_bar() && self.dabai.jimeng.last.is_none_or(|at|at.elapsed()>=std::time::Duration::from_secs(300)){self.refresh_jimeng(ctx);}
         let previous_approval=self.desk.approval;
         self.desk.poll_enabled(quiet,&self.settings.dabai);
         if !self.settings.dabai.agent && self.desk.view==View::Agent{self.desk.view=View::Messages;self.desk.selected=None;}
@@ -116,6 +128,17 @@ impl App {
             else{ctx.request_repaint_after(std::time::Duration::from_secs_f64(until-env.t));}
         }
         if !self.settings.notification_preview{self.desk.redact();}
+        let alert=self.desk.activity_alert.take();
+        let prefs=&self.settings.dabai;
+        let agent_popup=matches!(alert,Some(Stage::Waiting|Stage::Approval))&&prefs.popup_wait
+            || matches!(alert,Some(Stage::Complete|Stage::Failed))&&prefs.popup_done;
+        if !quiet && prefs.agent && prefs.agent_sound && matches!(alert,Some(Stage::Running|Stage::Waiting|Stage::Complete|Stage::Failed|Stage::Approval)){
+            #[cfg(all(windows,not(test)))] crate::tray::play_health_sound();
+        }
+        if !quiet && prefs.agent && !self.open && self.desk.pending.is_none() && self.desk.message_focus.is_none()
+            && (agent_popup || (prefs.popup_wait && previous_approval.is_none() && self.desk.approval.is_some())){
+            self.desk.view=View::Agent;self.desk.setup=false;self.desk.overflow=false;self.reveal_unread();
+        }
         if quiet||!self.settings.notifications {
             self.desk.pending=None;self.desk.message_focus=None;return;
         }
@@ -128,12 +151,10 @@ impl App {
                     if !self.is_editing() && self.desk.approvals.is_empty(){self.desk.select_message(id);self.desk.message_focus=None;}
                     else{self.desk.message_focus=Some(id);}
                 }else{
-                    self.dabai.hidden=false;self.dabai.peek=Some((id,env.t+5.5));
+                    self.dabai.hidden=false;self.dabai.peek=Some((id,env.t+5.5));self.dabai.reaction=Some((25,env.t+7.0));
                     ctx.request_repaint_after(std::time::Duration::from_millis(5500));
                 }
             }else{ctx.request_repaint_after(when.saturating_duration_since(Instant::now()));}
-        }else if previous_approval.is_none() && self.desk.approval.is_some() && !self.open && self.desk.message_focus.is_none(){
-            self.desk.view=View::Agent;self.desk.setup=false;self.desk.overflow=false;self.reveal_unread();
         }
     }
     pub(crate) fn draw_message_peek(&mut self,c:&Card,cmds:&mut Vec<Cmd>){
@@ -141,15 +162,26 @@ impl App {
         let Some(msg)=self.dabai.peek.and_then(|(id,_)|self.desk.inbox.iter().find(|m|m.id==id)).cloned() else{return;};
         let text=if self.settings.notification_preview && !msg.body.is_empty(){msg.body.lines().next().unwrap_or("")}else{"你收到了一条新消息"};
         let title=if self.settings.notification_preview&&!msg.sender.is_empty(){format!("{} · {}",msg.source,msg.sender)}else{msg.source.clone()};
-        icon(c,"messages-square",16.0,12.0,13.0,if msg.source=="微信"{GREEN}else{ACCENT});
+        let brand=message_tint(&msg.source);
+        icon(c,"messages-square",16.0,12.0,13.0,brand);
         c.text(35.0,23.0,&c.fit(&title,12.0,W::Bold,162.0),12.0,W::Bold,theme::WHITE,H::Left);
         c.text(16.0,44.0,&c.fit(text,12.0,W::Regular,209.0),12.0,W::Regular,theme::GRAY,H::Left);
         let arrow=c.hit(205.0,4.0,35.0,30.0,("peek-open",msg.id)).on_hover_text("打开原会话").on_hover_cursor(egui::CursorIcon::PointingHand);
         if arrow.hovered(){c.fill(209.0,7.0,24.0,23.0,7.0,Color32::from_white_alpha(20));}
-        icon(c,"arrow-up-right",215.0,12.0,14.0,theme::GRAY);
+        icon(c,"arrow-up-right",215.0,12.0,14.0,brand);
         let body=c.hit(4.0,3.0,199.0,50.0,("peek-read",msg.id)).on_hover_text("展开消息");
         if arrow.clicked(){self.dabai.peek=None;self.desk.message_focus=None;self.activate_message(msg,cmds,c.ui.ctx());}
         else if body.clicked(){self.dabai.peek=None;self.desk.message_focus=None;self.desk.select_message(msg.id);self.reveal_unread();}
+    }
+    pub(crate) fn tab_color(&self,tab:&crate::dabai::Tab)->Color32{
+        use crate::dabai::Tab;
+        let [r,g,b]=match tab {
+            Tab::Agent=>[128,180,255],Tab::Messages=>[104,213,160],Tab::Clipboard=>[225,172,121],
+            Tab::Page(0)=>[242,137,174],Tab::Page(1)=>[250,174,97],Tab::Page(2)=>[239,121,131],
+            Tab::Page(3)=>[241,202,118],Tab::Page(4)=>[120,209,204],Tab::Page(6)=>[183,153,247],
+            Tab::Page(7)=>[237,152,131],Tab::Page(8)=>[115,204,241],Tab::Page(9)=>[164,211,116],
+            Tab::Page(10)=>[130,158,248],_=>[169,180,194],
+        };Color32::from_rgb(r,g,b)
     }
     pub(crate) fn tab_icon(&self,tab:&crate::dabai::Tab)->&'static str{use crate::dabai::Tab::*;match tab{Agent=>"bot",Messages=>"messages-square",Clipboard=>"clipboard-list",Page(i)=>page_icon(self,*i)}}
     pub(crate) fn desk_header(&mut self,c:&Card){
@@ -163,7 +195,7 @@ impl App {
             let active=match tab{Tab::Agent=>self.desk.view==View::Agent,Tab::Messages=>self.desk.view==View::Messages || self.desk.view==View::Original && self.page()==5,
                 Tab::Clipboard=>self.desk.view==View::Original&&self.page()==3&&self.shelf_tab==1,
                 Tab::Page(p)=>self.desk.view==View::Original&&self.page()==*p&&(*p!=3||self.shelf_tab==0)};
-            if icon_button(c,self.tab_icon(tab),self.tab_name(tab),("desk-tab",self.tab_key(tab)),x,active,if matches!(tab,Tab::Messages){PINK}else{ACCENT}){self.choose_tab(tab);}
+            if icon_button(c,self.tab_icon(tab),self.tab_name(tab),("desk-tab",self.tab_key(tab)),x,active,self.tab_color(tab)){self.choose_tab(tab);}
             if matches!(tab,Tab::Messages)&&self.desk.inbox.iter().any(|m|m.unread){c.circle(x+19.0,8.0,2.2,Color32::from_rgb(252,77,91));}
             if matches!(tab,Tab::Agent)&&!self.desk.approvals.is_empty(){c.circle(x+19.0,8.0,2.2,AMBER);}
         }
@@ -178,7 +210,7 @@ impl App {
         let mut ui=region(c,"desk-all",38.0,190.0);ui.label(heading("全部功能"));ui.add_space(4.0);
         ScrollArea::vertical().id_salt("desk-feature-grid").show(&mut ui,|ui|{ui.horizontal_wrapped(|ui|{for tab in self.toolbar(false){
             let (name,bytes)=crate::desk_icons::svg(self.tab_icon(&tab));
-            let icon=egui::Image::from_bytes(format!("bytes://desk-grid/{name}.svg"),bytes).fit_to_exact_size(egui::vec2(14.0,14.0)).tint(ACCENT);
+            let icon=egui::Image::from_bytes(format!("bytes://desk-grid/{name}.svg"),bytes).fit_to_exact_size(egui::vec2(14.0,14.0)).tint(self.tab_color(&tab));
             if ui.add(egui::Button::image_and_text(icon,small(self.tab_name(&tab),theme::WHITE)).corner_radius(6.0)).clicked(){self.choose_tab(&tab);}
         }});});
     }
@@ -202,13 +234,10 @@ impl App {
                     ui.add_space(2.0);
                 }
                 for &(agent,state) in &connections {
-                    let received=self.desk.sessions.iter().any(|s|s.event.agent==agent);
-                    let (label,tint)=match (state,received) {
-                        (Connection::Configured|Connection::Manual,true)=>("已收到会话",GREEN),
-                        (Connection::Configured,false)=>("已配置 · 等待会话",ACCENT),
-                        (Connection::Partial|Connection::Unreadable,_)=>(state.label(),AMBER),
-                        _=>(state.label(),theme::GRAY),
-                    };
+                    let enabled=self.settings.dabai.enabled(agent);
+                    let label=if enabled{self.desk.receipt(agent,state)}else{"已关闭"};
+                    let tint=if !enabled{theme::GRAY}else if self.desk.local_sources.contains(&agent)||self.desk.hook_sources.contains(&agent){GREEN}
+                        else if matches!(state,Connection::Partial|Connection::Unreadable){AMBER}else{theme::GRAY};
                     ui.push_id(agent.key(),|ui|ui.horizontal(|ui|{
                         ui.set_min_height(26.0);
                         ui.label(heading(agent.name()));
@@ -220,7 +249,7 @@ impl App {
                     ui.separator();
                 }
                 let hint=if !self.desk.connection_feedback.is_empty(){&self.desk.connection_feedback}
-                    else if connections.contains(&(Agent::Codex,Connection::Configured)){"首次接入 Codex，在「设置 → Hooks」或 /hooks 确认，然后新开会话。"}
+                    else if self.settings.dabai.local_activity{"Codex 与 WorkBuddy 的本机活动会自动出现。在岛上审批 Codex 请求需在 Codex 中确认 Hooks。"}
                     else{"连接后，新开一个工具会话即可在岛上看到状态。"};
                 wrap(ui,hint,11.0,theme::GRAY);
             });
@@ -238,9 +267,6 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                 if chip(ui,"接入工具",false).clicked(){self.desk.setup=true;self.desk.detect_connections();}
-                if self.settings.dabai.quota && !show_balances {
-                    ui.menu_button(small("管理额度",theme::GRAY),|ui|{self.agent_quota_controls(ui);});
-                }
             });
         });
         ui.add_space(2.0);
@@ -249,23 +275,22 @@ impl App {
                 self.refresh_jimeng(ui.ctx());
             }
             ui.horizontal(|ui|{
-                ui.menu_button(small("管理额度",theme::GRAY),|ui|{self.agent_quota_controls(ui);});
                 egui::ScrollArea::horizontal().id_salt("agent-account-strip").max_height(24.0).show(ui,|ui|{
                     ui.horizontal(|ui|{
                         for account in self.quota.config.accounts.iter().filter(|a|a.enabled && !self.settings.dabai.hidden_agent_quotas.contains(&a.id)) {
                             let snapshot=self.quota.rows.get(&account.id).and_then(|row|row.as_ref().ok());
                             let rings=snapshot.map(|s|s.rings()).unwrap_or_default();
-                            let amount=self.quota.balance_text(&account.id).or_else(||{
+                            let amount=snapshot.and_then(|s|s.credits.as_ref()).map(|cr|crate::jimeng::amount(cr.remaining))
+                                .or_else(||self.quota.balance_text(&account.id)).or_else(||{
                                 (!rings.is_empty()).then(||rings.iter().take(2).map(|w|w.value_text()).collect::<Vec<_>>().join(" / "))
                             }).unwrap_or_else(||"—".into());
                             let caption=if account.alias.trim().is_empty(){account.provider.name()}else{account.alias.as_str()};
                             let color=crate::quota_ui::accent_colors(&self.quota.config,account)[0];
-                            quota_ring(ui,rings.first().map(|w|w.remaining),color);
-                            ui.label(small(&format!("{caption} {amount}"),theme::WHITE)).on_hover_text(if self.quota.stale.contains_key(&account.id){"上次可用读数"}else{account.provider.name()});
+                            account_readout(ui,caption,&amount,color).on_hover_text(if self.quota.stale.contains_key(&account.id){"上次可用读数"}else{account.provider.name()});
                         }
                         if show_jimeng{
                             let amount=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"—".into());
-                            ui.label(small(&format!("即梦 {amount}"),ACCENT));
+                            account_readout(ui,"即梦",&amount,crate::jimeng::BRAND);
                         }
                     });
                 });
@@ -314,7 +339,7 @@ impl App {
             }else if configured{
                 ui.label(heading("等待新会话"));
                 if self.desk.connection_feedback.is_empty(){
-                    let hint=if connections.contains(&(Agent::Codex,Connection::Configured)){"首次接入 Codex，请在「设置 → Hooks」或 /hooks 确认，然后新开会话。"}else{"在已连接的工具中新开会话，运行进度会显示在这里。"};
+                    let hint=if self.settings.dabai.local_activity{"在 Codex 或 WorkBuddy 运行任务，岛上就会显示状态。"}else{"在已连接的工具中新开会话，运行进度会显示在这里。"};
                     wrap(&mut ui,hint,11.5,theme::GRAY);
                 }
             }else{
@@ -326,8 +351,16 @@ impl App {
         }else{
             ScrollArea::vertical().id_salt("desk-sessions").show(&mut ui,|ui|{
                 let mut rows:Vec<_>=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)).collect();
-                if self.settings.dabai.status_first {rows.sort_by_key(|row|match row.event.stage{Stage::Approval=>0,Stage::Waiting=>1,Stage::Running=>2,Stage::Ready=>3,_=>4});}
+                if self.settings.dabai.first_seen_sort {rows.sort_by_key(|row|row.first);}else if self.settings.dabai.status_first {rows.sort_by_key(|row|match row.event.stage{Stage::Approval=>0,Stage::Waiting=>1,Stage::Running=>2,Stage::Ready=>3,_=>4});}
+                let group=self.settings.dabai.group_sessions;
+                let group_name=|row:&crate::capsule_desk::Session|match group{1=>row.event.agent.name().to_owned(),2=>if row.event.workspace.is_empty(){"其他项目".into()}else{row.event.workspace.clone()},_=>String::new()};
+                if group!=0{rows.sort_by_key(|r|group_name(r));}
+                let mut last=None;
                 for row in rows{
+                    if group!=0 {
+                        let name=group_name(row);
+                        if last.as_ref()!=Some(&name){ui.add_space(3.0);ui.label(small(&name,ACCENT));last=Some(name);}
+                    }
                     let e=&row.event;let col=stage_color(e.stage);
                     ui.horizontal(|ui|{
                         let (rect,_)=ui.allocate_exact_size(egui::vec2(7.0,12.0),egui::Sense::hover());ui.painter().circle_filled(rect.center(),2.6,col);

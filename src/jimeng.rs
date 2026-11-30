@@ -8,6 +8,8 @@ mod link;
 use link::{find_cli, Progress};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
+pub(crate) const BRAND:Color32=Color32::from_rgb(62,195,205);
+
 #[derive(Default)]
 pub(crate) struct State {
     pub selected: bool,
@@ -48,7 +50,7 @@ pub(crate) fn summary(c:&Card,label:&str,value:&str,status:&str,lines:&[(String,
     c.seg((219.0,66.0),(219.0,148.0),0.7,Color32::from_white_alpha(40));
     c.text(44.0,80.0,label,10.0,W::Regular,theme::GRAY,H::Left);
     let size=if value.chars().count()>10{18.0}else{27.0};
-    c.text(43.0,113.0,&c.fit(value,size,W::Semibold,167.0),size,W::Semibold,theme::WHITE,H::Left);
+    c.text(43.0,113.0,&c.fit(value,size,W::Semibold,167.0),size,W::Semibold,color,H::Left);
     c.text(44.0,139.0,&c.fit(status,9.5,W::Regular,167.0),9.5,W::Regular,theme::DIM,H::Left);
     for (i,(k,v)) in lines.iter().take(3).enumerate(){
         let y=83.0+23.0*i as f32;
@@ -119,7 +121,7 @@ impl App {
         let value=state.balance.map(amount).unwrap_or_else(||"—".into());
         let status=if state.busy.is_some(){"正在查询".into()}else if !state.error.is_empty()&&state.balance.is_some(){format!("上次记录 · {}",state.checked)}else if state.balance.is_some(){format!("{} 更新",state.checked)}else{"即梦画布 CLI".into()};
         let label=if state.busy.is_some(){"查询中"}else if !self.settings.dabai.jimeng_enabled && state.balance.is_some(){"已暂停"}else if !state.error.is_empty(){"需处理"}else if state.balance.is_some(){"已连接"}else{"待连接"};
-        summary(c,"可用积分",&value,&status,&[("账户来源".into(),"即梦画布".into()),("连接状态".into(),label.into())],Color32::from_rgb(79,200,177));
+        summary(c,"可用积分",&value,&status,&[("账户来源".into(),"即梦画布".into()),("连接状态".into(),label.into())],BRAND);
         let needs_login=state.balance.is_none() || !state.error.is_empty() || !self.settings.dabai.jimeng_enabled;
         let action=if state.busy.is_some(){"连接中…"}else if needs_login{"登录即梦"}else{"刷新积分"};
         if c.hit(232.0,119.0,65.0,22.0,"jimeng-connect").on_hover_text(&state.error).clicked(){
@@ -138,6 +140,9 @@ impl App {
         crate::extras::settings_card(ui,|ui|{
             let enabled = self.settings.dabai.jimeng_enabled;
             crate::extras::setting_row(ui,"显示即梦积分","用即梦官方工具读取当前账户余额。首次连接会在浏览器中请求授权。",&mut self.settings.dabai.jimeng_enabled);
+            ui.add_enabled_ui(self.settings.dabai.jimeng_enabled,|ui|{
+                crate::extras::setting_row(ui,"在胶囊常驻","收起时显示即梦积分，悬停可查看完整余额。",&mut self.settings.dabai.jimeng_pinned);
+            });
             if enabled && !self.settings.dabai.jimeng_enabled {
                 if let Some(cancel) = &self.dabai.jimeng.cancel { cancel.store(true, Ordering::Release); }
             }

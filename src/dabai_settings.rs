@@ -22,6 +22,12 @@ impl App {
         settings_card(ui,|ui|{
             setting_row(ui,"AI 状态感知","在岛上显示会话、待审批操作，让大白的表情随会话变化。",&mut self.settings.dabai.agent);
         });
+        if self.settings.dabai.agent{
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("检测 / 修复接入").clicked(){self.desk.connect_detected(&self.settings.dabai);}
+                ui.weak("在工具中运行一次任务即可验证接入。");
+            });
+        }
         settings_label(ui,"会话来源");
         settings_card(ui,|ui|{
             ui.add_enabled_ui(self.settings.dabai.agent,|ui|{
@@ -29,22 +35,46 @@ impl App {
                     ui.push_id(agent.name(),|ui|{
                         ui.horizontal(|ui|{
                             let toggle=match agent{crate::agent_bridge::Agent::Claude=>&mut self.settings.dabai.claude,crate::agent_bridge::Agent::Codex=>&mut self.settings.dabai.codex,crate::agent_bridge::Agent::Kimi=>&mut self.settings.dabai.kimi,crate::agent_bridge::Agent::WorkBuddy=>&mut self.settings.dabai.workbuddy,crate::agent_bridge::Agent::Doubao=>&mut self.settings.dabai.doubao};
-                            ui.checkbox(toggle,agent.name());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                if ui.small_button(state.action()).clicked(){self.tool_connection_action(agent,state);}
-                                ui.weak(state.label());
-                            });
+                            ui.label(agent.name());
+                            let clicked=ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                crate::extras::switch(ui,toggle);
+                                let clicked=ui.small_button(state.action()).clicked();
+                                ui.weak(if *toggle{self.desk.receipt(agent,state)}else{"已关闭"});
+                                clicked
+                            }).inner;
+                            if clicked{self.tool_connection_action(agent,state);}
                         });
                     });ui.add_space(4.0);
                 }
                 if !self.desk.connection_feedback.is_empty(){settings_hint(ui,&self.desk.connection_feedback);}
             });
         });
-        settings_label(ui,"岛上显示");
+        settings_label(ui,"会话读取");
+        settings_card(ui,|ui|{setting_row(ui,"读取本机会话状态","直接跟随 Codex 和 WorkBuddy，仅读取会话状态和项目名。",&mut self.settings.dabai.local_activity);});
+        settings_label(ui,"额度显示");
         settings_card(ui,|ui|{ui.add_enabled_ui(self.settings.dabai.agent,|ui|{
-            setting_row(ui,"显示额度环","显示已接入来源最近一次可用的额度读数",&mut self.settings.dabai.quota);
+            setting_row(ui,"显示额度摘要","显示已接入来源最近一次可用的额度读数",&mut self.settings.dabai.quota);
             if self.settings.dabai.quota {self.agent_quota_controls(ui);}
-            setting_row(ui,"需要回应的会话排在前面","关闭后按最近活动排序",&mut self.settings.dabai.status_first);
+        });});
+        settings_label(ui,"小岛显示");
+        settings_card(ui,|ui|{setting_row(ui,"在常驻栏显示进行中的会话","任务结束后收起标题。",&mut self.settings.dabai.show_session_title);});
+        settings_label(ui,"会话列表");
+        settings_card(ui,|ui|{
+            let prefs=&mut self.settings.dabai;
+            let mut sort=if prefs.first_seen_sort{2}else if prefs.status_first{0}else{1};
+            ui.label("排序");settings_segmented(ui,&mut sort,&[(0,"状态优先"),(1,"最近活动"),(2,"首次出现")],75.0);
+            prefs.first_seen_sort=sort==2;prefs.status_first=sort==0;
+            ui.label("分组");settings_segmented(ui,&mut prefs.group_sessions,&[(0,"不分组"),(1,"按工具"),(2,"按项目")],75.0);
+        });
+        settings_label(ui,"弹出提醒");
+        settings_card(ui,|ui|{
+            setting_row(ui,"等待确认或回答时展开","",&mut self.settings.dabai.popup_wait);
+            setting_row(ui,"会话完成或出错时展开","",&mut self.settings.dabai.popup_done);
+            setting_row(ui,"会话提示音","",&mut self.settings.dabai.agent_sound);
+        });
+        settings_label(ui,"在岛上审批");
+        settings_card(ui,|ui|{ui.add_enabled_ui(self.settings.dabai.agent,|ui|{
+            setting_row(ui,"允许在岛上审批","仅处理 Claude Code 和 Codex 发来的本次请求。",&mut self.settings.dabai.island_approval);
         });});
     }
     pub(crate) fn edge_settings(&mut self,ui:&mut egui::Ui){
@@ -107,18 +137,17 @@ impl App {
                 grip.on_hover_text("按住拖动").on_hover_cursor(egui::CursorIcon::Grab);
                 let label=self.tab_name(tab).to_owned();
                 let (name,bytes)=crate::desk_icons::svg(self.tab_icon(tab));
-                ui.add(egui::Image::from_bytes(format!("bytes://dabai/settings-{name}.svg"),bytes).fit_to_exact_size(egui::vec2(16.0,16.0)).tint(ui.visuals().text_color()));
+                ui.add(egui::Image::from_bytes(format!("bytes://dabai/settings-{name}.svg"),bytes).fit_to_exact_size(egui::vec2(16.0,16.0)).tint(self.tab_color(tab)));
                 ui.label(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     match tab{
                         Tab::Agent=>{crate::extras::switch(ui,&mut self.settings.dabai.agent);}
-                        Tab::Messages=>{crate::extras::switch(ui,&mut self.settings.notifications);ui.small("提醒");}
+                        Tab::Messages=>{crate::extras::switch(ui,&mut self.settings.notifications);}
                         Tab::Clipboard=>{if crate::extras::switch(ui,&mut self.settings.clipboard_history)&&self.settings.clipboard_history&&!self.module_on(3){self.set_page_visible(3,true);}}
                         Tab::Page(i) if *i<self.settings.page_order.len()=>{
                             let mut on=self.module_on(*i);let initial=on;
                             ui.add_enabled_ui(!on||self.settings.visible_pages.iter().filter(|x|**x).count()>1,|ui|crate::extras::switch(ui,&mut on));
                             if on!=initial{self.set_page_visible(*i,on);}
-                            if !on {let mut hide=self.settings.hidden_settings_pages[*i];if ui.checkbox(&mut hide,"隐藏设置").changed(){self.set_page_settings_hidden(*i,hide);}}
                         }
                         Tab::Page(_)=>{}
                     }
@@ -154,10 +183,17 @@ impl App {
         let order:Vec<_>=tabs.iter().map(|t|self.tab_key(t)).collect();
         let mut retained:Vec<_>=self.settings.dabai.toolbar.iter().filter(|k|!order.contains(k)).cloned().collect();
         self.settings.dabai.toolbar=order;self.settings.dabai.toolbar.append(&mut retained);
+        // The mail page shares the Messages tab and has no draggable row.
+        // Keep its existing place when committing the reordered visible builtins.
+        let old=self.settings.page_order;
+        let mut builtin=tabs.iter().filter_map(|t|if let Tab::Page(i)=t{(*i<old.len()).then_some(*i)}else{None});
+        for (target,previous) in self.settings.page_order.iter_mut().zip(old){
+            if previous!=5 {if let Some(page)=builtin.next(){*target=page;}}
+        }
         let mut slot=0;
         let mut plugins=self.settings.plugin_page_order.clone();
         for t in tabs {if let Tab::Page(i)=t {
-            if i<self.settings.page_order.len(){self.settings.page_order[slot]=i;slot+=1;}
+            if i<self.settings.page_order.len(){slot+=1;}
             #[cfg(feature="sdk-js")]
             if let Some((id,_))=i.checked_sub(self.settings.page_order.len()).and_then(|n|self.status_pages.get(n)){
                 plugins.retain(|(k,_)|k!=id);plugins.push((id.clone(),slot));

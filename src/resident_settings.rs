@@ -28,7 +28,7 @@ impl crate::app::App {
             });
         });
         ui.add_space(12.0);
-        let indices=self.quota_bar_indices();let count=indices.len();
+        let count=self.bar_quota_count();
         let weather_snapshot=self.weather_pill().cloned();
         let performance_width=self.settings.performance_bar.width(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order);
         let performance_enabled=self.module_on(crate::app::PERFORMANCE_PAGE) && performance_width>0.0;

@@ -27,6 +27,8 @@ pub mod oled_shift;
 pub mod app;
 pub mod agent_bridge;
 mod capsule_desk;
+#[cfg(windows)]
+mod local_sessions;
 mod desk_icons;
 mod desk_ui;
 pub(crate) mod dabai;
