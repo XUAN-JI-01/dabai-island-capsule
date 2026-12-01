@@ -1,5 +1,6 @@
 use super::*;
 include!("revision_tests.rs");
+include!("v3_ui_tests.rs");
 use crate::{agent_bridge::{Agent,Delivery,Event,Stage},capsule_desk::{Desk,Target,View}};
 use std::{sync::{atomic::AtomicBool,mpsc,Arc},time::Instant};
 
@@ -25,15 +26,15 @@ fn capsule_desk_concurrent_requests_expiry_and_lock(){
 }
 #[test]
 fn capsule_desk_muted_mentions_privacy_and_long_reading(){
-    let mut d=Desk::default();d.add("飞书","测试群","普通消息",target(),false,true);
+    let mut d=Desk::default();d.add("飞书","测试群","普通消息",target(),false);
     let key=d.inbox[0].group.clone();d.toggle_mute(&key);d.pending=None;
-    d.add("飞书","测试群","@其他人 今晚审核",target(),false,true);assert!(d.pending.is_none());
-    d.add("飞书","测试群","[@所有人] 今晚审核",target(),false,true);assert!(d.pending.is_none());
+    d.add("飞书","测试群","@其他人 今晚审核",target(),false);assert!(d.pending.is_none());
+    d.add("飞书","测试群","[@所有人] 今晚审核",target(),false);assert!(d.pending.is_none());
     let full="[有人@我] 请核对第三项。\n".repeat(65)+"最后一行";
-    d.add("飞书","测试群",&full,target(),false,true);let id=d.pending.take().unwrap().0;d.select_message(id);
-    assert_eq!(d.height(true),330.0);assert!(d.inbox[0].body.ends_with("最后一行"));
-    d.redact();assert!(d.inbox.iter().all(|m|m.sender.is_empty()&&m.body.is_empty()));assert_eq!(d.height(false),155.0);
-    d.add("飞书","测试群","私密内容",target(),false,false);assert!(d.inbox[0].sender.is_empty()&&d.inbox[0].body.is_empty());
+    d.add("飞书","测试群",&full,target(),false);let id=d.pending.take().unwrap().0;d.select_message(id);
+    assert_eq!(d.height(true),155.0);assert!(d.inbox[0].mentioned);
+    assert_eq!(d.height(false),155.0);
+    d.add("飞书","测试群","私密内容",target(),false);assert!(d.inbox[0].quiet);
 }
 #[test]
 fn capsule_desk_config_merges_existing_hooks_and_removes_only_its_handlers(){
@@ -127,7 +128,7 @@ fn capture_at(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str
     raster.update_textures(&std::mem::take(pending));
     for frame in 0..60{
         h.t+=1.0/60.0;
-        let env=Env{t:h.t,clock:"17:49:00".into(),today:"2026-11-30".into(),date:"11月30日 周一".into(),cursor,..Default::default()};
+        let env=Env{t:h.t,clock:"17:49:00".into(),today:"2026-11-30".into(),date:"11月30日 周一".into(),cursor,volume:(h.app.desk.view==View::Controls).then_some((38,false)),..Default::default()};
         let events=if frame==0{vec![egui::Event::PointerGone]}else{vec![]};
         let out=h.ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H))),time:Some(h.t),focused:true,events,..Default::default()},|ctx|{
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{h.app.frame(ui,Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H)),&env);});
@@ -201,7 +202,7 @@ fn capsule_desk_message_banner_privacy_read_and_close() {
     h.app.settings.skin=crate::model::Skin::GlassDark;
     h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
     let wechat=||Target::Windows{app_id:String::new(),client:Some(crate::messenger::Messenger::Wechat),unread:None,chat:String::new()};
-    h.app.desk.add("微信","示例联系人","这段话不应显示",wechat(),false,false);
+    h.app.desk.add("微信","示例联系人","这段话不应显示",wechat(),false);
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
     capture(&mut h,&mut raster,"peek.png");
     assert!(h.app.dabai.peek.is_some()&&!h.app.open);
@@ -212,10 +213,10 @@ fn capsule_desk_message_banner_privacy_read_and_close() {
     h.click_text("关闭");h.frame(vec![]);
     assert!(!h.app.open && h.app.dabai.peek.is_none() && h.app.desk.inbox[0].unread);
     h.app.settings.notification_preview=true;
-    h.app.desk.add("微信","项目协作组","明天下午的方案评审改在三号会议室，记得带电脑。",wechat(),false,true);
+    h.app.desk.add("微信","项目协作组","明天下午的方案评审改在三号会议室，记得带电脑。",wechat(),false);
     capture(&mut h,&mut raster,"peek-content.png");
-    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("项目协作组"))));
-    let texts=["明天下午","查看","关闭"].map(|label|h.shapes.iter().find_map(|s|match &s.shape{
+    assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("项目协作组") || t.galley.text().contains("明天下午"))));
+    let texts=["有新消息","查看","关闭"].map(|label|h.shapes.iter().find_map(|s|match &s.shape{
         egui::Shape::Text(t) if t.galley.text().starts_with(label)=>Some(t.visual_bounding_rect()),_=>None}).unwrap());
     assert!(texts[0].right()<texts[1].left() && texts[1].right()<texts[2].left());
     h.frame(vec![]);h.click(h.hit.center()-egui::vec2(15.0,0.0));h.frame(vec![]);
@@ -257,8 +258,8 @@ fn capsule_desk_dabai_reorders_by_holding_real_handle() {
     let button=|p,on|egui::Event::PointerButton{pos:p,button:egui::PointerButton::Primary,pressed:on,modifiers:Default::default()};
     render(&mut h,0.2,vec![egui::Event::PointerMoved(start),button(start,true)]);
     render(&mut h,0.49,vec![egui::Event::PointerMoved(end)]);render(&mut h,0.52,vec![button(end,false)]);
-    assert_eq!(&h.app.toolbar(false)[..2],&[crate::dabai::Tab::Messages,crate::dabai::Tab::Agent]);
-    h.app.settings.save();let back=crate::model::Settings::load();assert_eq!(&back.dabai.toolbar[..2],&["messages","agent"]);
+    assert_eq!(&h.app.toolbar(false)[..3],&[crate::dabai::Tab::Home,crate::dabai::Tab::Messages,crate::dabai::Tab::Agent]);
+    h.app.settings.save();let back=crate::model::Settings::load();assert_eq!(&back.dabai.toolbar[..3],&["home","messages","agent"]);
 }
 
 #[test]
@@ -277,7 +278,7 @@ fn capsule_desk_dabai_settings_window_pages() {
     for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","会话来源"]),
         (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
         (14,crate::settings_theme::SettingsTheme::Dark,vec!["贴边隐藏","永不自动贴边","闲置时贴边","仅点击唤出"]),
-        (6,crate::settings_theme::SettingsTheme::Dark,vec!["消息内容隐身","提醒总开关"]),
+        (6,crate::settings_theme::SettingsTheme::Dark,vec!["通知来源","提醒总开关"]),
         (20,crate::settings_theme::SettingsTheme::Dark,vec!["实时工资","月薪"]),
         (10,crate::settings_theme::SettingsTheme::Light,vec!["页面管理","功能页面","展开时显示功能图标"])]{
         h.app.settings_tab=tab;h.app.settings.settings_theme=mode;h.app.settings.dabai.auto_edge=true;
@@ -296,21 +297,11 @@ fn capsule_desk_dabai_settings_window_pages() {
             raster.free_textures(&world.textures_delta);raster.free_textures(&child.textures_delta);
         }
     }
-    h.app.settings_tab=6;h.app.settings.notification_preview=false;h.app.settings.notifications=false;
-    for expected in [true,false] {
-        if !expected {h.app.desk.add("微信","示例联系人","切换后须立即隐藏",target(),false,true);}
-        let mut frame=|events_in:Vec<egui::Event>|{
-            *events.lock().unwrap()=events_in;
-            let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
-            output.lock().unwrap().take().unwrap().shapes
-        };
-        frame(vec![]);let shapes=frame(vec![]);
-        let title=shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()=="消息内容隐身" && s.clip_rect.contains_rect(t.visual_bounding_rect())=>Some(t.visual_bounding_rect()),_=>None}).expect("privacy switch is visible without scrolling");
-        let pos=shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Rect(r) if (r.rect.width()-34.).abs()<0.1 && (r.rect.height()-20.).abs()<0.1 && r.rect.left()>title.right()=>Some(r.rect.center()),_=>None})
-            .min_by(|a,b|(a.y-title.center().y).abs().total_cmp(&(b.y-title.center().y).abs())).unwrap();
-        for pressed in [true,false]{frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
-        assert_eq!(h.app.settings.notification_preview,expected);
-        assert_eq!(crate::model::Settings::load().notification_preview,expected);
-        if !expected{assert!(h.app.desk.inbox[0].sender.is_empty() && h.app.desk.inbox[0].body.is_empty());}
+    h.app.settings_tab=6;
+    for legacy_preview in [true,false] {
+        h.app.settings.notification_preview=legacy_preview;
+        let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+        let shapes=output.lock().unwrap().take().unwrap().shapes;
+        assert!(!shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="消息内容隐身")));
     }
 }

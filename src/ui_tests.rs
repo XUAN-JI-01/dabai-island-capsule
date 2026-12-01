@@ -1616,6 +1616,8 @@ fn island_drag_frame(h:&mut H,bounds:crate::display_layout::Bounds,ppp:f32,point
     let offset=h.app.placement_offset();
     let (x,y)=if dock.is_side(){display_layout::side_origin(bounds,dock,(width,height),side_dock::SIDE_HALF_EXTENT,ppp,offset)}
         else{display_layout::horizontal_origin(bounds,dock,ppp,offset)}.unwrap();
+    let free=h.app.drag_window_offset();
+    let (x,y)=(x+(free.x*ppp).round() as i32,y+(free.y*ppp).round() as i32);
     let screen=Rect::from_min_max(Pos2::new((bounds.left-x) as f32/ppp,(bounds.top-y) as f32/ppp),Pos2::new((bounds.right-x) as f32/ppp,(bounds.bottom-y) as f32/ppp));
     let cursor=pointer.map(|p|p+screen.min.to_vec2());
     let mut events=cursor.map(|p|vec![egui::Event::PointerMoved(p)]).unwrap_or_default();
@@ -1635,9 +1637,110 @@ fn island_drag_header(h:&mut H,bounds:crate::display_layout::Bounds,ppp:f32)->Po
     h.app.show_page(1);
     let mut screen=Rect::NOTHING;
     for _ in 0..90{screen=island_drag_frame(h,bounds,ppp,None,None);}
-    h.shapes.iter().find_map(|shape|match &shape.shape{
-        egui::Shape::Text(text) if text.galley.text()=="10月28日 周三"=>Some(text.visual_bounding_rect().center()-screen.min.to_vec2()),_=>None,
-    }).expect("展开后的日期应可见")
+    h.ctx.read_response(egui::Id::new(("card-drag",true,"island-position")))
+        .expect("展开后的日期区应有拖动把手").interact_rect.center()-screen.min.to_vec2()
+}
+
+#[test]
+fn liquid_drag_resident_pulls_detaches_and_lands_on_nearest_edge_from_mid_screen() {
+    use crate::{display_layout::Bounds, model::{Dock, IslandShape}};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bounds=Bounds{left:-1920,top:-185,right:0,bottom:895};
+    for scale in [1.0,1.5] {
+        let mut h=H::new();
+        h.app.settings.skin=crate::model::Skin::Liquid;
+        h.app.settings.island_shape=IslandShape::Pill;
+        h.app.settings.minimal=false;
+        h.app.settings.dock=Dock::Top;
+        let mut screen=Rect::NOTHING;
+        for _ in 0..60 {screen=island_drag_frame(&mut h,bounds,scale,None,None);}
+        let start=h.hit.center()-screen.min.to_vec2();
+        island_drag_frame(&mut h,bounds,scale,Some(start),Some(true));
+        let short=start+Vec2::new(10.,32.);
+        for _ in 0..12 {screen=island_drag_frame(&mut h,bounds,scale,Some(short),None);}
+        assert!(h.app.dragging_position(),"resident press must pick up the capsule");
+        assert!(!h.app.open);
+        assert_eq!(h.app.drag_window_offset(),Vec2::ZERO);
+        let (neck,foot)=h.shapes.iter().find_map(|s|match &s.shape {
+            egui::Shape::Mesh(m) if m.vertices.len()==26 && m.indices.len()==72 => {
+                let center=m.vertices[0].pos.lerp(m.vertices[1].pos,0.5);
+                Some((m.calc_bounds(),center))
+            }
+            _=>None,
+        }).expect("the native canvas must contain the strand");
+        assert!(neck.height()>25. && h.region.contains_rect(neck));
+        assert!((foot.x-screen.min.x-start.x).abs()<1.,"the foot stays on the original screen point");
+        let interior=Pos2::new(740./scale,671./scale);
+        for _ in 0..26 {screen=island_drag_frame(&mut h,bounds,scale,Some(interior),None);}
+        assert!(h.app.drag_window_offset().y>230.,"the native window must leave the top edge");
+        let center=h.hit.center()-screen.min.to_vec2();
+        assert!(center.distance(interior)<13.,"capsule {center:?}, mouse {interior:?}");
+        assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Mesh(m) if m.vertices.len()==26 && m.indices.len()==72)));
+        island_drag_frame(&mut h,bounds,scale,Some(interior),Some(false));
+        assert_eq!(h.app.settings.dock,Dock::Bottom);
+        assert!(!h.app.dragging_position());
+        for _ in 0..50 {screen=island_drag_frame(&mut h,bounds,scale,None,None);}
+        assert_eq!(h.app.drag_window_offset(),Vec2::ZERO);
+        assert!((h.hit.bottom()-screen.bottom()).abs()<1.);
+    }
+}
+
+#[test]
+fn liquid_drag_pet_taps_and_double_taps_yield_to_movement_on_both_orientations() {
+    use crate::{display_layout::Bounds, model::{Dock, IslandShape}};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let bounds=Bounds{left:0,top:0,right:1920,bottom:1080};
+    for (dock,id) in [(Dock::Top,"dabai-pet-touch"),(Dock::Left,"dabai-side-pet")] {
+        let mut h=H::new();
+        h.app.settings.dock=dock;
+        h.app.settings.minimal=false;
+        h.app.settings.pet=true;
+        h.app.settings.island_shape=IslandShape::Pill;
+        let mut screen=Rect::NOTHING;
+        for _ in 0..70 {screen=island_drag_frame(&mut h,bounds,1.,None,None);}
+        let rect=h.ctx.read_response(egui::Id::new(("card",true,id))).unwrap().rect;
+        let point=rect.center()-screen.min.to_vec2();
+        for face in [3,20] {
+            island_drag_frame(&mut h,bounds,1.,Some(point),None);
+            island_drag_frame(&mut h,bounds,1.,Some(point),Some(true));
+            island_drag_frame(&mut h,bounds,1.,Some(point),Some(false));
+            assert_eq!(h.app.face_index(),face,"{dock:?} face at {rect:?}");
+            assert!(!h.app.open && !h.app.dragging_position());
+        }
+        island_drag_frame(&mut h,bounds,1.,Some(point),Some(true));
+        let away=point+crate::liquid_drag::inward(dock)*38.;
+        island_drag_frame(&mut h,bounds,1.,Some(away),None);
+        assert!(h.app.dragging_position());
+        island_drag_frame(&mut h,bounds,1.,Some(away),Some(false));
+        assert_eq!(h.app.face_index(),20,"lifting should preserve the last tap expression");
+    }
+}
+
+#[test]
+fn liquid_drag_classic_and_frosted_follow_and_snap_without_a_strand_or_recoil() {
+    use crate::{display_layout::Bounds,model::{Dock,IslandShape,Skin}};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let bounds=Bounds{left:0,top:0,right:1600,bottom:900};
+    for skin in [Skin::Classic,Skin::GlassDark] {
+        let mut h=H::new();
+        h.app.settings.skin=skin;
+        h.app.settings.island_shape=IslandShape::Pill;
+        h.app.settings.minimal=false;
+        let mut screen=Rect::NOTHING;
+        for _ in 0..60 {screen=island_drag_frame(&mut h,bounds,1.,None,None);}
+        let at=h.hit.center()-screen.min.to_vec2();
+        island_drag_frame(&mut h,bounds,1.,Some(at),Some(true));
+        for delta in [Vec2::new(7.,23.),Vec2::new(130.,564.)] {
+            let point=at+delta;
+            for _ in 0..6 {screen=island_drag_frame(&mut h,bounds,1.,Some(point),None);}
+            assert!(h.app.dragging_position());
+            assert!(h.hit.center().distance(point+screen.min.to_vec2())<14.);
+            assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Mesh(m) if m.vertices.len()==26 && m.indices.len()==72)));
+        }
+        island_drag_frame(&mut h,bounds,1.,Some(at+Vec2::new(130.,564.)),Some(false));
+        assert_eq!(h.app.settings.dock,Dock::Bottom);
+        assert_eq!(h.app.drag_window_offset(),Vec2::ZERO);
+    }
 }
 
 #[test]
@@ -1905,7 +2008,7 @@ fn island_position_drag_keeps_the_edge_in_the_middle_and_does_not_flap_at_corner
 fn island_position_drag_lifts_on_hold_glides_smoothly_and_snaps_to_center(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let bounds=crate::display_layout::Bounds{left:0,top:0,right:1920,bottom:1080};
-    let mut h=H::new();h.app.settings.island_offset=-30;h.app.settings.save();
+    let mut h=H::new();h.app.settings.skin=crate::model::Skin::Liquid;h.app.settings.island_offset=-30;h.app.settings.save();
     let start=island_drag_header(&mut h,bounds,1.0);
     island_drag_frame(&mut h,bounds,1.0,Some(start),Some(true));
     // 原地按住片刻即拿起：面板开始收起，位置不变。
@@ -1959,14 +2062,15 @@ fn island_position_drag_ignores_jitter_and_preserves_header_buttons(){
     assert!(h.app.settings_open,"时间区域拖动不能拦截设置按钮");
     assert_eq!(h.app.settings.island_offset,0);
     h.app.settings_open=false;
-    for (page,x,expected) in [(3,330.0,crate::app::Cmd::AddFiles),(6,319.0,crate::app::Cmd::QuotaRefresh)] {
+    for (page,id,expected) in [(3,"shelf-add",crate::app::Cmd::AddFiles),(6,"quota-refresh",crate::app::Cmd::QuotaRefresh)] {
         h.app.show_page(page);
         for _ in 0..60{island_drag_frame(&mut h,bounds,1.0,Some(start),None);}
         let screen=island_drag_frame(&mut h,bounds,1.0,Some(start),None);
-        let point=H::local(x,18.0)-screen.min.to_vec2();
+        let action=h.ctx.read_response(egui::Id::new(("card",true,id))).expect("展开页应有顶部操作");
+        let point=action.interact_rect.center()-screen.min.to_vec2();
         island_drag_frame(&mut h,bounds,1.0,Some(point),Some(true));
         island_drag_frame(&mut h,bounds,1.0,Some(point),Some(false));
-        assert!(h.cmds.contains(&expected),"顶部操作按钮应正常响应");
+        assert!(h.cmds.contains(&expected),"顶部操作 {id} 应正常响应");
         assert_eq!(h.app.settings.island_offset,0);
     }
 }
@@ -2670,7 +2774,7 @@ fn music_lyric_timing_controls_match_focus_save_and_fit_the_small_settings_windo
         let child=output.lock().unwrap().take().unwrap();child.shapes
     }
     let text_rect=|shapes:&[egui::epaint::ClippedShape],text:&str|shapes.iter().find_map(|shape|match &shape.shape{
-        egui::Shape::Text(t)if t.galley.text()==text=>Some(t.visual_bounding_rect()),_=>None,
+        egui::Shape::Text(t)if t.galley.text()==text || matches!((text,t.galley.text()),("−","\u{e738}")|("+","\u{e710}"))=>Some(t.visual_bounding_rect()),_=>None,
     }).unwrap_or_else(||panic!("设置中缺少 {text}"));
     for _ in 0..3{frame(&mut h,vec![]);}
     let music=frame(&mut h,vec![]);
@@ -3025,15 +3129,34 @@ fn browser_minimal_preserves_preferences_and_restores_the_previous_mode(){
 fn browser_minimal_closes_the_open_island_but_still_allows_deliberate_hover(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.settings.browser_minimal=true;
+    h.app.settings.dabai.dwell=0.65;
     h.app.show_page(0);h.hover(H::local(300.0,60.0),0.8);
     assert!(h.app.open);
     h.browser_at_top=Some(true);h.frame(vec![]);
     assert!(!h.app.open,"切到浏览器时不能继续保留展开状态遮挡标签栏");
     assert!(!h.hit.contains(Pos2::new(WIN_W/2.0,12.0)),"收起动画期间也应让标签栏接收点击");
-    h.hover(Pos2::new(WIN_W/2.0,2.0),0.25);
-    assert!(!h.app.open,"短暂碰到刘海不能误触");
-    h.hover(Pos2::new(WIN_W/2.0,2.0),0.6);
-    assert!(h.app.open,"仍应能主动悬停打开岛");
+    h.hover(Pos2::new(1.0,WIN_H-2.0),0.8);
+    let strip=h.hit.center();
+    h.hover(strip,0.46);
+    assert!(!h.app.open && !h.app.effective_minimal(),"接触细线应先恢复常驻胶囊");
+    assert!((h.app.h.pos-crate::app::BAR_H).abs()<2.0);
+    h.hover(strip,1.1);
+    assert!(h.app.open,"常驻胶囊上继续悬停后应打开卡片");
+}
+
+#[test]
+fn browser_minimal_rechecks_after_own_settings_or_another_matched_app(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    h.app.settings.browser_minimal=true;h.browser_at_top=Some(true);
+    h.hover(Pos2::new(1.0,WIN_H-2.0),0.8);
+    h.app.open_settings();h.browser_at_top=None;h.app.show_page(0);h.frame(vec![]);
+    assert!(h.app.settings_open && h.app.open);
+    h.browser_at_top=Some(true);h.frame(vec![]);
+    assert!(h.app.settings_open && !h.app.open && h.app.effective_minimal(),"设置窗口仍开着，回到同一个匹配应用也应收起");
+    h.app.show_page(0);h.app.foreground_changed(&h.ctx);h.frame(vec![]);
+    assert!(!h.app.open && h.app.effective_minimal(),"切到另一个已登记应用时重新避让");
+    h.browser_at_top=Some(false);h.hover(Pos2::new(1.0,WIN_H-2.0),0.8);
+    assert!(!h.app.effective_minimal() && h.hit.height()>20.0,"切到普通窗口后恢复常驻胶囊");
 }
 
 #[test]
@@ -7845,7 +7968,7 @@ fn page_management_row_title(h:&H,label:&str,module:bool)->Rect{
 fn page_management_switch(h:&H,label:&str,module:bool)->(Rect,egui::Color32){
     let title=page_management_row_title(h,label,module);
     h.shapes.iter().find_map(|shape|match &shape.shape{
-        egui::Shape::Rect(r) if r.rect.size()==egui::vec2(34.0,20.0)
+        egui::Shape::Rect(r) if r.rect.size()==egui::vec2(crate::extras::SETTINGS_SWITCH_W,20.0)
             && r.rect.center().y>title.top() && r.rect.center().y<title.bottom()+24.0
             && shape.clip_rect.contains(r.rect.center())=>Some((r.rect,r.fill)),
         _=>None,
@@ -8331,7 +8454,7 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
         }
         for shape in &frame.shapes {
             if let egui::Shape::Rect(r)=&shape.shape {
-                if r.rect.size()==egui::vec2(34.0,20.0) {
+                if r.rect.size()==egui::vec2(crate::extras::SETTINGS_SWITCH_W,20.0) {
                     assert!(r.rect.right()<=shape.clip_rect.right(),"窗口宽 {width} 时开关右侧被裁切");
                 }
             }
@@ -8356,9 +8479,10 @@ fn settings_theme_follows_system_and_classic_island() {
         h.app.dabai.colors=system_colors;assert_eq!(h.app.island_palette().is_none(),dark);
         h.ctx.data_mut(|d|d.insert_temp(egui::Id::new("dabai-personalization"),(std::time::Instant::now(),system_colors)));
         let output=std::sync::Arc::new(std::sync::Mutex::new(None));let capture=output.clone();
+        let events=std::sync::Arc::new(Mutex::new(Vec::new()));let child_events=events.clone();
         egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
             let id=viewport.ids.this;
-            let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1240.0))),
+            let raw=egui::RawInput{viewport_id:id,focused:true,events:std::mem::take(&mut *child_events.lock().unwrap()),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1240.0))),
                 viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),..Default::default()})).collect(),..Default::default()};
             *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
         });
@@ -8369,14 +8493,30 @@ fn settings_theme_follows_system_and_classic_island() {
             // 添加邮箱、添加日历的表单在弹窗里，打开后再检查表单行对齐。
             h.app.mail.form.open=tab==7;
             h.app.calendar.form.open=tab==8;
-            for frame in 0..3 {
+            let last=if tab==3{4}else{2};
+            let mut disclose=None;
+            for frame in 0..=last {
                 h.ctx.data_mut(|d|d.insert_temp(egui::Id::new("dabai-personalization"),(std::time::Instant::now(),system_colors)));
                 let root=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
                 assert!(h.ctx.style().visuals.dark_mode,"设置页主题不能泄漏到岛体");
                 let commands=&root.viewport_output[&egui::ViewportId::from_hash_of("daozai-settings")].commands;
                 assert!(commands.iter().any(|c|matches!(c,egui::ViewportCommand::SetTheme(t) if *t==if dark{egui::SystemTheme::Dark}else{egui::SystemTheme::Light})),"原生边框必须与页面一致");
                 let child=output.lock().unwrap().take().unwrap();
-                if frame==2 {
+                if tab==3 && frame<=1 {
+                    if frame==0 && !child.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="每日目标")) {
+                        let center=child.shapes.iter().find_map(|s|match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text()=="喝水提醒"=>Some(t.visual_bounding_rect().center().y), _=>None,
+                        }).expect("应保留喝水提醒主开关");
+                        disclose=child.shapes.iter().find_map(|s|match &s.shape {
+                            egui::Shape::Text(t) if matches!(t.galley.text(),"\u{e76c}"|"›") && (t.visual_bounding_rect().center().y-center).abs()<22.0=>Some(t.visual_bounding_rect().center()), _=>None,
+                        });
+                        assert!(disclose.is_some(),"喝水子设置应可展开");
+                    }
+                    if let Some(pos)=disclose {
+                        *events.lock().unwrap()=vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:frame==0,modifiers:Default::default()}];
+                    }
+                }
+                if frame==last {
                     let pairs:&[(&str,&str)]=match tab {
                         1=>&[("时间偏移","0.35 秒")],
                         2=>&[("专注","25 分钟"),("休息","5 分钟")],
@@ -8389,10 +8529,10 @@ fn settings_theme_follows_system_and_classic_island() {
                     for (label,value) in pairs {
                         let centers=|needle:&str|child.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==needle=>Some(t.visual_bounding_rect().center().y),_=>None}).collect::<Vec<_>>();
                         let distance=centers(label).iter().flat_map(|a|centers(value).into_iter().map(move|b|(a-b).abs())).fold(f32::INFINITY,f32::min);
-                        assert!(distance<=1.0,"设置页 {tab} 的 {label} 与 {value} 未居中：{distance}");
+                        assert!(distance<=1.0,"设置页 {tab} 的 {label} 与 {value} 未居中：{distance}，标签 {:?}，值 {:?}",centers(label),centers(value));
                     }
                 }
-                if (tab==0||tab==crate::extras::SETTINGS_TAB_POSITION) && frame==2 {
+                if (tab==0||tab==crate::extras::SETTINGS_TAB_POSITION) && frame==last {
                     let center=|label:&str|child.shapes.iter().find_map(|s|match &s.shape {
                         egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect().center().y),_=>None,
                     }).unwrap();
@@ -8401,10 +8541,10 @@ fn settings_theme_follows_system_and_classic_island() {
                         for choice in choices {assert!((center(label)-center(choice)).abs()<1.0,"{label}与{choice}应垂直居中：{} / {}",center(label),center(choice));}
                     }
                 }
-                let background=if dark{egui::Color32::from_rgb(25,25,27)}else{egui::Color32::from_rgb(246,247,249)};
+                let background=if dark{egui::Color32::from_gray(0x20)}else{egui::Color32::from_gray(0xf3)};
                 assert!(child.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.fill==background && r.rect.width()>400.0)));
                 raster.update_textures(&root.textures_delta);raster.update_textures(&child.textures_delta);
-                if frame==2 {
+                if frame==last {
                     if let Some(dest)=std::env::var_os("DAOZAI_THEME_PREVIEW_DIR") {
                         let dest=std::path::PathBuf::from(dest);std::fs::create_dir_all(&dest).unwrap();
                         raster.buf.fill([0.0,0.0,0.0,1.0]);raster.draw(&h.ctx.tessellate(child.shapes,child.pixels_per_point),child.pixels_per_point);

@@ -449,7 +449,7 @@ mod fullscreen_follow_tests {
 pub(crate) fn is_browser_process(name:&str)->bool {
     ["chrome.exe","msedge.exe","firefox.exe","brave.exe","vivaldi.exe","opera.exe",
         "arc.exe","zen.exe","chromium.exe","librewolf.exe","floorp.exe","waterfox.exe",
-        "duckduckgo.exe","360se.exe","360chrome.exe","qqbrowser.exe","sogouexplorer.exe","quark.exe"]
+        "duckduckgo.exe","360se.exe","360chrome.exe","360chromex.exe","qqbrowser.exe","sogouexplorer.exe","quark.exe"]
         .iter().any(|browser|name.eq_ignore_ascii_case(browser))
 }
 
@@ -481,22 +481,26 @@ fn window_covers_side(window:RECT,island:RECT,dock:crate::model::Dock)->bool {
 pub fn browser_at_top(bounds:RECT,settings:&crate::model::Settings)->Option<bool> {
     unsafe {
         let foreground=GetForegroundWindow();
-        if foreground.0.is_null(){return Some(false);}
+        if foreground.0.is_null(){return None;}
         let mut pid=0;
         GetWindowThreadProcessId(foreground,Some(&mut pid));
         // 设置、托盘和岛内输入沿用此前的避让状态，避免自身窗口引起反复切换。
         if pid==GetCurrentProcessId(){return None;}
-        if pid==0{return Some(false);}
+        if pid==0{return None;}
         thread_local! { static LAST_MAIN: std::cell::Cell<Option<(HWND,u32)>> = const { std::cell::Cell::new(None) }; }
         LAST_MAIN.with(|last| avoidance_for_window(foreground,bounds,pid,settings,last,||process_image_path(pid)))
     }
 }
 
-unsafe fn visible_avoidance_rect(hwnd:HWND)->Option<RECT> {
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool(){return None;}
+unsafe fn visible_for_avoidance(hwnd:HWND)->bool {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool(){return false;}
     let mut cloaked=0u32;
     let _=windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd,windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,(&mut cloaked as *mut u32).cast(),4);
-    if cloaked!=0{return None;}
+    cloaked==0
+}
+
+unsafe fn visible_avoidance_rect(hwnd:HWND)->Option<RECT> {
+    if !visible_for_avoidance(hwnd){return None;}
     let mut rect=RECT::default();
     GetWindowRect(hwnd,&mut rect).ok()?;
     Some(rect)
@@ -561,15 +565,14 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
     // 桌面和文件夹窗口可以同属 explorer.exe，切到桌面时结束避让。
     if is_shell_surface(foreground){last.set(None);return Some(false);}
     if IsIconic(GetAncestor(foreground,GA_ROOTOWNER)).as_bool(){return Some(false);}
-    let rect=visible_avoidance_rect(foreground);
-    let overlaps=|rect|browser_overlaps_island(rect,island,settings.dock);
+    let visible=visible_for_avoidance(foreground);
     let owner=GetWindow(foreground,GW_OWNER).ok();
     let info=foreground_info(foreground);
-    if rect.is_some() && owner.is_none() && info.app_window {last.set(Some((foreground,pid)));}
-    else if rect.is_some() && last.get().is_some_and(|(_,prev)|prev!=pid){last.set(None);}
+    if visible && owner.is_none() && info.app_window {last.set(Some((foreground,pid)));}
+    else if visible && last.get().is_some_and(|(_,prev)|prev!=pid){last.set(None);}
     let path=std::cell::LazyCell::new(image_path);
     let matches=|p:&str|avoidance_matches(p,settings);
-    if rect.is_some_and(overlaps) && path.as_deref().is_some_and(matches){return Some(true);}
+    if visible && path.as_deref().is_some_and(matches){return Some(true);}
     if !settings.avoid_browsers && settings.avoid_apps.is_empty(){return Some(false);}
 
     // 3ds Max 的插件可能以独立窗口获得焦点，或短暂无法读取可见矩形。
@@ -579,13 +582,13 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
             && crate::avoidance::contains_app(&settings.avoid_apps,p)
     }) && process_covers_island(pid,island,settings.dock) {return Some(true);}
 
-    // 浮窗暂时读不到矩形时，仍可沿所有者链找到盖住岛体的窗口。
+    // 浮窗暂时读不到矩形时，沿所有者链识别其前台宿主。
     // 这条关系也适用于由其他进程创建的浮窗。
     let mut parent=owner;
     while let Some(hwnd)=parent {
         if is_shell_surface(hwnd){break;}
         if IsIconic(hwnd).as_bool(){return Some(false);}
-        if visible_avoidance_rect(hwnd).is_some_and(overlaps) {
+        if visible_for_avoidance(hwnd) {
             let mut owner_pid=0;GetWindowThreadProcessId(hwnd,Some(&mut owner_pid));
             let registered=if owner_pid==pid {path.as_deref().is_some_and(matches)}
                 else {process_image_path(owner_pid).as_deref().is_some_and(matches)};
@@ -597,12 +600,12 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
         parent=GetWindow(hwnd,GW_OWNER).ok();
     }
     if owner.is_some() || info.app_window || !path.as_deref().is_some_and(matches){return Some(false);}
-    // 部分插件工具窗未登记 owner。优先跟随刚才操作的同进程主窗口，每次重新检查其位置。
+    // 部分插件工具窗未登记 owner。优先跟随刚才操作的同进程主窗口，每次重新检查其可见性。
     let host=match last.get() {
         Some((hwnd,prev)) if prev==pid && foreground_info(hwnd).pid==pid=>Some(hwnd),
         _=>unique_main_window(pid),
     };
-    Some(host.and_then(|hwnd|visible_avoidance_rect(hwnd)).is_some_and(overlaps))
+    Some(host.is_some_and(|hwnd|visible_for_avoidance(hwnd)))
 }
 
 pub enum Incoming {
@@ -1164,29 +1167,61 @@ fn avoidance_matches(path:&str,settings:&crate::model::Settings)->bool {
         || settings.avoid_browsers && std::path::Path::new(path).file_name().and_then(|name|name.to_str()).is_some_and(is_browser_process))
 }
 
-pub(crate) fn avoidance_windows()->std::result::Result<Vec<crate::avoidance::Candidate>,String> {
-    use windows::Win32::Foundation::{BOOL,LPARAM};
-    unsafe extern "system" fn visit(hwnd:HWND,param:LPARAM)->BOOL {
-        if !IsWindowVisible(hwnd).as_bool() || GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0!=0 {return BOOL(1);}
+unsafe extern "system" fn collect_avoidance_handle(hwnd:HWND, data:windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::BOOL {
+    (&mut *(data.0 as *mut Vec<HWND>)).push(hwnd);
+    windows::Win32::Foundation::BOOL(1)
+}
+
+fn avoidance_window_handles() -> Result<Vec<HWND>> {
+    use windows::Win32::Foundation::{GetLastError,SetLastError,ERROR_SUCCESS,LPARAM};
+    let mut handles=Vec::new();
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let enumeration=EnumWindows(Some(collect_avoidance_handle),LPARAM(&mut handles as *mut _ as isize));
+        // With no top-level windows some desktops return FALSE without a Win32 error.
+        // The callback always continues, so there is no application-requested early termination.
+        if enumeration.is_err() && (!handles.is_empty() || GetLastError()!=ERROR_SUCCESS) {enumeration?;}
+    }
+    Ok(handles)
+}
+
+fn avoidance_app_name(file:&std::path::Path)->String {
+    executable_description(&file.to_string_lossy()).filter(|label|!label.trim().is_empty())
+        .unwrap_or_else(||file.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+}
+
+pub(crate) fn avoidance_executable(file:&std::path::Path)->Option<(String,String)> {
+    if !file.extension()?.eq_ignore_ascii_case("exe") || !file.is_file() {return None;}
+    Some((file.to_string_lossy().into_owned(),avoidance_app_name(file)))
+}
+
+fn avoidance_candidates(handles:Vec<HWND>, exclude_pid:u32)->Vec<crate::avoidance::Candidate> {
+    let mut items=Vec::<crate::avoidance::Candidate>::new();
+    for hwnd in handles {unsafe{
+        if !IsWindowVisible(hwnd).as_bool() || GetWindowLongPtrW(hwnd,GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0!=0 || is_shell_surface(hwnd) {continue;}
+        let mut pid=0;
+        GetWindowThreadProcessId(hwnd,Some(&mut pid));
+        if pid==0 || pid==exclude_pid {continue;}
         let mut cloaked=0u32;
         let _=windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd,windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,(&mut cloaked as *mut u32).cast(),4);
-        if cloaked!=0{return BOOL(1);}
-        let mut title=[0u16;1024];let len=GetWindowTextW(hwnd,&mut title);
-        if len==0 || is_shell_surface(hwnd){return BOOL(1);}
-        let mut pid=0;GetWindowThreadProcessId(hwnd,Some(&mut pid));
-        if pid==GetCurrentProcessId(){return BOOL(1);}
-        let Some(path)=process_image_path(pid) else{return BOOL(1)};
-        let items=&mut *(param.0 as *mut Vec<crate::avoidance::Candidate>);
-        if items.iter().any(|a|crate::avoidance::same_app(&a.path,&path)){return BOOL(1);}
-        let filename=std::path::Path::new(&path).file_name().and_then(|s|s.to_str()).unwrap_or("");
-        let name=executable_description(&path).unwrap_or_else(||filename.trim_end_matches(".exe").to_string());
+        if cloaked!=0 {continue;}
+        let mut title=[0u16;1024];
+        let len=GetWindowTextW(hwnd,&mut title);
+        if len<=0 {continue;}
+        let Some(path)=process_image_path(pid) else {continue};
+        if items.iter().any(|item|crate::avoidance::same_app(&item.path,&path)){continue;}
+        let file=std::path::Path::new(&path);
+        let filename=file.file_name().and_then(|s|s.to_str()).unwrap_or("");
+        let name=avoidance_app_name(file);
         items.push(crate::avoidance::Candidate{browser:is_browser_process(filename),path,name,title:String::from_utf16_lossy(&title[..len as usize])});
-        BOOL(1)
-    }
-    let mut items:Vec<crate::avoidance::Candidate>=Vec::new();
-    unsafe{EnumWindows(Some(visit),LPARAM(&mut items as *mut _ as isize))}.map_err(|_|"无法读取应用列表，请刷新重试".to_string())?;
+    }}
     items.sort_by_key(|a|a.name.to_lowercase());
-    Ok(items)
+    items
+}
+
+pub(crate) fn avoidance_windows()->std::result::Result<Vec<crate::avoidance::Candidate>,String> {
+    let handles=avoidance_window_handles().map_err(|_|crate::tr!("无法读取正在运行的窗口。可以选择应用的 .exe 文件。", "Running windows are unavailable. Choose the application's .exe file.").to_owned())?;
+    Ok(avoidance_candidates(handles,unsafe{GetCurrentProcessId()}))
 }
 
 fn executable_description(path:&str)->Option<String> {
@@ -1245,7 +1280,7 @@ mod avoidance_tests {
             assert_eq!(desktop_result,Some(false),"切到桌面时不应触发或沿用资源管理器避让");
             assert_eq!(after_desktop,None,"桌面要清除上一次资源管理器窗口");
             assert_eq!(back_to_explorer,Some(true),"切回实际遮挡的文件夹窗口时应恢复避让");
-            assert_eq!(moved,Some(false),"文件夹窗口移开后不应避让");
+            assert_eq!(moved,Some(true),"前台文件夹移到另一块屏幕后仍按应用避让");
         }
     }
 
@@ -1279,7 +1314,8 @@ mod avoidance_tests {
             DestroyWindow(host).unwrap();
             assert_eq!(detached,Some(true),"独立浮窗获得焦点时，仍遮住岛的 Max 窗口应触发避让");
             assert_eq!(hidden_panel,Some(true),"前台浮窗短暂不可用时，仍应检查实际遮住岛的窗口");
-            assert_eq!([unregistered,moved,minimized],[Some(false);3]);
+            assert_eq!(unregistered,Some(false));
+            assert_eq!([moved,minimized],[Some(true);2],"独立的前台工具窗仍属于登记的应用");
         }
     }
 
@@ -1310,9 +1346,9 @@ mod avoidance_tests {
             assert_eq!(avoidance_for_window(panel,island_rect,0,&settings,&last,||None),Some(true),"面板进程不可识别时仍可通过所有者识别宿主");
             let independent=create(600,300,300,200,None,WS_EX_APPWINDOW);
             last.set(None);
-            assert_eq!(poll(detached,&settings),Some(false),"两个可见主窗且无法确定宿主时，不借用后台窗口");
+            assert_eq!(poll(detached,&settings),Some(true),"前台工具窗的进程已登记");
             let small=poll(independent,&settings);
-            assert_eq!(poll(detached,&settings),Some(false),"当前主窗不遮岛时不能借用同进程另一个大窗");
+            assert_eq!(poll(detached,&settings),Some(true),"按前台应用匹配不依赖窗口坐标");
             SetWindowPos(independent,HWND_BOTTOM,-9700,-9995,96,80,SWP_NOACTIVATE).unwrap();
             assert_eq!(poll(independent,&settings),Some(true),"小窗确实遮住岛时也要避让");
             assert_eq!(poll(host,&settings),Some(true));
@@ -1349,8 +1385,8 @@ mod avoidance_tests {
             DestroyWindow(host).unwrap();
             DestroyWindow(island).unwrap();
             assert_eq!(results,[Some(true);3],"焦点从宿主切到中央插件浮窗再切回时应持续避让");
-            assert_eq!(small,Some(false),"同进程的独立小窗只检查自己的位置");
-            assert_eq!(other_screen,[Some(false);2],"主窗口移到副屏后，浮窗也应停止避让");
+            assert_eq!(small,Some(true),"登记应用的小窗也避让");
+            assert_eq!(other_screen,[Some(true);2],"前台应用位于副屏也应避让");
             assert_eq!([hidden_panel,hidden_panel_with_unknown_process,hidden_tool],[Some(true);3],"前台浮窗不可见时仍应检查已识别的宿主");
             assert_eq!([minimized,minimized_owner,hidden_host,hidden_independent],[Some(false);4],"宿主收起或隐藏时结束避让，独立小窗也不能借用后台窗口");
             assert_eq!((disabled,removed),(Some(false),Some(false)));
@@ -1395,16 +1431,51 @@ mod avoidance_tests {
         settings.avoid_apps.clear();
         assert!(!avoidance_matches(r"D:\Apps\Editor.exe",&settings));
     }
+    struct PickerWindow(HWND);
+    impl PickerWindow {
+        fn create(tool:bool)->Self {unsafe{
+            let style=if tool {WS_EX_TOOLWINDOW}else{WS_EX_APPWINDOW};
+            Self(CreateWindowExW(style|WS_EX_NOACTIVATE,windows::core::w!("STATIC"),windows::core::w!("Capsule QA window"),
+                WS_POPUP|WS_VISIBLE,-30000,-30000,50,30,None,None,None,None).unwrap())
+        }}
+    }
+    impl Drop for PickerWindow {fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}}
+
     #[test]
     fn avoidance_window_list_excludes_this_process_and_deduplicates_apps() {
-        let entries=avoidance_windows().unwrap();
-        let current=std::env::current_exe().unwrap().to_string_lossy().into_owned();
-        for (index,app) in entries.iter().enumerate() {
-            assert!(!crate::avoidance::same_app(&app.path,&current));
-            assert!(!app.name.is_empty() && !app.title.is_empty());
-            assert!(!entries[..index].iter().any(|previous|crate::avoidance::same_app(&previous.path,&app.path)));
-        }
-        let notepad=std::path::Path::new(r"C:\Windows\System32\notepad.exe");
-        if notepad.exists(){assert!(executable_description(notepad.to_str().unwrap()).is_some());}
+        use windows::Win32::{Foundation::LPARAM,System::Threading::GetCurrentThreadId};
+        let main=PickerWindow::create(false);
+        let second=PickerWindow::create(false);
+        let tool=PickerWindow::create(true);
+        let mut handles=Vec::new();
+        unsafe{assert!(EnumThreadWindows(GetCurrentThreadId(),Some(collect_avoidance_handle),LPARAM(&mut handles as *mut _ as isize)).as_bool());}
+        handles.retain(|hwnd|[main.0,second.0,tool.0].contains(hwnd));
+        assert_eq!(handles.len(),3);
+        let current=std::env::current_exe().unwrap();
+        assert!(avoidance_candidates(handles.clone(),unsafe{GetCurrentProcessId()}).is_empty());
+        assert!(avoidance_candidates(vec![tool.0],0).is_empty());
+        let apps=avoidance_candidates(handles,0);
+        assert_eq!(apps.len(),1);
+        assert_eq!(apps[0].title,"Capsule QA window");
+        assert!(crate::avoidance::same_app(&apps[0].path,&current.to_string_lossy()));
+        assert!(!apps[0].name.is_empty());
+        assert_ne!(unsafe{GetForegroundWindow()},main.0);
+        assert_eq!(avoidance_executable(&current),Some((apps[0].path.clone(),apps[0].name.clone())));
+        assert!(avoidance_executable(&current.with_extension("missing")).is_none());
+    }
+
+    #[test]
+    fn avoidance_picker_accepts_a_desktop_with_no_fixture_windows() {
+        // The production enumerator may see an empty desktop in a background session.
+        assert!(avoidance_window_handles().is_ok());
+    }
+
+    #[test]
+    #[ignore="requires the interactive Windows desktop"]
+    fn avoidance_desktop_picker_finds_its_own_noactivate_window() {
+        let test_window=PickerWindow::create(false);
+        let handles=avoidance_window_handles().expect("enumerate interactive desktop");
+        assert!(handles.contains(&test_window.0));
+        assert_ne!(unsafe{GetForegroundWindow()},test_window.0);
     }
 }

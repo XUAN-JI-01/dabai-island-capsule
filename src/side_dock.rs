@@ -3,7 +3,7 @@
 //! 展开后的页面内容与顶部停靠完全相同（419 × 140 的横向面板），只是锚点换到侧边；
 //! 收起态换成竖排：时间（时 / 分两行）、电池、播放状态、专注倒计时、通知铃铛。
 //! AI 额度竖排：环形额度一行一个，余额类图标在上、金额在下。
-//! 吉祥物和岛上歌词是横向内容，侧边停靠时不显示。
+//! 侧边胶囊给吉祥物保留独立位置，悬停可进入主页。
 
 use crate::app::{App, Env, Phase, BAR_H_MIN, BAR_W_MIN, PILL_GAP, PW};
 use crate::bar_layout::{self as bar, ResidentItem};
@@ -11,7 +11,7 @@ use crate::model::{Dock, IslandShape, ResidentDate};
 use crate::paint::{self, Card, H};
 use crate::resident_date::ResidentDay;
 use crate::theme::{self, size, W};
-use eframe::egui::{Color32, Pos2, Rect, Vec2};
+use eframe::egui::{self,Color32, Pos2, Rect, Vec2};
 
 /// 侧边停靠时的透明画布（窗口）大小，逻辑点。
 pub const SIDE_W: f32 = 500.0;
@@ -25,7 +25,7 @@ pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SideItem {
-    Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Jimeng, Pay, AgentTitle, Performance(f32),
+    Pet, Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Jimeng, Pay, AgentTitle, Performance(f32),
     #[cfg(feature="sdk-js")]
     Pinned(usize),
     /// AI 额度：账号下标（None 为「+N」）与高度。
@@ -35,7 +35,7 @@ pub(crate) enum SideItem {
 impl SideItem {
     pub(crate) fn height(self, clock_seconds: bool) -> f32 {
         match self {
-            Self::Pay=>34.0,Self::AgentTitle=>32.0,
+            Self::Pet=>29.0,Self::Pay=>34.0,Self::AgentTitle=>32.0,
             #[cfg(feature="sdk-js")]
             Self::Pinned(_) => PINNED_HEIGHT,
             Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless=>37.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Jimeng=>crate::quota_ui::SIDE_QUOTA_BALANCE_H, Self::Quota(_, h) => h }
@@ -49,6 +49,7 @@ impl App {
     /// 竖向胶囊里依次显示的内容。
     pub(crate) fn side_items(&self) -> Vec<SideItem> {
         let mut items = Vec::new();
+        if self.settings.pet && !self.settings.minimal {items.push(SideItem::Pet);}
         if self.settings.show_clock {items.push(SideItem::Clock);}
         match self.settings.resident_date {
             ResidentDate::Off=>{},
@@ -71,6 +72,7 @@ impl App {
         if !self.settings.resident_order.is_empty() {
             let position = |item: &SideItem| {
                 let slot = match item {
+                    SideItem::Pet => bar::PET,
                     SideItem::Clock | SideItem::Date(_) => bar::CLOCK,
                     SideItem::Weather => bar::WEATHER,
                     SideItem::Battery => bar::BATTERY,
@@ -172,6 +174,17 @@ impl App {
             let h = item.height(self.settings.clock_seconds);
             let mid = y + h / 2.0;
             match item {
+                SideItem::Pet => {
+                    let face=c.shifted(0.,mid-15.).scaled(cx,15.,0.72);
+                    if !self.open {
+                        let hit=face.hit(cx-20.,1.,40.,28.,"dabai-side-pet").on_hover_cursor(egui::CursorIcon::PointingHand);
+                        self.face_proximity(env.cursor.is_some_and(|p|face.rect(cx-22.,0.,44.,30.).contains(p)));
+                        if hit.clicked() && c.ui.input(|i|i.key_pressed(egui::Key::Space)||i.key_pressed(egui::Key::Enter)){self.touch_dabai(false);}
+                    }
+                    let palette=self.island_palette();
+                    self.pet.select_face(self.face_index(),self.t);
+                    self.pet.draw(&face,cx,self.t,palette);
+                }
                 SideItem::Clock => {
                     let text=self.settings.clock_text(&env.clock);
                     let (hour, minute) = side_clock(&text);

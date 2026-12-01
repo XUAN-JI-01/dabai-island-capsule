@@ -11,9 +11,9 @@ fn capsule_desk_release_source_circles_and_privacy_grip() {
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
     let win=Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H));
     for (client,name) in [(crate::messenger::Messenger::Wechat,"微信"),(crate::messenger::Messenger::Qq,"QQ"),(crate::messenger::Messenger::Wechat,"微信")] {
-        h.app.desk.add(name,"示例联系人","测试通知",Target::Windows{client:Some(client),unread:None,app_id:String::new(),chat:String::new()},false,true);
+        h.app.desk.add(name,"示例联系人","测试通知",Target::Windows{client:Some(client),unread:None,app_id:String::new(),chat:String::new()},false);
     }
-    h.app.desk.add("邮件","示例发件人","测试邮件",Target::Mail("demo".into(),1),false,true);
+    h.app.desk.add("邮件","示例发件人","测试邮件",Target::Mail("demo".into(),1),false);
     h.app.desk.pending=None;
     assert_eq!(h.app.desk.unread_sources().iter().map(|s|s.count).collect::<Vec<_>>(),[2,1,1]);
     h.app.dabai.privacy.enabled(h.app.settings.dabai.privacy_mask(),&h.ctx);
@@ -132,7 +132,7 @@ fn capsule_desk_foreground_matches_visible_pages_and_explicit_messages() {
     h.app.dabai.foreground=None;h.app.open_context_page();
     assert_eq!(h.app.dabai.last_tab,Some(Tab::Page(0)));
     h.app.dabai.foreground=Some(Tab::Agent);
-    h.app.desk.add("飞书","测试","消息",target(),false,true);
+    h.app.desk.add("飞书","测试","消息",target(),false);
     let id=h.app.desk.inbox[0].id;h.app.desk.message_focus=Some(id);h.app.open_context_page();
     assert_eq!(h.app.desk.selected,Some(id));assert_eq!(h.app.desk.view,View::Messages);
 }
@@ -281,18 +281,18 @@ fn capsule_desk_late_body_read_clear_and_distinct_toasts(){
     for (client,key) in [(crate::messenger::Messenger::Wechat,"微信"),(crate::messenger::Messenger::DingTalk,"钉钉")]{
         let target=||Target::Windows{app_id:key.into(),client:Some(client),unread:None,chat:String::new()};
         let mut desk=Desk::default();
-        desk.add_message(key,"","",target(),true,true,false,Some((10,71)));
+        desk.add_message(key,"","",target(),true,false,Some((10,71)));
         let id=desk.inbox[0].id;desk.mark_read(id);
-        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,true,false,Some((10,71)));
-        assert_eq!(desk.inbox[0].id,id);assert!(!desk.inbox[0].unread);assert_eq!(&*desk.inbox[0].body,"第一行\n第二行");
-        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,true,false,Some((11,72)));
+        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,false,Some((10,71)));
+        assert_eq!(desk.inbox[0].id,id);assert!(!desk.inbox[0].unread);assert!(!desk.inbox[0].generic);
+        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,false,Some((11,72)));
         assert_eq!(desk.inbox.len(),2);assert!(desk.inbox[0].unread);
         desk.clear_inbox();
-        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,true,false,Some((10,71)));
+        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,false,Some((10,71)));
         assert!(desk.inbox.is_empty() && desk.pending.is_none());
-        desk.add_message(key,"隐藏","私密",target(),false,false,false,Some((12,73)));
-        desk.add_message(key,"隐藏","晚到的正文",target(),false,true,false,Some((12,73)));
-        assert!(desk.inbox[0].body.is_empty() && desk.inbox[0].sender.is_empty());
+        desk.add_message(key,"隐藏","私密",target(),false,false,Some((12,73)));
+        desk.add_message(key,"隐藏","晚到的正文",target(),false,false,Some((12,73)));
+        assert!(!desk.inbox[0].generic);
     }
 }
 
@@ -434,23 +434,23 @@ fn capsule_desk_source_disabled_dismisses_pending_detail_and_badge() {
     h.app.settings.wechat_notifications=true;
     h.frame(vec![]);
     let target=Target::Windows{client:Some(crate::messenger::Messenger::Wechat),unread:None,app_id:String::new(),chat:String::new()};
-    h.app.desk.add("微信","","",target.clone(),true,true);
+    h.app.desk.add("微信","","",target.clone(),true);
     let id=h.app.desk.inbox[0].id;
     h.app.desk.pending=None;
     h.app.desk.select_message(id);
-    h.app.desk.add("微信","设计小组","原型已更新",target.clone(),false,true);
+    h.app.desk.add("微信","设计小组","原型已更新",target.clone(),false);
     assert_eq!(h.app.desk.inbox.len(),1);
     assert_eq!(h.app.desk.inbox[0].id,id);
-    assert_eq!(h.app.desk.inbox[0].body.as_ref(),"原型已更新");
+    assert!(!h.app.desk.inbox[0].generic);
     assert!(h.app.desk.pending.is_none());
     h.app.settings.wechat_notifications=false;
     h.frame(vec![]);
     assert!(h.app.desk.selected.is_none() && h.app.desk.unread_sources().is_empty());
     h.app.desk.inbox.clear();
-    h.app.desk.add("微信","","",target.clone(),true,false);
-    h.app.desk.add("微信","设计小组","私密正文",target,false,true);
-    assert!(h.app.desk.inbox[0].body.is_empty() && h.app.desk.inbox[0].sender.is_empty());
-    assert_eq!(h.app.desk.inbox[0].headline(true),"消息内容已隐藏");
+    h.app.desk.add("微信","","",target.clone(),true);
+    h.app.desk.add("微信","设计小组","私密正文",target,false);
+    assert!(!h.app.desk.inbox[0].generic);
+    assert_eq!(h.app.desk.inbox[0].source,"微信");
 }
 
 #[test]

@@ -780,6 +780,9 @@ struct PositionDrag {
     /// 本段拖动的起始偏移（未取整，换边后重置），单位与 `island_offset` 相同。
     offset: f32,
     original: (model::Dock, i32),
+    /// Pointer distance from the original edge, before the expanded card folds under the grip.
+    normal_grab: f32,
+    original_along: f32,
 }
 
 // ---------- 拖动位置动效 ----------
@@ -885,6 +888,9 @@ pub struct App {
     pub hover_lock: bool,
     pub(crate) reveal: f32,
     position_drag: Option<PositionDrag>,
+    resident_press: Option<(Pos2, Rect)>,
+    resident_pet_press: Option<Pos2>,
+    pull: crate::liquid_drag::Pull,
     /// 拖动中和松手落位期间的窗口位置（未取整），落定后回到 `settings.island_offset`。
     drag_glide: Option<anim::Spring>,
     /// 拿起程度 0..1（可略过冲）与速度拉伸量，只影响岛体外形，不影响展开进度。
@@ -994,6 +1000,8 @@ pub struct App {
     pub displays:Vec<crate::display_layout::Display>,
     pub(crate) browser_at_top:bool,
     browser_minimal_active:bool,
+    // Re-entering the same registered app after using the settings window is a fresh activation.
+    avoidance_foreground_changed:bool,
     /// 毛玻璃着色量（平滑过渡，避免背景变化时闪烁）；0 表示尚未初始化。
     glass_tint:f32,
     liquid_light:bool,
@@ -1164,6 +1172,9 @@ impl App {
             hold_slot: 0.0,
             reveal: 0.0,
             position_drag: None,
+            resident_press: None,
+            resident_pet_press: None,
+            pull: Default::default(),
             drag_glide: None,
             seam_guide:0.0, crossed_at:f64::NEG_INFINITY,
             drag_lift: anim::Spring::new(0.0, LIFT_K.0, LIFT_K.1),
@@ -1171,6 +1182,7 @@ impl App {
             center_locked: false,
             center_lock_at: -10.0,
             center_guide: 0.0,
+            avoidance_foreground_changed: false,
             center_lock_a: 0.0,
             strip_wake: None,
             grip_hover_since: None,
@@ -1423,7 +1435,7 @@ impl App {
                     if self.settings.notifications && first_new {
                         let mut text=if item.summary.is_empty(){item.subject.clone()}else{format!("{}\n{}",item.subject,item.summary)};
                         if let Some(code)=&item.code{text=crate::mail_privacy::mask(&text,code);}
-                        if self.settings.dabai.inbox_mail{self.desk.add("邮件",&item.from,&text,crate::capsule_desk::Target::Mail(item.account.clone(),item.uid),false,self.settings.notification_preview);}
+                        if self.settings.dabai.inbox_mail{self.desk.add("邮件",&item.from,&text,crate::capsule_desk::Target::Mail(item.account.clone(),item.uid),false);}
                         self.mail.bell_at=Some(self.t);
                     }
                 }
@@ -2121,7 +2133,7 @@ impl App {
     /// OLED 像素偏移只在收起动画完成、没有鼠标交互、不在编辑时移动；
     /// 展开、点击、拖拽时保持当前位置，避免面板内容和位移一起跳。
     pub fn oled_shift_idle(&self,ctx:&egui::Context) -> bool {
-        crate::oled_shift::should_move(self.open, self.position_drag.is_some() || self.drag_glide.is_some(), self.is_editing())
+        crate::oled_shift::should_move(self.open, self.position_drag.is_some() || self.pull.settling() || self.drag_glide.is_some(), self.is_editing())
             && self.hover_since.is_none() && !self.drag_hot
             && self.w.settled(PW) && self.h.settled(self.expanded_height())
             && self.drag_lift.settled(1.0) && self.drag_stretch.settled(1.0)
@@ -2136,10 +2148,11 @@ impl App {
     pub fn is_editing(&self) -> bool {
         #[cfg(feature="sdk-js")]
         if self.plugin_form_focused { return true; }
-        (self.desk.view==crate::capsule_desk::View::Agent && self.desk.composer.is_some() && self.desk.sending.is_none()) || self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
+        (self.desk.view==crate::capsule_desk::View::Home && self.dabai.home.editing) || (self.desk.view==crate::capsule_desk::View::Agent && self.desk.composer.is_some() && self.desk.sending.is_none()) || self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
     }
 
     pub fn foreground_changed(&mut self,ctx:&egui::Context) {
+        self.avoidance_foreground_changed=true;
         if ctx.viewport(|viewport|viewport.ime_owns_keys) {return;}
         self.hover_lock=!self.hold_open;
         if self.adding && self.buf.trim().is_empty(){self.cancel_edit();}
@@ -2197,6 +2210,7 @@ impl App {
         #[cfg(feature="sdk-js")]
         {self.plugin_form_focused=false;}
         self.settings_editing=false;
+        self.dabai.home.editing=false;
         self.adding = false;
         self.editing = None;
         self.todo_choosing = false;
@@ -2223,7 +2237,7 @@ impl App {
         if self.notice.as_ref().is_some_and(|a| matches!(a.source, crate::extras::AlertSource::Plugin { .. })) {
             return false;
         }
-        self.island_lyrics_active()&&!self.open&&!self.notice.as_ref().is_some_and(|a|a.meeting.is_some()||self.settings.notification_preview&&matches!(a.source,crate::extras::AlertSource::External(_)))
+        self.island_lyrics_active()&&!self.open&&!self.notice.as_ref().is_some_and(|a|a.meeting.is_some())
     }
 
     /// 换句、分段和展开高亮共用时间调整；正数延后，负数提前。
@@ -2479,7 +2493,11 @@ impl App {
         self.current_hour=env.hour();
         self.system_idle=env.idle_seconds;
         self.dt = dt;
-        if let Some(at_top)=env.browser_at_top {self.browser_at_top=at_top;}
+        let previously_avoiding=self.browser_minimal_active;
+        if self.settings.browser_minimal {
+            if let Some(at_top)=env.browser_at_top {self.browser_at_top=at_top;}
+            else {self.avoidance_foreground_changed=true;}
+        } else {self.browser_at_top=false;self.avoidance_foreground_changed=false;}
         self.screen=env.screen;
         if !self.side() { self.horizontal_width = win.width(); }
         if self.effective_skin().is_glass() {
@@ -2491,11 +2509,21 @@ impl App {
                 self.liquid_light=glass::rel_luminance(background)>if self.liquid_light {0.17} else {0.22};
             }
         }
-        let p=&self.settings.dabai;
-        let activity=self.desk.sessions.iter().any(|s|p.enabled(s.event.agent)&&matches!(s.event.stage,crate::agent_bridge::Stage::Running|crate::agent_bridge::Stage::Waiting|crate::agent_bridge::Stage::Approval));
-        self.browser_minimal_active=p.auto_edge&&self.settings.browser_minimal&&self.browser_at_top
-            &&!self.open&&!self.settings_open&&self.dabai.peek.is_none()&&self.notice.is_none()
-            &&!(p.keep_agent&&activity||p.keep_music&&self.media.playing||p.keep_timer&&self.pomo.running);
+        self.browser_minimal_active=self.settings.browser_minimal && self.browser_at_top
+            && self.dabai.peek.is_none() && self.notice.is_none();
+        let activate_avoidance=env.browser_at_top==Some(true) && self.browser_minimal_active
+            && (!previously_avoiding || self.avoidance_foreground_changed);
+        if activate_avoidance && self.position_drag.is_none() && !self.hold_open {
+            self.open=false;
+            self.forced_open_until=0.;
+            self.strip_wake=None;
+            self.hover_since=None;
+            self.hover_open_area=None;
+        }
+        if env.browser_at_top.is_some() {self.avoidance_foreground_changed=false;}
+        if self.settings.browser_minimal {
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        }
         if !self.started {
             self.started = true;
             self.page_height.snap(self.expanded_height());
@@ -2631,6 +2659,8 @@ impl App {
         self.resident.step(layout,dt,ctx.style().animation_time>0.0&&bar::animations_enabled(),centered);
 
         // 胶囊皮肤悬浮在屏幕顶边下方。
+        let canvas_win = win;
+        let win = win.translate(self.pull.local_offset(self.dock()));
         let pill = self.settings.island_shape==model::IslandShape::Pill;
         let top = win.top() + if pill && !self.dabai.hidden { PILL_GAP } else { 0.0 };
         let bottom=self.dock()==model::Dock::Bottom;
@@ -2688,6 +2718,25 @@ impl App {
         let previous_circles=self.source_circles(win,raw_panel.translate(offset),badge,notice,message_sources.len());
         let cx=win.center().x+offset.x;
         let hit = if side {self.side_hit_rect(win,p_prev,self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx, top, p_prev))};
+        // Observe the existing resident surface, preserving short taps and the pet's press.
+        // An overlay widget would steal the individual buttons' events.
+        let primary = egui::PointerButton::Primary;
+        if !self.open && p_prev < 0.08 && !self.effective_minimal() && !env.screen_locked
+            && self.notice.is_none() && self.hud_alpha < 0.01 && self.dabai.peek.is_none()
+            && !env.fullscreen_hidden && !self.drag_hot && self.position_drag.is_none()
+            && ctx.input(|i| i.pointer.button_pressed(primary)) {
+            self.resident_press = ctx.input(|i|i.pointer.press_origin())
+                .filter(|p|raw_panel.translate(offset).contains(*p)).zip(env.screen);
+        }
+        if !env.primary_down.unwrap_or_else(||ctx.input(|i|i.pointer.primary_down())) || env.screen_locked || env.fullscreen_hidden {
+            self.resident_press = None;
+        }
+        if let Some((start, screen)) = self.resident_press {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            if env.cursor.is_some_and(|p|p.distance_sq(start) >= 36.0) {
+                self.start_position_drag(start,screen);
+            }
+        }
         if !self.open {
             self.dabai.hover_tab=if self.position_drag.is_none() && self.notice.is_none() && self.dabai.peek.is_none() && !self.dabai.hidden{
                 env.cursor.filter(|p|hit.contains(*p)).and_then(|p|self.resident_target(p,raw_panel.translate(offset)))
@@ -2712,10 +2761,24 @@ impl App {
         self.page_scroll_area=self.page_scroll_area.filter(|area|self.open && !self.hover_lock
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
-        let over_pet=!self.open && self.pet_enabled() && self.notice.is_none() && self.dabai.peek.is_none()
-            && ctx.read_response(egui::Id::new(("card",true,"dabai-pet-touch")))
-                .is_some_and(|r|env.cursor.is_some_and(|p|r.interact_rect.contains(p)));
-        if over_pet && ctx.input(|i|i.pointer.primary_down()) {self.dabai.pet_gesture_until=env.t+2.0;}
+        let pet_id=if side {"dabai-side-pet"} else {"dabai-pet-touch"};
+        let pet_target=(!self.open && !self.effective_minimal() && self.settings.pet && self.notice.is_none() && self.dabai.peek.is_none()
+            && !env.screen_locked && !env.fullscreen_hidden && self.position_drag.is_none())
+            .then(||ctx.read_response(egui::Id::new(("card",true,pet_id)))).flatten().map(|r|r.rect);
+        let over_pet=pet_target.zip(env.cursor).is_some_and(|(r,p)|r.contains(p));
+        // Keep the target of the original press. Moving six points transfers ownership to
+        // positioning, while a short press/release remains a greeting even if the resident
+        // row or its clipped egui response was rebuilt between those two frames.
+        if ctx.input(|i|i.pointer.button_pressed(primary)) {
+            self.resident_pet_press=env.cursor.filter(|_|over_pet);
+        }
+        if self.resident_pet_press.zip(env.cursor).is_some_and(|(a,b)|a.distance_sq(b)>=36.0)
+            || pet_target.is_none() {self.resident_pet_press=None;}
+        if self.resident_pet_press.is_some(){ self.dabai.pet_gesture_until=env.t+2.0; }
+        if ctx.input(|i|i.pointer.button_released(primary)) && self.resident_pet_press.take().is_some()
+            && over_pet && ctx.input(|i|i.pointer.button_clicked(primary)) {
+            self.touch_dabai(ctx.input(|i|i.pointer.button_double_clicked(primary)));
+        }
         let pet_handling_tap=over_pet && env.t<self.dabai.pet_gesture_until;
         let page_hover=inside && !pet_handling_tap || self.page_scroll_area.is_some();
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
@@ -2838,8 +2901,12 @@ impl App {
         let waking = self.wait_for_resident(&ctx, inside && can_keep_hover, grip_press || capsule_click, env.t);
         let explicit_open = capsule_click && self.strip_wake.is_none();
         if explicit_open {self.hover_lock=false;self.hover_since=Some(env.t-3.0);}
-        let want = explicit_open || want && (!waking || self.drag_hot || self.hold_open || plugin_drop_hovered || plugin_notice_detail);
+        let want = explicit_open || self.resident_press.is_none() && want && (!waking || self.drag_hot || self.hold_open || plugin_drop_hovered || plugin_notice_detail);
         self.morph(want, inside, env.t, dt, over_pet);
+        if self.position_drag.is_some() && (!bar::animations_enabled() || ctx.style().animation_time<=0.0) {
+            self.w.snap(self.w.target);
+            self.h.snap(self.h.target);
+        }
         if was_open && !self.open { self.strip_wake = None; }
         if self.open {self.dabai.hidden=false;self.dabai.last_touch=Some(env.t);}
         // 长条收窄后仍认原来的悬停位置，实际点击和滚轮继续按展开面板命中。
@@ -2889,6 +2956,7 @@ impl App {
         let lights=crate::activity_indicators::lights(panel,self.screen.map_or(win,|s|s.intersect(win)),dock,minimal_pill,!self.open && pc<0.5,self.settings.dabai.unread_light&&!message_sources.is_empty(),privacy);
         let flare = if minimal_pill || pill { 0.0 } else { lerp(5.0, FLARE, pc) };
         let k = (w / PW).clamp(0.3, 1.1);
+        let pill = pill || self.floating_lens();
         let radius = if pill {
             let endcap=body.width().min(body.height())*0.5;
             lerp(endcap,endcap.min(26.0 * 2.0 / 3.0),pc)
@@ -2906,6 +2974,28 @@ impl App {
         let skin_shadow = if !self.effective_skin().is_glass() {1.0} else if env.glass_blur {0.75} else {0.7};
         #[cfg(all(windows, feature = "sdk-material"))]
         let skin_shadow = self.material_appearance.shadow.unwrap_or(skin_shadow);
+        let strand = if self.effective_skin()==model::Skin::Liquid && (self.position_drag.is_some() || self.pull.settling()
+            || pill && !self.open && !minimal_pill && pc<0.01) {
+            let gap = match dock {
+                model::Dock::Top => body.top() - canvas_win.top(),
+                model::Dock::Bottom => canvas_win.bottom() - body.bottom(),
+                model::Dock::Left => body.left() - canvas_win.left(),
+                model::Dock::Right => canvas_win.right() - body.right(),
+            };
+            let anchor=self.position_drag.as_ref().zip(env.screen).map_or(0.0,|(drag,screen)|{
+                // The foot is fixed on the desktop even when the along-edge spring lags the hand.
+                let (span,center,face,extent)=if side {(screen.height(),screen.center().y,body.center().y,crate::side_dock::SIDE_HALF_EXTENT)}
+                    else {(screen.width(),screen.center().x,body.center().x,crate::display_layout::horizontal_half_extent(self.horizontal_width))};
+                center+(span/2.0-extent).max(0.0)*drag.original.1 as f32/model::ISLAND_OFFSET_MAX as f32-face
+            });
+            self.pull.strand(dock, body, gap, anchor)
+        } else { None };
+        if let Some(neck) = &strand {
+            let fill = self.glass_fill();
+            #[cfg(all(windows, feature = "sdk-material"))]
+            let fill = if self.glassy() {self.material_glass_fill(44)} else {fill};
+            neck.paint(&painter,fill,paint::alpha(self.glass_rim(),0.7));
+        }
         let shadow_k = glass::shadow_alpha(0.0, thick) / 0.12 * skin_shadow;
         let island_shadow=|r:Rect,flare:f32,flare_h:f32,radius:f32,strength:f32| if pill {pill_shadow(&painter,r,radius,strength)} else if dock!=model::Dock::Top {shape::shadow_docked(&painter,r,dock,flare,flare_h,radius,strength)} else {shape::shadow(&painter,r,flare,flare_h,radius,strength)};
         // 拿起时投影加深，像被从屏幕边缘提起来。
@@ -3061,9 +3151,10 @@ impl App {
                 lerp(resident_x,panel.left()-origin.x+self.pet_space()/2.0,self.hud_alpha)
             }else{resident_x};
             if !self.open && self.notice.is_none(){
-                let tap=face_card.hit(pet_x-18.0,3.0,36.0,24.0,"dabai-pet-touch").on_hover_cursor(egui::CursorIcon::PointingHand)
+                let tap=face_card.hit(pet_x-22.0,1.0,44.0,28.0,"dabai-pet-touch").on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("轻点打招呼，双击抱心");
-                if tap.clicked(){self.touch_dabai(tap.double_clicked());}
+                self.face_proximity(env.cursor.is_some_and(|p|face_card.rect(pet_x-24.0,0.,48.,31.).expand(8.).contains(p)));
+                if tap.clicked() && ctx.input(|i|i.key_pressed(egui::Key::Space)||i.key_pressed(egui::Key::Enter)){self.touch_dabai(false);}
             }
             self.pet.select_face(self.face_index(),self.t);
             self.pet.draw(&face_card.faded(pet_alpha),pet_x,self.t,palette);
@@ -3109,7 +3200,7 @@ impl App {
         crate::activity_indicators::paint_lights(ui,&painter,&lights);
         keep_colors.push((from,crate::skin_paint::shape_count(&ctx,layer)));
         // ---------- 输出 ----------
-        let rel = |r: Rect| r.translate(-win.min.to_vec2());
+        let rel = |r: Rect| r.translate(-canvas_win.min.to_vec2());
         let mut region = if side {
             // 侧边：面板从边缘滑出，区域包含肩部（沿边缘上下）与外侧阴影，并一直延伸到屏幕边缘。
             let r=if p > 0.02 || self.open {
@@ -3130,6 +3221,7 @@ impl App {
             Rect::from_center_size(Pos2::new(cx, top + (bh * SWELL.1 + 12.0) / 2.0), Vec2::new(bw * SWELL.0 + 24.0, bh * SWELL.1 + 12.0))
         };
         region=orient(region);
+        if let Some(neck) = &strand { region = region.union(neck.bounds().expand(1.0)); }
         // 拿起放大、甩动拉伸以及加深的投影都要留在窗口区域内，否则两端会被系统裁掉。
         if self.drag_lift.pos.abs()>0.005 || self.drag_stretch.pos.abs()>0.001 {region=region.union(panel.expand2(Vec2::new(18.0,22.0)));}
         if let Some(r)=center_guide {region=region.union(r);}
@@ -3163,6 +3255,7 @@ impl App {
             let outline=|r:Rect,flare:f32,flare_h:f32,radius:f32| if pill {GlassShape::Round(rel(r),radius.min(r.height().min(r.width())*0.5))}
                 else if dock!=model::Dock::Top {GlassShape::Docked{rect:rel(r),dock,flare,flare_h,radius}} else {GlassShape::Notch{rect:rel(r),flare,flare_h,radius}};
             let mut shapes=vec![outline(body,flare,flare_h,radius)];
+            if let Some(neck) = &strand { shapes.push(GlassShape::Outline(neck.outline(canvas_win.min))); }
             for r in sources.iter().map(|s|s.bounds).chain(lights.iter().filter(|s|!body.contains_rect(s.bounds)).map(|s|s.bounds)){
                 shapes.push(GlassShape::Round(rel(r),r.width()/2.0));
             }
@@ -3176,7 +3269,7 @@ impl App {
             shapes
         };
         // 常驻条两端的动画留白不能盖住相邻窗口按钮。
-        let resident_clip=(!side && !self.open && !minimal_strip && pc<=0.1 && lifted<0.001 && self.drag_stretch.pos.abs()<=0.001 && !self.drag_hot
+        let resident_clip=(!side && !self.open && !minimal_strip && pc<=0.1 && lifted<0.001 && self.drag_stretch.pos.abs()<=0.001 && !self.drag_hot && self.position_drag.is_none() && !self.pull.settling()
             && self.w.settled(PW) && self.h.settled(self.expanded_height()) && center_guide.is_none() && self.shelf_menu_rect.is_none()).then(&outlines);
         let glass_region=(native_blur || env.opaque_surface)
             .then(||resident_clip.clone().unwrap_or_else(outlines));
@@ -3199,7 +3292,7 @@ impl App {
         let resident_moving=!self.resident.settled();
         let closing_tail=!self.open && (resident_moving || (!minimal_pill && pet_fading));
         let interactive_transition=closing_tail || (self.hold_slot>0.0 && self.hold_slot<1.0) || resizing || page_transition || scrolling || shelf_scrolling || water_view_transition;
-        let transitioning = interactive_transition || self.position_drag.is_some() || self.drag_glide.is_some() || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
+        let transitioning = interactive_transition || self.pull.settling() || self.position_drag.is_some() || self.drag_glide.is_some() || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
             || self.center_guide>0.002 || self.center_lock_a>0.002 || self.t-self.center_lock_at<CENTER_SWEEP
             || self.page_e() < 0.7
             || self.dots.iter().any(|d| !d.settled(16.0))
@@ -3270,7 +3363,7 @@ impl App {
         let geometry_transitioning = resizing
             || !self.notice_width.settled(1.0) || !self.resident.settled()
             || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
-            || self.position_drag.is_some() || self.drag_glide.is_some() || self.drag_hot
+            || self.position_drag.is_some() || self.pull.settling() || self.drag_glide.is_some() || self.drag_hot
             || hover_animating || self.leave_since.is_some() || page_transition;
         let editing = self.is_editing();
         #[cfg(feature="sdk-js")]
@@ -3302,7 +3395,7 @@ impl App {
             page_transition,
             water_view_transition,
             // 常驻动画按环境帧交付，结束时交付一次完整的最终画面。
-            interactive_transition:interactive_transition || canvas_animating || pinned_animation_ended,
+            interactive_transition:interactive_transition || self.position_drag.is_some() || self.pull.settling() || canvas_animating || pinned_animation_ended,
             repaint_after,
             cmds,
         }
@@ -3652,7 +3745,7 @@ impl App {
         let lens = skin == model::Skin::Liquid;
         let glass = lens || skin.is_glass();
         if skin==model::Skin::Fluid {
-            let pill=self.settings.island_shape==model::IslandShape::Pill;
+            let pill=self.settings.island_shape==model::IslandShape::Pill || self.floating_lens();
             let (map,frame)=shape::EdgeMap::of(rect,if pill {model::Dock::Top}else{self.dock()});
             let mut rows=shape::sections(frame,flare,flare_h,radius);
             if pill {
@@ -3672,7 +3765,7 @@ impl App {
             painter.add(egui::Shape::mesh(mesh));
             return;
         }
-        if self.settings.island_shape==model::IslandShape::Pill {
+        if self.settings.island_shape==model::IslandShape::Pill || self.floating_lens() {
             let radius=radius.min(rect.height().min(rect.width())*0.5);
             painter.rect_filled(rect,radius,self.glass_fill());
             if glass && rect.height()>=10.0 {
@@ -3729,7 +3822,7 @@ impl App {
     /// 拿起时沿岛体轮廓的一圈柔光：外圈宽而淡，内圈细而亮。
     fn paint_lift_halo(&self,painter:&egui::Painter,rect:Rect,flare:f32,flare_h:f32,radius:f32,amount:f32) {
         if rect.width()<10.0 || rect.height()<10.0 {return;}
-        let pill=self.settings.island_shape==model::IslandShape::Pill;
+        let pill=self.settings.island_shape==model::IslandShape::Pill || self.floating_lens();
         let dock=self.dock();
         for (grow,width,alpha) in [(2.0f32,4.0f32,22.0f32),(0.5,1.2,90.0)] {
             let stroke=egui::Stroke::new(width,Color32::from_white_alpha((alpha*amount) as u8));
@@ -3748,14 +3841,18 @@ impl App {
     fn update_position_drag(&mut self,ctx:&egui::Context,env:&Env,dt:f32) {
         let limit=model::ISLAND_OFFSET_MAX as f32;
         let mut seam_strength=0.0;
+        let animate = self.effective_skin()==model::Skin::Liquid && bar::animations_enabled() && ctx.style().animation_time > 0.0;
+        self.pull.advance(dt);
         if let Some(mut drag)=self.position_drag.take() {
+            let down = env.primary_down.unwrap_or_else(||ctx.input(|i|i.pointer.primary_down()));
             let current_id=&self.settings.display_id;
             let monitor=if *current_id==drag.original_display {drag.original_monitor.as_ref()}else{Some(current_id)};
             let disconnected=monitor.is_some_and(|id|!self.displays.iter().any(|d|d.id==*id));
-            if disconnected || env.cancel_position_drag || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
+            if disconnected || env.cancel_position_drag || env.screen_locked || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
                 self.settings.display_id=drag.original_display;
                 (self.settings.dock,self.settings.island_offset)=drag.original;
                 self.drag_glide=None;
+                self.pull=Default::default();
                 self.drag_stretch.target=0.0;
                 self.hover_lock=true;
                 self.center_locked=false;
@@ -3769,13 +3866,20 @@ impl App {
             let mut crossed=false;
             let mut seam=None;
             let mut bottom_inset=0.0;
+            let mut bottom_margins=(0.0,0.0);
             if let (Some(point),Some(active))=(env.desktop_cursor,crate::display_layout::selected(&self.displays,current_id)) {
                 let zoom=self.settings.island_scale()*ctx.zoom_factor();
-                let target=crate::display_layout::drag_target(&self.displays,active,point,zoom);
+                // Hysteresis protects a moving pointer at the seam. The release belongs
+                // to the monitor that physically contains it, including its first pixels.
+                let target=if down {None} else {self.displays.iter().find(|d|{
+                    (d.bounds.left..d.bounds.right).contains(&point.0) && (d.bounds.top..d.bounds.bottom).contains(&point.1)
+                })}.unwrap_or_else(||crate::display_layout::drag_target(&self.displays,active,point,zoom));
                 crossed=target.id!=active.id;
                 let scale=target.scale(zoom);
-                let b=target.dock_bounds(self.dock(),self.settings.avoids_top_bar());
-                if self.dock()!=model::Dock::Bottom {bottom_inset=(b.bottom-target.bottom_edge()) as f32/scale;}
+                let b=target.dock_bounds(model::Dock::Top,self.settings.avoids_top_bar());
+                let bottom=target.dock_bounds(model::Dock::Bottom,self.settings.avoids_top_bar());
+                bottom_inset=(b.bottom-bottom.bottom) as f32/scale;
+                bottom_margins=((bottom.left-b.left) as f32/scale,(b.right-bottom.right) as f32/scale);
                 geometry=Some((Vec2::new((point.0-b.left) as f32,(point.1-b.top) as f32)/scale,
                     Vec2::new((b.right-b.left) as f32,(b.bottom-b.top) as f32)/scale));
                 seam=self.displays.iter().filter(|d|d.id!=target.id)
@@ -3784,13 +3888,14 @@ impl App {
                     .min_by(|a,b|a.0.abs().total_cmp(&b.0.abs()));
                 if crossed {
                     self.settings.display_id=if Some(&target.id)==drag.original_monitor.as_ref() {drag.original_display.clone()}else{target.id.clone()};
-                    self.crossed_at=self.t;
+                    self.crossed_at=if animate {self.t}else{f64::NEG_INFINITY};
                     self.center_locked=false;
                 }
             }
             if let Some((cursor,size))=geometry {
                 let edges=[(model::Dock::Top,cursor.y.max(0.0)),(model::Dock::Left,cursor.x.max(0.0)),(model::Dock::Right,(size.x-cursor.x).max(0.0)),(model::Dock::Bottom,(size.y-bottom_inset-cursor.y).max(0.0))];
-                let &(nearest,distance)=edges.iter().min_by(|a,b|a.1.total_cmp(&b.1)).unwrap();
+                let nearest=crate::liquid_drag::nearest(cursor,size,bottom_inset,self.dock());
+                let distance=edges.iter().find(|(dock,_)|*dock==nearest).unwrap().1;
                 let current=edges.iter().find(|(dock,_)|*dock==self.dock()).unwrap().1;
                 // 靠近新边缘才换边；角落保留缓冲，防止横竖形态来回跳变。
                 let mut target=Some(nearest).filter(|dock|*dock!=self.dock() && distance<=64.0 && distance+24.0<current);
@@ -3800,34 +3905,53 @@ impl App {
                     if far+size.x*0.07<current {target=Some(opposite);}
                 }
                 if crossed {target=Some(seam.filter(|(depth,_)|depth.abs()<=64.0).map_or(nearest,|(_,dock)|dock));}
+                if !down && self.dock()!=nearest {target=Some(nearest);}
                 let switch=target.is_some();
                 if let Some(dock)=target {self.settings.dock=dock;}
                 if let Some((depth,_))=seam.filter(|(_,dock)|*dock==self.dock()) {
                     seam_strength=(1.0-smoothstep(16.0,72.0,depth))*smoothstep(-16.0,0.0,depth);
                 }
+                let (left_margin,right_margin)=if self.dock()==model::Dock::Bottom {bottom_margins}else{(0.0,0.0)};
                 let (position,length,extent,start)=if self.side() {(cursor.y,size.y,crate::side_dock::SIDE_HALF_EXTENT,drag.start.y)}
-                    else {(cursor.x,size.x,crate::display_layout::horizontal_half_extent(self.horizontal_width),drag.start.x)};
+                    else {(cursor.x-left_margin,size.x-left_margin-right_margin,crate::display_layout::horizontal_half_extent(self.horizontal_width),drag.start.x-left_margin)};
                 let travel=(length/2.0-extent).max(0.0);
-                let raw=if travel<=0.0 {0.0}else if switch {(position-length/2.0)/travel*limit}
-                    else {drag.offset+(position-start)/travel*limit};
-                let raw=raw.clamp(-limit,limit);
+                let desired=if switch {position-length/2.0}
+                    else {drag.offset/limit*travel+position-start};
+                let raw=if travel>0.0 {(desired/travel*limit).clamp(-limit,limit)}else{0.0};
+                let along_overflow=desired-desired.clamp(-travel,travel);
+                let compact_half=if self.side() {crate::side_dock::SIDE_BAR_W*0.5}else{PH*0.5};
+                let resting_depth=compact_half+if self.settings.island_shape==model::IslandShape::Pill {PILL_GAP}else{0.0};
+                let cursor_depth=edges.iter().find(|(dock,_)|*dock==self.dock()).unwrap().1;
+                let grab=if self.dock()!=drag.original.0 || self.settings.display_id!=drag.original_display {resting_depth} else {
+                    let pull=(cursor_depth-drag.normal_grab).max(0.0);
+                    lerp(drag.normal_grab,drag.normal_grab.min(resting_depth*1.6),smoothstep(4.0,42.0,pull))
+                };
+                let normal=(cursor_depth-grab).max(0.0);
+                let shear=drag.original_along-cursor.dot(crate::liquid_drag::tangent(self.dock()));
+                // A notch pulled along the edge peels up briefly before the bridge breaks.
+                let peel=if animate && down && self.settings.island_shape!=model::IslandShape::Pill && !self.pull.separated() {
+                    4.5*smoothstep(2.0,20.0,shear.abs())*(1.0-smoothstep(44.0,96.0,shear.abs()))
+                }else{0.0};
+                self.pull.follow(normal.max(peel),if normal>0.5 {along_overflow}else{0.0},shear,switch || crossed);
                 // 居中和拖动前的位置有轻微吸附，窗口弹簧会把这一下「吸过去」。
                 // 居中带滞回：进入范围小、松开范围大；刚吸住时岛体轻轻一沉，像卡进了槽位。
-                let centered=raw.abs()<=if self.center_locked {CENTER_RELEASE}else{DRAG_MAGNET};
+                let free=self.pull.separated() && normal>1.0 && down;
+                let centered=!free && raw.abs()<=if self.center_locked {CENTER_RELEASE}else{DRAG_MAGNET};
                 if centered && !self.center_locked {
                     self.center_lock_at=self.t;
                     self.drag_lift.vel-=2.8;
                 }
                 self.center_locked=centered;
-                let original=Some(drag.original.1 as f32).filter(|_|self.dock()==drag.original.0 && self.settings.display_id==drag.original_display);
+                let original=Some(drag.original.1 as f32).filter(|_|!free && self.dock()==drag.original.0 && self.settings.display_id==drag.original_display);
                 let target=if centered {0.0}else{original.filter(|p|(raw-p).abs()<=DRAG_MAGNET).unwrap_or(raw)};
                 self.settings.island_offset=target.round() as i32;
                 let glide=self.drag_glide.get_or_insert_with(||anim::Spring::new(drag.offset,GLIDE_FOLLOW.0,GLIDE_FOLLOW.1));
                 glide.target=target;
+                if !animate || self.pull.separated() && normal>1.0 {glide.snap(target);}
                 if switch {
                     // 换边时画布横竖互换，位置和外形直接到位，避免从旧边缘滑过去。
                     glide.snap(target);
-                    drag.start=cursor;drag.offset=raw;
+                    drag.start=cursor;drag.offset=if travel>0.0 {desired/travel*limit}else{0.0};
                     let (bw,bh)=self.base_size();
                     self.w.snap(bw);self.h.snap(bh);
                     self.drag_stretch.snap(0.0);
@@ -3835,8 +3959,9 @@ impl App {
                 if travel>0.0 {speed=self.drag_glide.map_or(0.0,|g|g.vel.abs()/limit*travel);}
             }
             self.drag_stretch.target=(speed/STRETCH_SPEED).min(1.0)*STRETCH_MAX;
-            if !env.primary_down.unwrap_or_else(||ctx.input(|i|i.pointer.primary_down())) {
+            if !down {
                 self.position_drag=None;
+                self.pull.release(animate);
                 self.hover_lock=true;
                 self.drag_stretch.target=0.0;
                 if let Some(glide)=&mut self.drag_glide {
@@ -3850,8 +3975,13 @@ impl App {
         }
         self.seam_guide=anim::approach(self.seam_guide,seam_strength,24.0,dt);
         self.drag_lift.target=if self.position_drag.is_some() {1.0}else{0.0};
-        self.drag_lift.step(dt);
-        self.drag_stretch.step(dt);
+        if animate {
+            self.drag_lift.step(dt);
+            self.drag_stretch.step(dt);
+        } else {
+            self.drag_lift.snap(0.0);
+            self.drag_stretch.snap(0.0);
+        }
         if let Some(glide)=&mut self.drag_glide {
             glide.step(dt);
             if self.position_drag.is_none() && glide.settled(limit) {self.drag_glide=None;}
@@ -3878,7 +4008,7 @@ impl App {
         let dock=self.dock();
         let side=dock.is_side();
         let along=if side {Vec2::Y}else{Vec2::X};
-        let pill=self.settings.island_shape==model::IslandShape::Pill;
+        let pill=self.settings.island_shape==model::IslandShape::Pill || self.floating_lens();
         let outline=|grow:f32| if pill {round_rect_points(body.expand(grow),radius+grow)}
             else if dock!=model::Dock::Top {shape::outline_docked(body.expand(grow),dock,flare,flare_h,radius+grow)}
             else {shape::outline(body.expand(grow),flare,flare_h,radius+grow)};
@@ -3949,6 +4079,14 @@ impl App {
 
     pub fn dragging_position(&self)->bool {self.position_drag.is_some()}
 
+    pub fn tracking_position_pointer(&self)->bool { self.dragging_position() || self.resident_press.is_some() }
+
+    fn floating_lens(&self)->bool { self.effective_skin()==model::Skin::Liquid && self.pull.rounded() }
+
+    /// Translation of the real window in DIPs. The part containing the strand remains
+    /// inside the ordinary canvas so the attached end can reach the screen edge.
+    pub fn drag_window_offset(&self)->Vec2 {self.pull.host_offset(self.dock())}
+
     /// 拖动中和落位期间窗口使用的位置（-1 … 1，不取整）；其余时候就是保存的位置。
     pub fn placement_offset(&self)->f32 {
         let limit=model::ISLAND_OFFSET_MAX as f32;
@@ -3965,9 +4103,16 @@ impl App {
     }
 
     fn start_position_drag(&mut self,start:Pos2,screen:Rect) {
+        if self.position_drag.is_some() {return;}
+        self.resident_press=None;
+        self.resident_pet_press=None;
+        self.pull=Default::default();
         let offset=self.settings.island_offset;
         let original_monitor=crate::display_layout::selected(&self.displays,&self.settings.display_id).map(|d|d.id.clone());
-        self.position_drag=Some(PositionDrag{original_display:self.settings.display_id.clone(),original_monitor,start:start-screen.min,offset:offset as f32,original:(self.dock(),offset)});
+        let point=start-screen.min;
+        self.position_drag=Some(PositionDrag{original_display:self.settings.display_id.clone(),original_monitor,start:point,offset:offset as f32,
+            original:(self.dock(),offset),normal_grab:crate::liquid_drag::depth(point,screen.size(),self.dock()),
+            original_along:point.dot(crate::liquid_drag::tangent(self.dock()))});
         let mut glide=anim::Spring::new(offset as f32,GLIDE_FOLLOW.0,GLIDE_FOLLOW.1);
         if let Some(g)=self.drag_glide {glide.pos=g.pos;glide.vel=g.vel;}
         self.drag_glide=Some(glide);
@@ -4383,6 +4528,8 @@ impl App {
         match self.desk.view {
             crate::capsule_desk::View::Agent=>{self.draw_agent(c);return false;}
             crate::capsule_desk::View::Messages=>{self.draw_messages(c,cmds);return false;}
+            crate::capsule_desk::View::Home=>{self.draw_home(c,cmds);return false;}
+            crate::capsule_desk::View::Controls=>{self.draw_controls(c,env,cmds);return false;}
             crate::capsule_desk::View::Original=>{}
         }
         let settings_card=if self.side() {c.edge_control(380.0,4.0,28.0,28.0)} else {Some(c.clone())};

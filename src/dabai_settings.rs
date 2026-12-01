@@ -107,17 +107,34 @@ impl App {
     pub(crate) fn expression_gallery(&mut self,ui:&mut egui::Ui){
         settings_label(ui,"大白的表情");
         settings_card(ui,|ui|{
-            let size=((ui.available_width()-24.0)/5.0).clamp(34.0,70.0);
-            egui::Grid::new("dabai-expressions").num_columns(5).spacing([4.0,2.0]).show(ui,|ui|{
-                for (i,name) in crate::dabai_face::NAMES.iter().enumerate(){
+            let width=ui.available_width().max(1.0);
+            let (columns,cell)=expression_columns(width,crate::dabai_face::NAMES.len());
+            let gap=6.0;
+            let art_width=(cell-8.0).clamp(1.0,65.0);
+            let height=(art_width*40.0/67.0+10.0).max(34.0);
+            for (row,names) in crate::dabai_face::NAMES.chunks(columns).enumerate(){
+                let (space,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());
+                for (col,name) in names.iter().enumerate(){
+                    let i=row*columns+col;
                     let chosen=self.dabai.reaction.is_some_and(|(face,until)|face==i&&until>self.t);
                     let blink=chosen&&ui.input(|s|s.time%1.8>1.62);
-                    let art=crate::dabai_face::image(i,blink,!ui.visuals().dark_mode).fit_to_exact_size(egui::vec2(size,size*40.0/67.0));
-                    if ui.add(egui::Button::image(art).frame(chosen)).on_hover_text(*name).clicked(){self.react_face(i);}
+                    let image=crate::dabai_face::image(i,blink,!ui.visuals().dark_mode)
+                        .fit_to_exact_size(egui::vec2(art_width,art_width*40.0/67.0));
+                    let min=space.min+egui::vec2(col as f32*(cell+gap),0.0);
+                    let rect=egui::Rect::from_min_size(min,egui::vec2(cell,height));
+                    let response=ui.interact(rect,ui.make_persistent_id(("expression",i)),egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name);
+                    if chosen || response.hovered() || response.has_focus() {
+                        let visuals=ui.style().interact_selectable(&response,chosen);
+                        ui.painter().rect_filled(rect,5.,visuals.weak_bg_fill);
+                        if response.has_focus(){ui.painter().rect_stroke(rect,5.,ui.visuals().selection.stroke,egui::StrokeKind::Inside);}
+                    }
+                    image.paint_at(ui,egui::Rect::from_center_size(rect.center(),egui::vec2(art_width,art_width*40./67.)));
+                    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,*name));
+                    if response.clicked(){self.react_face(i);}
                     if chosen{ui.ctx().request_repaint_after(std::time::Duration::from_millis(105));}
-                    if i%5==4 {ui.end_row();}
                 }
-            });
+            }
         });
     }
     pub(crate) fn toolbar_settings(&mut self,ui:&mut egui::Ui) {
@@ -142,6 +159,8 @@ impl App {
                 ui.label(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     match tab{
+                        Tab::Home=>{crate::extras::switch(ui,&mut self.settings.dabai.home_enabled);}
+                        Tab::Controls=>{crate::extras::switch(ui,&mut self.settings.dabai.controls_enabled);}
                         Tab::Agent=>{crate::extras::switch(ui,&mut self.settings.dabai.agent);}
                         Tab::Messages=>{crate::extras::switch(ui,&mut self.settings.notifications);}
                         Tab::Clipboard=>{if crate::extras::switch(ui,&mut self.settings.clipboard_history)&&self.settings.clipboard_history&&!self.module_on(3){self.set_page_visible(3,true);}}
@@ -176,7 +195,7 @@ impl App {
                 if let Some(from)=tabs.iter().position(|tab|self.tab_key(tab)==key){self.move_toolbar(tabs,from,to);}
             }
         }
-        if let Some(tab)=jump{match tab{Tab::Agent=>self.settings_tab=19,Tab::Messages=>self.settings_tab=6,Tab::Clipboard=>self.settings_tab=4,Tab::Page(i)=>self.open_feature_settings(i)}}
+        if let Some(tab)=jump{match tab{Tab::Home|Tab::Controls=>{self.settings_open=false;self.choose_tab(&tab);self.open=true;self.dabai.home.editing=tab==Tab::Home;self.forced_open_until=self.t+6.0;},Tab::Agent=>self.settings_tab=19,Tab::Messages=>self.settings_tab=6,Tab::Clipboard=>self.settings_tab=4,Tab::Page(i)=>self.open_feature_settings(i)}}
     }
     pub(crate) fn move_toolbar(&mut self,mut tabs:Vec<Tab>,from:usize,to:usize){
         if from==to||from>=tabs.len()||to>=tabs.len(){return;}
@@ -201,5 +220,21 @@ impl App {
             }
         }}
         self.settings.plugin_page_order=plugins;
+    }
+}
+
+fn expression_columns(width:f32,count:usize)->(usize,f32){
+    const GAP:f32=6.0;
+    const MIN_CELL:f32=66.0;
+    let columns=(((width+GAP)/(MIN_CELL+GAP)).floor() as usize).clamp(1,count.max(1));
+    (columns,((width-GAP*(columns-1) as f32)/columns as f32).max(1.0))
+}
+
+#[test]
+fn v3_expression_grid_fills_each_available_width(){
+    for (width,expected) in [(36.,1),(230.,3),(450.,6),(640.,8),(918.,12)]{
+        let (cols,cell)=expression_columns(width,30);
+        assert_eq!(cols,expected);
+        assert!((cell*cols as f32+6.*(cols-1) as f32-width).abs()<0.01);
     }
 }

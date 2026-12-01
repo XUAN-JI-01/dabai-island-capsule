@@ -1,6 +1,7 @@
 // Lucide SVGs. The original license is included with the artwork.
 pub(crate) fn svg(key: &str) -> (&'static str, &'static [u8]) {
     match key {
+        "house" => ("house", include_bytes!("../assets/desk-lucide/house.svg")),
         "bot" => ("bot", include_bytes!("../assets/desk-lucide/bot.svg")),
         "messages-square" => ("messages-square", include_bytes!("../assets/desk-lucide/messages-square.svg")),
         "music-2" => ("music-2", include_bytes!("../assets/desk-lucide/music-2.svg")),

@@ -252,6 +252,12 @@ fn build_fonts()->FontDefinitions {
     };
 
     let builtin = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    // Use the installed Windows icon face without redistributing Microsoft's font.
+    // Keep the private-use glyphs out of the ordinary application text families.
+    let symbols = find(&[("SegoeIcons.ttf", 0), ("segmdl2.ttf", 0)], &dirs);
+    if let Some(key) = add(&mut fonts, &symbols, "windows-ui-symbols".into()) {
+        fonts.families.insert(FontFamily::Name("windows-ui-symbols".into()), vec![key]);
+    }
     let families = [
         FontFamily::Proportional,
         FontFamily::Name("semibold".into()),

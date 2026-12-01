@@ -95,9 +95,63 @@ fn work_areas()->Vec<Area>{
 #[cfg(not(windows))]
 fn work_areas()->Vec<Area>{Vec::new()}
 
+/// Windows owns the non-client area and its caption buttons. Request its normal
+/// main-window material for this viewport only. The opaque client content has
+/// its own Fluent brushes, so DWM composition is not needed for readability.
+#[cfg(windows)]
+pub(crate) fn caption_backdrop(ctx:&egui::Context, opening:bool, high_contrast:bool) {
+    use windows::Win32::{Foundation::{BOOL, HWND, LPARAM}, Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    }, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW}};
+
+    if ctx.viewport_id()!=egui::ViewportId::from_hash_of("daozai-settings"){return;}
+    let key=egui::Id::new("dabai-settings-native-caption");
+    if !opening && ctx.data(|d|d.get_temp::<bool>(key))==Some(high_contrast){return;}
+    unsafe extern "system" fn find(hwnd:HWND, data:LPARAM)->BOOL {
+        let mut title=[0u16;64];
+        let len=GetWindowTextW(hwnd,&mut title) as usize;
+        if len>0 && ["大白的岛-灵动胶囊设置","大白的岛-灵动胶囊 Settings"].iter()
+            .any(|expected|expected.encode_utf16().eq(title[..len].iter().copied())) {
+            *(data.0 as *mut HWND)=hwnd;
+            false.into()
+        } else {true.into()}
+    }
+    let mut window=HWND::default();
+    unsafe {let _=EnumThreadWindows(GetCurrentThreadId(),Some(find),LPARAM((&mut window as *mut HWND) as isize));}
+    if window.0.is_null(){return;}
+    let kind=if high_contrast{DWMSBT_NONE}else{DWMSBT_MAINWINDOW};
+    // Windows 10 rejects the attribute and retains its normal system caption.
+    unsafe {let _=DwmSetWindowAttribute(window,DWMWA_SYSTEMBACKDROP_TYPE,std::ptr::from_ref(&kind).cast(),std::mem::size_of_val(&kind) as u32);}
+    ctx.data_mut(|d|d.insert_temp(key,high_contrast));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn fluent_settings_caption_uses_dwm_and_yields_to_contrast_theme(){
+        use windows::{core::w,Win32::{Foundation::HWND,Graphics::Dwm::{
+            DwmGetWindowAttribute,DWM_SYSTEMBACKDROP_TYPE,DWMSBT_MAINWINDOW,DWMSBT_NONE,DWMWA_SYSTEMBACKDROP_TYPE,
+        },UI::WindowsAndMessaging::{CreateWindowExW,DestroyWindow,WS_EX_TOOLWINDOW,WS_OVERLAPPEDWINDOW}}};
+        struct HiddenWindow(HWND);
+        impl Drop for HiddenWindow {fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}}
+        let window=HiddenWindow(unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,w!("STATIC"),w!("大白的岛-灵动胶囊设置"),
+            WS_OVERLAPPEDWINDOW,0,0,260,160,None,None,None,None)}.unwrap());
+        let current=||{
+            let mut kind=DWM_SYSTEMBACKDROP_TYPE::default();
+            unsafe{DwmGetWindowAttribute(window.0,DWMWA_SYSTEMBACKDROP_TYPE,std::ptr::from_mut(&mut kind).cast(),
+                std::mem::size_of_val(&kind) as u32)}.map(|_|kind)
+        };
+        if current().is_err(){return;} // Older Windows builds do not expose this attribute.
+        let ctx=egui::Context::default();
+        let id=egui::ViewportId::from_hash_of("daozai-settings");
+        for (contrast,expected) in [(false,DWMSBT_MAINWINDOW),(true,DWMSBT_NONE)] {
+            let raw=egui::RawInput{viewport_id:id,viewports:std::iter::once((id,egui::ViewportInfo::default())).collect(),..Default::default()};
+            let _=ctx.run(raw,|ctx|caption_backdrop(ctx,false,contrast));
+            assert_eq!(current().unwrap(),expected);
+        }
+    }
     fn area(x:f32,y:f32,w:f32,h:f32,scale:f32)->Area{Area{rect:Rect::from_min_size(egui::pos2(x,y),egui::vec2(w,h)),scale}}
     #[test]
     fn settings_window_restoration_fits_current_monitors_and_dpi(){

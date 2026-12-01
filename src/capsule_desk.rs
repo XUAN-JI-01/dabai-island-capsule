@@ -2,7 +2,7 @@ use crate::{agent_bridge::{Agent,Delivery,Event,Stage},messenger::Unread};
 use std::{collections::{HashSet,VecDeque},sync::{atomic::Ordering,mpsc},time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub(crate) enum View { #[default] Agent, Messages, Original }
+pub(crate) enum View { #[default] Agent, Messages, Home, Controls, Original }
 #[derive(Clone,Debug)]
 pub(crate) enum Target {
     Windows { app_id:String, client:Option<crate::messenger::Messenger>, unread:Option<Unread>, chat:String },
@@ -10,18 +10,11 @@ pub(crate) enum Target {
 }
 #[derive(Clone)]
 pub(crate) struct Message {
-    pub id:u64, pub source:String, pub sender:String, pub body:std::sync::Arc<str>, pub time:String, lines:usize,
+    pub id:u64, pub source:String, pub time:String, fingerprint:u64,
     pub group:String, pub target:Target, pub unread:bool, pub generic:bool, pub arrived:Instant,
-    pub quiet:bool, pub mentioned:bool, pub redacted:bool, pub process_start:Option<u64>, pub toast:Option<(u32,i64)>,
+    pub quiet:bool, pub mentioned:bool, pub process_start:Option<u64>, pub toast:Option<(u32,i64)>,
 }
 impl Message {
-    pub fn headline(&self,preview:bool)->&str{
-        if !preview {return "收到一条新消息";}
-        if !self.sender.is_empty(){return &self.sender;}
-        if self.redacted{return "消息内容已隐藏";}
-        if self.generic||self.body.is_empty(){return "应用未提供正文";}
-        "新消息"
-    }
     fn source_key(&self)->&str {
         match &self.target {
             Target::Mail(..)=>"mail:internal",
@@ -53,19 +46,12 @@ pub(crate) struct Desk {
     pub connections: Option<Vec<(Agent, Connection)>>,
     pub hook_sources:Vec<Agent>, pub local_sources:Vec<Agent>, pub activity_alert:Option<Stage>,
     #[cfg(windows)] pub monitor:Option<crate::local_sessions::Monitor>,
-    #[cfg(windows)] pub preview_ctx:Option<eframe::egui::Context>,
     pub connection_feedback: String,
     pub jump_feedback:String, pub jump_result:Option<mpsc::Receiver<String>>,
     #[cfg(test)] pub test_jump:Option<(Agent,String)>,
     pub setup:bool,pub feedback:String,pub overflow:bool,pub message_focus:Option<u64>,
     pub pending:Option<(u64,Instant)>,pub muted:HashSet<String>,
     pub receiver:Option<mpsc::Receiver<Delivery>>, pub activation:Option<mpsc::Receiver<String>>,
-    #[cfg(windows)]
-    pub previews:std::collections::HashMap<u32,(Unread,Option<Instant>,mpsc::Receiver<Option<crate::conversation::Previews>>)>,
-    #[cfg(windows)]
-    seen_wechat:std::collections::HashMap<u32,std::collections::HashMap<String,u64>>,
-    #[cfg(windows)]
-    pub banners:Option<crate::conversation::client_banner::Watch>,
     pub source_mask: Option<u16>,
     cleared_toasts:VecDeque<(u32,i64)>,
     serial:u64,
@@ -99,13 +85,13 @@ impl Desk {
             let _=crate::model::atomic_write(&crate::model::config_dir().join("muted-conversations.json"),&data);
         }}
     }
-    pub fn add(&mut self,source:&str,sender:&str,body:&str,target:Target,generic:bool,preview:bool){
-        self.add_message(source,sender,body,target,generic,preview,false,None)
+    pub fn add(&mut self,source:&str,sender:&str,body:&str,target:Target,generic:bool){
+        self.add_message(source,sender,body,target,generic,false,None)
     }
-    pub(crate) fn add_message(&mut self,source:&str,sender:&str,body:&str,target:Target,generic:bool,preview:bool,marked_me:bool,toast:Option<(u32,i64)>){
+    pub(crate) fn add_message(&mut self,source:&str,sender:&str,body:&str,target:Target,generic:bool,marked_me:bool,toast:Option<(u32,i64)>){
         if toast.is_some_and(|key|self.cleared_toasts.contains(&key)){return;}
         let exact=toast.and_then(|key|self.inbox.iter().position(|m|m.toast==Some(key)&&m.source==source));
-        if exact.is_some_and(|i|generic && !self.inbox[i].generic || self.inbox[i].redacted){return;}
+        if exact.is_some_and(|i|generic && !self.inbox[i].generic){return;}
         let now=Instant::now();
         let group=if sender.is_empty(){String::new()}else{group_key(source,sender)};
         let mention=marked_me || is_mention(body)||is_mention(sender) || sender.ends_with("提到了你") || sender.ends_with(" mentioned you");
@@ -113,8 +99,13 @@ impl Desk {
         let from_toast=|t:&Target|matches!(t,Target::Windows{app_id,..} if !app_id.is_empty());
         let compatible=|m:&Message|m.source==source && (toast.is_none()||m.toast.is_none()||m.toast==toast)
             && (pid(&m.target)==0||pid(&target)==0||pid(&m.target)==pid(&target));
-        if exact.is_none() && !generic && self.inbox.iter().any(|m|compatible(m)&&!m.generic&&m.sender==sender
-            && m.body.as_ref()==body && (from_toast(&m.target)!=from_toast(&target) || pid(&target)!=0 && pid(&target)==pid(&m.target)) && m.arrived.elapsed()<Duration::from_secs(2)){
+        // Pair duplicate signals without keeping a copy of the notification text.
+        let fingerprint={
+            use std::hash::{Hash,Hasher};
+            let mut digest=std::collections::hash_map::DefaultHasher::new();
+            (sender,body).hash(&mut digest); digest.finish()
+        };
+        if exact.is_none() && !generic && self.inbox.iter().any(|m|compatible(m)&&!m.generic && m.fingerprint==fingerprint && (from_toast(&m.target)!=from_toast(&target) || pid(&target)!=0 && pid(&target)==pid(&m.target)) && m.arrived.elapsed()<Duration::from_secs(2)){
             return;
         }
         let mut candidates=self.inbox.iter().enumerate().filter(|(_,m)|compatible(m)&&m.generic!=generic && m.arrived.elapsed()<Duration::from_secs(if generic{4}else{12}));
@@ -123,7 +114,6 @@ impl Desk {
         let matched=exact.or_else(||candidate.filter(|_|candidates.next().is_none()));
         let old=matched.and_then(|i|self.inbox.remove(i));
         // Keep the same badge, read state, selected detail and popup when a preview arrives late.
-        let preview=preview && old.as_ref().is_none_or(|m|!m.redacted);
         let unread=old.as_ref().is_none_or(|m|m.unread);
         let already_shown=old.as_ref().is_some_and(|m|self.pending.is_none_or(|(id,_)|id!=m.id));
         let mut target=target;
@@ -136,72 +126,15 @@ impl Desk {
             || generic && self.muted.iter().any(|key|key.starts_with(&source_key));
         let toast=toast.or_else(||old.as_ref().and_then(|m|m.toast));
         let id=old.map(|m|m.id).unwrap_or_else(||self.next());
-        let body=if preview&&!generic{body}else{""};
-        let lines=body.lines().map(|s|s.chars().count().max(1).div_ceil(28)).sum();
         #[cfg(windows)]
         let process_start=crate::conversation::process_identity(pid(&target));
         #[cfg(not(windows))]
         let process_start=None;
-        self.inbox.push_front(Message{id,source:source.into(),sender:if preview{sender.into()}else{String::new()},
-            body:body.into(),lines,time:chrono::Local::now().format("%H:%M").to_string(),
-            group,target,unread,generic,arrived:now,quiet,mentioned:mention,redacted:!preview,process_start,toast});
+        self.inbox.push_front(Message{id,source:source.into(),fingerprint,time:chrono::Local::now().format("%H:%M").to_string(),
+            group,target,unread,generic,arrived:now,quiet,mentioned:mention,process_start,toast});
         self.inbox.truncate(80);
         if quiet&&self.pending.is_some_and(|(pending,_)|pending==id){self.pending=None;}
         if !quiet&&!already_shown{self.pending=Some((id,now+if generic{Duration::from_millis(900)}else{Duration::ZERO}));}
-    }
-    #[cfg(windows)]
-    pub fn start_client_preview(&mut self,u:Unread){
-        if u.pid==0||self.previews.contains_key(&u.pid)||self.previews.len()>=4{return;}
-        let (tx,rx)=mpsc::channel();self.previews.insert(u.pid,(u,Some(Instant::now()),rx));
-        let ctx=self.preview_ctx.clone();
-        std::thread::spawn(move||{
-            let mut result=None;
-            for delay in [0,160,450,850]{
-                if delay>0{std::thread::sleep(Duration::from_millis(delay));}
-                result=crate::conversation::client_previews(u);
-                if result.as_ref().is_some_and(|p|!p.rows.is_empty()){break;}
-            }
-            let _=tx.send(result);if let Some(ctx)=ctx{ctx.request_repaint();}
-        });
-    }
-    #[cfg(windows)]
-    pub fn poll_client_previews(&mut self,preview:bool){
-        use std::hash::{Hash,Hasher};
-        let mut ready=Vec::new();
-        self.previews.retain(|_,(u,start,r)|match r.try_recv(){
-            Ok(result)=>{if start.is_some()||result.is_some(){ready.push((*u,result));}false}
-            Err(mpsc::TryRecvError::Empty)=>{
-                if start.is_some_and(|at|at.elapsed()>=Duration::from_secs(2)){ready.push((*u,None));*start=None;}
-                true
-            },Err(_)=>false,
-        });
-        for (u,result) in ready{
-            let mut generic=true;
-            if let Some(p)=result{
-                let mut next=std::collections::HashMap::new();
-                let previous=self.seen_wechat.get(&u.pid);
-                let mut candidates=Vec::new();
-                for (name,body,quiet,mention,fresh,key) in p.rows{
-                    let mut hash=std::collections::hash_map::DefaultHasher::new();body.hash(&mut hash);
-                    let fingerprint=hash.finish();
-                    if previous.map_or(fresh,|old|old.get(&key)!=Some(&fingerprint)){
-                        candidates.push((name,body,quiet,key.clone(),mention));
-                    }
-                    next.insert(key,fingerprint);
-                }
-                let has_baseline=previous.is_some();
-                self.seen_wechat.insert(u.pid,next);
-                if candidates.len()==1 || has_baseline {
-                    generic=candidates.is_empty();
-                    for (name,body,quiet,key,mention) in candidates {
-                        if quiet{continue;}
-                        if self.inbox.iter().any(|m|m.source==u.source.name()&&!m.generic&&m.sender==name&&m.body.as_ref()==body&&m.arrived.elapsed()<Duration::from_secs(3)){continue;}
-                        self.add_message(u.source.name(),&name,&body,Target::Windows{app_id:String::new(),client:Some(u.source),unread:Some(u),chat:key.strip_prefix("name:").map(str::to_owned).unwrap_or_else(||format!("\0{key}"))},false,preview,mention,None);
-                    }
-                }else if !candidates.is_empty() && candidates.iter().all(|r|r.2){generic=false;}
-            }
-            if generic{self.add(u.source.name(),"","",Target::Windows{app_id:String::new(),client:Some(u.source),unread:Some(u),chat:String::new()},true,preview);}
-        }
     }
     pub fn select_message(&mut self,id:u64){
         if self.inbox.iter().any(|m|m.id==id) {self.view=View::Messages;self.selected=Some(id);self.source=None;self.overflow=false;}
@@ -230,8 +163,6 @@ impl Desk {
         self.selected=None;
         self.message_focus=None;
         self.pending=None;
-        #[cfg(windows)]
-        { self.previews.clear(); if let Some(w)=&self.banners {w.discard_pending();} }
     }
     pub fn read_filter(&mut self){
         for m in &mut self.inbox{
@@ -239,9 +170,6 @@ impl Desk {
         }
         if self.pending.is_some_and(|(id,_)|self.inbox.iter().any(|m|m.id==id&&!m.unread)){self.pending=None;}
         if self.message_focus.is_some_and(|id|self.inbox.iter().any(|m|m.id==id&&!m.unread)){self.message_focus=None;}
-    }
-    pub fn redact(&mut self) {
-        for row in &mut self.inbox {row.redacted=true;row.sender.clear();if !row.body.is_empty(){row.body="".into();row.lines=0;}}
     }
     fn note_activity(&mut self,stage:Stage){
         let priority=|s|match s {Stage::Approval=>4,Stage::Waiting=>3,Stage::Failed|Stage::Complete=>2,Stage::Running=>1,_=>0};
@@ -428,11 +356,8 @@ impl Desk {
                 .map_or(176.0,|r|if preview||self.reveal_reply{(142.0+17.0*r.text.lines().map(|l|l.chars().count().max(1).div_ceil(28).min(16)).take(18).sum::<usize>() as f32).clamp(174.0,330.0)}else{165.0}),
             View::Agent if self.sessions.is_empty()=>196.0,
             View::Agent=> (119.0+59.0*self.sessions.len() as f32+if self.jump_feedback.is_empty(){0.0}else{30.0}).clamp(180.0,330.0),
-            View::Messages=>if let Some(m)=self.inbox.iter().find(|m|Some(m.id)==self.selected){
-                let lines=if preview {m.lines as f32}else{1.0};
-                (137.0+18.0*lines).clamp(155.0,330.0)
-            }else{(90.0+48.0*self.inbox.len().max(1) as f32).clamp(145.0,322.0)},
-            View::Original=>0.0,
+            View::Messages=>if self.selected.is_some(){155.0}else{(90.0+48.0*self.inbox.len().max(1) as f32).clamp(145.0,322.0)},
+            View::Home=>224.0,View::Controls=>248.0,View::Original=>0.0,
         }
     }
 }

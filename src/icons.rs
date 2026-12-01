@@ -75,6 +75,18 @@ fn file_icon(path: &Path, is_dir: bool) -> Option<ColorImage> {
     if !path.exists() {
         return None;
     }
+    // calc.exe and notepad.exe can be launch stubs. Ask the local shell for the installed app artwork.
+    let app=std::env::var_os("SystemRoot").and_then(|root|{
+        let path=path.strip_prefix(Path::new(&root).join("System32")).ok()?;
+        match path.to_str()?.to_ascii_lowercase().as_str() {
+            "calc.exe"=>Some(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            "notepad.exe"=>Some(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            _=>None,
+        }
+    });
+    if let Some((w,h,px))=app.and_then(|id|thumbnail(Path::new(id),96,SIIGBF_ICONONLY|SIIGBF_BIGGERSIZEOK)) {
+        if let Some(image)=preview_image(w,h,px){return Some(image);}
+    }
     let flags=if is_dir{SIIGBF_ICONONLY}else{SIIGBF_RESIZETOFIT|SIIGBF_BIGGERSIZEOK};
     if let Some((w, h, px)) = thumbnail(path, 96, flags) {
         return preview_image(w,h,px);

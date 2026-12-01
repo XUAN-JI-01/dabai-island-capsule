@@ -127,30 +127,6 @@ impl App {
         self.desk.collect_sent_reply();
         self.poll_jimeng();
         self.dabai.privacy.enabled(if env.screen_locked{0}else{self.settings.dabai.privacy_mask()},ctx);
-        #[cfg(windows)]
-        if (self.settings.wechat_notifications || self.settings.dingtalk_notifications) && self.settings.notifications && self.settings.notification_preview && !quiet {
-            let settings=&self.settings;
-            self.desk.previews.retain(|_,(u,_,_)|u.source.enabled(settings));
-            self.desk.preview_ctx=Some(ctx.clone());
-            self.desk.poll_client_previews(true);
-            if self.desk.previews.values().any(|(_,at,_)|at.is_some()){ctx.request_repaint_after(std::time::Duration::from_millis(200));}
-        }else{self.desk.previews.clear();}
-        #[cfg(all(windows,not(test)))]
-        {
-            let clients=[crate::messenger::Messenger::Wechat,crate::messenger::Messenger::DingTalk];
-            let mask=if quiet || !self.settings.notifications || !self.settings.notification_preview {0} else {clients.iter().filter(|c|c.enabled(&self.settings)).fold(0u8,|m,c|m | 1<<(*c as u8))};
-            if mask==0 {self.desk.banners=None;}
-            else {
-                let watch=self.desk.banners.get_or_insert_with(||crate::conversation::client_banner::Watch::start(ctx.clone()));
-                watch.set_mask(mask);
-                let messages=watch.drain();
-                for (u,name,body) in messages {
-                    if u.source.enabled(&self.settings) {
-                        self.desk.add(u.source.name(),&name,&body,Target::Windows{app_id:String::new(),client:Some(u.source),unread:Some(u),chat:name.clone()},false,true);
-                    }
-                }
-            }
-        }
         #[cfg(all(windows,not(test)))]
         self.desk.poll_local(ctx,&self.settings.dabai,env.screen_locked);
         if !quiet && self.jimeng_on_bar() && self.dabai.jimeng.last.is_none_or(|at|at.elapsed()>=std::time::Duration::from_secs(300)){self.refresh_jimeng(ctx);}
@@ -161,7 +137,7 @@ impl App {
             if env.t>=until||quiet||!self.settings.notifications{self.dabai.peek=None;self.desk.message_focus=None;}
             else{ctx.request_repaint_after(std::time::Duration::from_secs_f64(until-env.t));}
         }
-        if !self.settings.notification_preview{self.desk.redact();}
+
         let alert=self.desk.activity_alert.take();
         let prefs=&self.settings.dabai;
         let agent_popup=matches!(alert,Some(Stage::Waiting|Stage::Approval))&&prefs.popup_wait
@@ -224,12 +200,11 @@ impl App {
         let text_x=icon_x+21.0;
         let actions_x=width-152.0;
         let text_w=actions_x-text_x-10.0;
-        let title=if self.settings.notification_preview && !msg.sender.is_empty(){format!("{} · {}",msg.source,msg.sender)}else{msg.source.clone()};
-        let generic=format!("有新消息 · 请到{}查看",msg.source);
-        let text=if self.settings.notification_preview{msg.body.lines().find(|s|!s.trim().is_empty()).unwrap_or(&generic)}else{&generic};
+        let title=msg.source.clone();
+        let text=format!("有新消息 · 请到{}查看",msg.source);
         c.centered_text(text_x,mid-8.5,&c.fit(&title,12.5,W::Semibold,text_w),12.5,W::Semibold,theme::WHITE,H::Left);
-        c.centered_text(text_x,mid+9.0,&c.fit(text,11.5,W::Regular,text_w),11.5,W::Regular,theme::GRAY,H::Left);
-        let body=c.hit(6.0,3.0,actions_x-10.0,height-6.0,("peek-read",msg.id)).on_hover_text("在岛上阅读").on_hover_cursor(egui::CursorIcon::PointingHand);
+        c.centered_text(text_x,mid+9.0,&c.fit(&text,11.5,W::Regular,text_w),11.5,W::Regular,theme::GRAY,H::Left);
+        let body=c.hit(6.0,3.0,actions_x-10.0,height-6.0,("peek-read",msg.id)).on_hover_text("查看这条提醒").on_hover_cursor(egui::CursorIcon::PointingHand);
         let button=|x:f32,label:&str,id:&str|{
             let (r,card)=crate::paint::capsule(c,x,mid-12.0,42.0,24.0,(id,msg.id),theme::BTN,theme::BTN_HOVER);
             r.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,label));
@@ -249,7 +224,7 @@ impl App {
     pub(crate) fn tab_color(&self,tab:&crate::dabai::Tab)->Color32{
         use crate::dabai::Tab;
         match tab {
-            Tab::Agent=>ACCENT,Tab::Messages=>GREEN,Tab::Clipboard=>Color32::from_rgb(225,172,121),
+            Tab::Home=>theme::CYAN,Tab::Controls=>ACCENT,Tab::Agent=>ACCENT,Tab::Messages=>GREEN,Tab::Clipboard=>Color32::from_rgb(225,172,121),
             Tab::Page(0)=>Color32::from_rgb(242,137,174),Tab::Page(1)=>theme::RED_TOP,
             Tab::Page(2)=>if self.sit_mode{theme::SIT_GREEN}else{theme::BLUE},
             Tab::Page(3)=>Color32::from_rgb(241,202,118),Tab::Page(4)=>theme::GREEN,
@@ -258,7 +233,7 @@ impl App {
             Tab::Page(11)=>crate::payroll::ACCENT,Tab::Page(8|10)=>theme::CYAN,Tab::Page(9)=>crate::performance_ui::CPU_COLOR,_=>theme::WHITE,
         }
     }
-    pub(crate) fn tab_icon(&self,tab:&crate::dabai::Tab)->&'static str{use crate::dabai::Tab::*;match tab{Agent=>"bot",Messages=>"messages-square",Clipboard=>"clipboard-list",Page(i)=>page_icon(self,*i)}}
+    pub(crate) fn tab_icon(&self,tab:&crate::dabai::Tab)->&'static str{use crate::dabai::Tab::*;match tab{Home=>"house",Controls=>"settings-2",Agent=>"bot",Messages=>"messages-square",Clipboard=>"clipboard-list",Page(i)=>page_icon(self,*i)}}
     pub(crate) fn desk_header(&mut self,c:&Card){
         use crate::dabai::Tab;
         let tabs=self.toolbar(false);
@@ -267,7 +242,7 @@ impl App {
             let visible=tabs.len().min(slots)+usize::from(tabs.len()>slots);
             let pitch=(342.0/visible.max(1) as f32).min(32.0);
             let x=18.0+i as f32*pitch;
-            let active=match tab{Tab::Agent=>self.desk.view==View::Agent,Tab::Messages=>self.desk.view==View::Messages || self.desk.view==View::Original && self.page()==5,
+            let active=match tab{Tab::Home=>self.desk.view==View::Home, Tab::Controls=>self.desk.view==View::Controls,Tab::Agent=>self.desk.view==View::Agent,Tab::Messages=>self.desk.view==View::Messages || self.desk.view==View::Original && self.page()==5,
                 Tab::Clipboard=>self.desk.view==View::Original&&self.page()==3&&self.shelf_tab==1,
                 Tab::Page(p)=>self.desk.view==View::Original&&self.page()==*p&&(*p!=3||self.shelf_tab==0)};
             if icon_button(c,self.tab_icon(tab),self.tab_name(tab),("desk-tab",self.tab_key(tab)),x,active,self.tab_color(tab)){self.choose_tab(tab);}
@@ -276,7 +251,11 @@ impl App {
         }
         if tabs.len()>slots&&icon_button(c,"ellipsis","更多功能","desk-more",18.0+slots as f32*(342.0/(slots+1) as f32).min(32.0),self.desk.overflow,ACCENT){self.desk.overflow=!self.desk.overflow;}
         if self.desk.view!=View::Original && icon_button(c,"settings","设置","desk-settings",380.0,false,theme::GRAY){
-            self.settings_tab=if self.desk.view==View::Messages{6}else{19};self.open_settings();
+            match self.desk.view {
+                View::Home=>self.dabai.home.editing=!self.dabai.home.editing,
+                View::Controls=>self.pending.push(Cmd::Open("ms-settings:".into())),
+                _=>{self.settings_tab=if self.desk.view==View::Messages{6}else{19};self.open_settings();}
+            }
         }
         c.seg((365.0,7.0),(365.0,22.0),0.7,Color32::from_white_alpha(29));
         c.seg((20.0,29.0),(399.0,29.0),0.75,Color32::from_white_alpha(25));
@@ -548,8 +527,7 @@ impl App {
         }
     }
     pub(crate) fn draw_messages(&mut self,c:&Card,cmds:&mut Vec<Cmd>){
-        let preview=self.settings.notification_preview;
-        let h=self.desk.height(preview);
+        let h=self.desk.height(false);
         let mut ui=region(c,"desk-inbox",36.0,h-8.0);
         if let Some(msg)=self.desk.inbox.iter().find(|m|Some(m.id)==self.desk.selected).cloned(){
             let mut open=false;
@@ -568,21 +546,19 @@ impl App {
                         ui.painter().image(texture.id,egui::Rect::from_center_size(button.rect.center(),size),egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),theme::GRAY);
                     }
                     open=button.clicked();
-                    if !msg.group.is_empty()&&preview{
-                        let quiet=self.desk.muted.contains(&msg.group);
-                        if chip(ui,if quiet{"已免打扰"}else{"免打扰"},quiet).on_hover_text("此会话只在通知标记为 @我 时提醒").clicked(){self.desk.toggle_mute(&msg.group);}
-                    }
                 });
             });
             ui.add_space(3.0);
-            ui.add(egui::Label::new(heading(msg.headline(preview))).truncate());
-            if preview && msg.generic && !msg.redacted{
-                wrap(&mut ui,&format!("{}只发出了提醒信号。开启该应用的消息预览或通知横幅后，新消息可在此显示详情。",msg.source),11.5,theme::GRAY);
-            }else if preview&&!msg.body.is_empty(){
-                let response=ScrollArea::vertical().id_salt(("message-text",msg.id)).max_height((h-137.0).max(26.0)).show(&mut ui,|ui|{
-                    ui.add(egui::Label::new(RichText::new(msg.body.as_ref()).size(12.5).color(theme::GRAY)).wrap().sense(egui::Sense::click())).clicked()
-                });open|=response.inner;
-            }
+            ui.add(egui::Label::new(heading("收到一条新消息")).truncate());
+            ui.horizontal(|ui|{
+                if ui.link("到来源应用查看").clicked(){open=true;}
+                if !msg.group.is_empty(){
+                    let quiet=self.desk.muted.contains(&msg.group);
+                    if chip(ui,if quiet{"已免打扰"}else{"免打扰"},quiet).on_hover_text("此会话只在通知标记为 @我 时提醒").clicked(){
+                        self.desk.toggle_mute(&msg.group);
+                    }
+                }
+            });
             ui.horizontal(|ui|{
                 if !self.desk.feedback.is_empty(){ui.add(egui::Label::new(small(&self.desk.feedback,theme::GRAY)).truncate());}
             });
@@ -631,12 +607,11 @@ impl App {
                 let card=egui::Frame::new().fill(Color32::from_white_alpha(14)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(9,5)).show(ui,|ui|{
                     ui.set_min_width((ui.available_width()-2.0).max(10.0));
                     ui.horizontal(|ui|{crate::message_source::glyph(ui,message_source(m),&m.source,17.);
-                        ui.add(egui::Label::new(heading(m.headline(preview))).truncate());
+                        ui.add(egui::Label::new(heading("收到一条新消息")).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                            if chip(ui,"阅读",false).on_hover_text("在岛上读全文").clicked(){clicked=Some(m.id);}
+                            if chip(ui,"详情",false).on_hover_text("查看这条提醒").clicked(){clicked=Some(m.id);}
                             ui.label(small(&m.time,theme::DIM));
                         });});
-                    if preview&&!m.generic&&!m.body.is_empty(){ui.horizontal(|ui|{ui.add_space(21.);ui.add(egui::Label::new(small(m.body.as_ref(),theme::GRAY)).truncate());});}
                 });
                 let mut body=card.response.rect;body.set_right(body.right()-42.0);
                 if ui.interact(body,ui.id().with(("message",m.id)),egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){launch=Some(m.clone());}

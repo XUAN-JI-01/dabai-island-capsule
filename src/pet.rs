@@ -3,7 +3,7 @@ use crate::anim::{approach, lerp, smoothstep};
 use crate::paint::{Card, H};
 use crate::theme::{self, W};
 use crate::pet_expressions::Expression;
-use eframe::egui::Color32;
+use eframe::egui::{self,Color32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PetState {
@@ -379,6 +379,8 @@ impl Pet {
                 return;
             }
         }
+        let down=c.ui.ctx().input(|i|i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|p|c.rect(cx-23.5,0.,47.,31.).contains(p)));
+        let press=c.ui.ctx().animate_bool_with_time(egui::Id::new("resident-dabai-press"),down,0.10);
         let ink=palette.is_some_and(|p|p.ink[0]<128);
         let follow=crate::bar_layout::animations_enabled();
         let drift=if follow && self.hovered && !matches!(self.state,PetState::Sleeping|PetState::Dozing){
@@ -394,9 +396,9 @@ impl Pet {
             let p=age/0.22;
             let face=if p<0.42{self.previous_face}else{self.dabai_face};
             let scale=if p<0.42{1.0-0.14*(p/0.42)}else{let q=(p-0.42)/0.58;0.86+0.14*q+0.105*(std::f32::consts::PI*q).sin()};
-            crate::dabai_face::paint(&c.scaled(cx,15.0,scale),cx,face,t,ink);
+            crate::dabai_face::interactive(&c.scaled(cx,15.0,scale),cx,face,t,ink,press);
             c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(20));
-        }else{crate::dabai_face::paint(c,cx,self.dabai_face,t,ink);}
+        }else{crate::dabai_face::interactive(c,cx,self.dabai_face,t,ink,press);}
     }
 
     fn draw_music(&self,c:&Card,cx:f32,pose:MusicPose){

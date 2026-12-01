@@ -970,16 +970,19 @@ impl App {
         }
     }
 
-    fn file_icon_at(&mut self, c: &Card, p: &std::path::Path, cx: f32, cy: f32, sz: f32) {
-        let tex=self.icons.get(c.ui.ctx(),p).and_then(|preview|preview.image);
-        if let Some(tex) = tex {
-            let s = tex.size_vec2();
-            let k = sz / s.x.max(s.y);
-            let r = Rect::from_center_size(c.pos(cx, cy), s * k * c.s);
-            c.painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-        } else {
-            paint::file_glyph(c, paint::file_kind(p), cx, cy, sz);
+    fn file_icon_at(&mut self,c:&Card,path:&std::path::Path,cx:f32,cy:f32,size:f32) {
+        if !self.system_file_icon(c,path,cx,cy,size) {
+            paint::file_glyph(c,paint::file_kind(path),cx,cy,size);
         }
+    }
+
+    pub(crate) fn system_file_icon(&mut self,c:&Card,path:&std::path::Path,cx:f32,cy:f32,size:f32)->bool {
+        let Some(texture)=self.icons.get(c.ui.ctx(),path).and_then(|preview|preview.image) else{return false;};
+        crate::skin_paint::mark_colored(texture.id());
+        let source=texture.size_vec2();
+        let rect=Rect::from_center_size(c.pos(cx,cy),source*(size*c.s/source.x.max(source.y)));
+        c.painter.image(texture.id(),rect,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),Color32::WHITE);
+        true
     }
 
     /// 拖入遮罩：流动虚线框 + 跟随光标的柔光 + 上下轻跳的托盘图标。

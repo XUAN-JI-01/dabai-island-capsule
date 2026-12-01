@@ -1,10 +1,13 @@
 //! 设置、通知队列与大白的岛-灵动胶囊表情。
 use crate::settings_theme::color as settings_color;
+use crate::settings_theme::Brush;
 use crate::app::{App, Cmd, Env, NotificationSound, Phase, HUD_TRACK_W, HUD_TRACK_X, HUD_W};
 use crate::paint::{Card, H};
 use crate::theme::{self, size, W};
 use eframe::egui::{self, Color32, Rect};
 use std::borrow::Cow;
+#[path = "settings_navigation.rs"]
+mod settings_navigation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AlertSource {
@@ -626,13 +629,9 @@ impl App {
         let client=unread.source;
         if client.adapter().capture!=crate::messenger::Capture::Taskbar || !client.enabled(&self.settings){return;}
         self.mark_messenger(client,unread.pid,unread.window);
-        #[cfg(windows)]
-        if matches!(client,crate::app::Messenger::Wechat|crate::app::Messenger::DingTalk) && unread.pid!=0 && self.settings.notification_preview {
-            self.desk.start_client_preview(unread);return;
-        }
         self.desk.add(client.name(),"","",crate::capsule_desk::Target::Windows{
             app_id:String::new(),client:Some(client),unread:Some(unread),chat:String::new()
-        },true,self.settings.notification_preview);
+        },true);
     }
     pub fn set_messenger_status(&mut self,client:crate::app::Messenger,status:String){self.messenger_statuses.insert(client,status);}
     pub fn messenger_status(&self,client:crate::app::Messenger)->&str{self.messenger_statuses.get(&client).map(String::as_str).unwrap_or("")}
@@ -658,11 +657,10 @@ impl App {
         let (sender,text)=body.split_once('\n').or_else(||body.split_once(" · ")).unwrap_or(("",&body));
         let sender=sender.trim();
         let text=text.trim();
-        let text=crate::otp::extract("",text,&[]).map(|code|crate::mail_privacy::mask(text,&code.text)).unwrap_or_else(||text.to_owned());
-        let generic=(sender.is_empty()||sender==source)&&crate::capsule_desk::placeholder(&text);
+        let generic=(sender.is_empty()||sender==source)&&crate::capsule_desk::placeholder(text);
         if let Some(u)=unread {self.mark_messenger(u.source,u.pid,u.window);}
         let target=crate::capsule_desk::Target::Windows{app_id,client,unread,chat:sender.into()};
-        self.desk.add_message(source,sender,&text,target,generic,self.settings.notification_preview,false,key);
+        self.desk.add_message(source,sender,text,target,generic,false,key);
     }
     pub fn reveal_messenger_notice(&mut self,unread:crate::app::Unread){
         if !unread.source.adapter().dismiss_unread || !self.pending_messengers.contains(&unread){return;}
@@ -688,7 +686,7 @@ impl App {
         if self.fullscreen_hidden {
             self.pending.retain(|cmd|!matches!(cmd,Cmd::Notify(title,..)if HealthReminder::ALL.into_iter().any(|kind|title==kind.title())));
         }
-        if !self.settings.notification_preview {
+        {
             for a in self.alerts.iter_mut().chain(self.notice.iter_mut()).chain(self.hud_notice.iter_mut()) {
                 if matches!(&a.source,AlertSource::External(_)){a.body=crate::tr!("收到新通知 · 内容已隐藏", "New notification · Preview hidden").into();}
             }
@@ -1394,18 +1392,34 @@ impl App {
 }
 
 pub(crate) fn switch(ui:&mut egui::Ui,value:&mut bool)->bool {
-    let (rect,response)=ui.allocate_exact_size(egui::vec2(34.0,20.0),egui::Sense::click());
-    if response.clicked(){*value=!*value;}
-    let fill=if *value{crate::settings_theme::accent(ui.ctx())}else{settings_color(&ui.ctx().clone(),Color32::from_rgb(82,82,87),Color32::from_rgb(203,207,214))};
-    ui.painter().rect_filled(rect,10.0,fill);
-    let x=if *value{rect.right()-10.0}else{rect.left()+10.0};
-    ui.painter().circle_filled(egui::pos2(x,rect.center().y+0.5),7.5,Color32::from_black_alpha(35));
-    ui.painter().circle_filled(egui::pos2(x,rect.center().y),7.0,if *value && ui.visuals().dark_mode{Color32::from_gray(26)}else{Color32::WHITE});
-    response.clicked()
+    setting_switch(ui, value, crate::tr!("开关", "Toggle"))
+}
+
+fn setting_switch(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
+    let (hit, mut response) = ui.allocate_exact_size(egui::vec2(SETTINGS_SWITCH_W, 30.0), egui::Sense::click());
+    if response.clicked() { *value = !*value; response.mark_changed(); }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title));
+    let rect = egui::Rect::from_center_size(hit.center(), egui::vec2(SETTINGS_SWITCH_W, 20.0));
+    let accent = crate::settings_theme::accent(ui.ctx());
+    let off = Brush::StrongControl.get(ui.ctx());
+    let contrast = crate::settings_theme::windows_colors(ui.ctx()).contrast;
+    let fill = if *value { accent } else if let Some(c) = contrast { c.surface } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    if !*value { ui.painter().rect_stroke(rect, 10.0, egui::Stroke::new(1.0, off), egui::StrokeKind::Inside); }
+    let t = if crate::settings_theme::windows_colors(ui.ctx()).motion {
+        ui.ctx().animate_bool_with_time(response.id, *value, 0.10)
+    } else if *value { 1.0 } else { 0.0 };
+    let center = egui::pos2(egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t), rect.center().y);
+    let size = if response.is_pointer_button_down_on() { egui::vec2(17., 14.) }
+        else if response.hovered() { egui::vec2(14., 14.) } else { egui::vec2(12., 12.) };
+    let thumb = if *value { crate::settings_theme::on_accent(ui.ctx()) } else { off };
+    ui.painter().rect_filled(egui::Rect::from_center_size(center, size), 7.0, thumb);
+    settings_navigation::focus_ring(ui, &response);
+    response.changed()
 }
 /// 设置页版式：标签列宽、开关尺寸、控件与卡片右边缘之间的固定留白。
 pub(crate) const SETTINGS_LABEL_W: f32 = 80.0;
-pub(crate) const SETTINGS_SWITCH_W: f32 = 34.0;
+pub(crate) const SETTINGS_SWITCH_W: f32 = 40.0;
 const SETTINGS_ROW_GAP: f32 = 16.0;
 
 fn setting_row_text(ui:&mut egui::Ui,title:&str,description:&str,width:f32){
@@ -1413,12 +1427,32 @@ fn setting_row_text(ui:&mut egui::Ui,title:&str,description:&str,width:f32){
     ui.vertical(|ui|{
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y=2.0;
-        ui.add(egui::Label::new(egui::RichText::new(title).size(13.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41)))).wrap());
-        if !description.is_empty(){ui.add(egui::Label::new(egui::RichText::new(description).size(11.5).color(settings_color(ctx,Color32::from_gray(185),Color32::from_gray(82)))).wrap());}
+        ui.add(egui::Label::new(egui::RichText::new(title).size(14.0).color(Brush::Text.get(ctx))).wrap());
+        if !description.is_empty(){ui.add(egui::Label::new(egui::RichText::new(description).size(12.0).color(Brush::SecondaryText.get(ctx))).wrap());}
     });
 }
 
 /// 开关行：左侧标题 + 说明（宽度固定、自动换行），右侧开关，长说明也不会把开关挤出卡片。
+fn disclosure_switch(ui:&mut egui::Ui,key:&str,title:&str,description:&str,value:&mut bool)->bool{
+    let id=ui.make_persistent_id(("setting-disclosure",key));
+    let mut open=ui.ctx().data(|d|d.get_temp::<bool>(id)).unwrap_or(false);
+    ui.horizontal(|ui|{
+        let width=(ui.available_width()-SETTINGS_SWITCH_W-33.0-ui.spacing().item_spacing.x*3.0).max(100.0);
+        setting_row_text(ui,title,description,width);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+            setting_switch(ui,value,title);
+            let label=if open{crate::tr!("收起子设置","Collapse options")}else{crate::tr!("展开子设置","Expand options")};
+            let (glyph,fallback)=if open{('\u{e70d}',"⌄")}else{('\u{e76c}',"›")};
+            let icon=settings_navigation::icon_text(ui,glyph,fallback);
+            let arrow=ui.add(egui::Button::new(icon).frame(false).min_size(egui::vec2(26.0,26.0))).on_hover_text(label);
+            settings_navigation::focus_ring(ui,&arrow);
+            arrow.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),format!("{title} · {label}")));
+            if arrow.clicked(){open=!open;ui.ctx().data_mut(|d|d.insert_temp(id,open));}
+        });
+    });
+    open
+}
+
 pub(crate) fn setting_row(ui:&mut egui::Ui,title:&str,description:&str,value:&mut bool){
     ui.add_space(2.0);
     ui.horizontal(|ui|{
@@ -1426,7 +1460,7 @@ pub(crate) fn setting_row(ui:&mut egui::Ui,title:&str,description:&str,value:&mu
         setting_row_text(ui,title,description,text_w);
         // add_space 之后还会再插入一次 item_spacing.x，这里一并扣掉，开关才不会每行往外挤一点。
         ui.add_space((ui.available_width()-SETTINGS_SWITCH_W-ui.spacing().item_spacing.x).max(0.0));
-        switch(ui,value);
+        setting_switch(ui,value,title);
     });
     ui.add_space(2.0);
 }
@@ -1455,6 +1489,9 @@ pub(crate) fn settings_segmented<T:PartialEq+Copy>(ui:&mut egui::Ui,value:&mut T
     let mut changed=false;
     egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(28,28,30),Color32::from_rgb(230,233,238)))
         .corner_radius(8.0).inner_margin(3).show(ui,|ui|{
+            // The 3-point insets belong to the 32-point segmented control.
+            // Using the containing page's full 32 points here shifts the row label.
+            ui.spacing_mut().interact_size.y=26.0;
             ui.horizontal_wrapped(|ui|{
                 ui.spacing_mut().item_spacing.x=2.0;
                 for (option,label) in options {
@@ -1509,8 +1546,9 @@ pub(crate) fn settings_hint(ui:&mut egui::Ui,text:&str){
 }
 pub(crate) fn settings_card(ui:&mut egui::Ui,add:impl FnOnce(&mut egui::Ui)) {
     let ctx=&ui.ctx().clone();
-    egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(35,35,38),Color32::from_rgb(255,255,255)))
-        .corner_radius(10.0).inner_margin(egui::Margin::symmetric(16,12))
+    egui::Frame::new().fill(Brush::Card.get(ctx))
+        .stroke(egui::Stroke::new(1.0,Brush::CardBorder.get(ctx)))
+        .corner_radius(4.0).inner_margin(egui::Margin::symmetric(16,12))
         .show(ui,|ui|{ui.set_min_width(ui.available_width());ui.spacing_mut().item_spacing.y=8.0;add(ui);});
 }
 
@@ -1534,45 +1572,41 @@ pub(crate) fn settings_advanced(ui:&mut egui::Ui,id:&str,add:impl FnOnce(&mut eg
         add(ui);
     }
 }
-/// 状态小标签：「已开启」绿色，「已关闭」灰色；固定高度的胶囊，不随行高拉伸。
+/// The adjacent action has the accent; the state uses the secondary text brush.
 fn settings_state_chip(ui:&mut egui::Ui,on:bool){
-    let ctx=&ui.ctx().clone();
-    let (text,fg,bg)=if on{(crate::tr!("已开启", "On"),crate::settings_theme::accent(ctx),crate::settings_theme::accent(ctx).gamma_multiply(0.15))}
-        else{(crate::tr!("已关闭", "Off"),settings_color(ctx,Color32::from_gray(160),Color32::from_gray(105)),settings_color(ctx,Color32::from_rgb(44,44,48),Color32::from_rgb(232,235,240)))};
-    let galley=ui.painter().layout_no_wrap(text.into(),egui::FontId::proportional(11.5),fg);
-    let (rect,_)=ui.allocate_exact_size(egui::vec2(galley.size().x+16.0,20.0),egui::Sense::hover());
-    ui.painter().rect_filled(rect,10.0,bg);
-    ui.painter().galley(rect.center()-galley.size()/2.0,galley,fg);
+    let text=if on{crate::tr!("已开启", "On")}else{crate::tr!("已关闭", "Off")};
+    ui.label(egui::RichText::new(text).size(12.0).color(Brush::SecondaryText.get(ui.ctx())));
 }
 /// 设置页统一的控件样式（按钮、输入框、选中色）；设置页正文和弹窗共用。
 pub(crate) fn settings_apply_style(ui:&mut egui::Ui){
     let ctx=&ui.ctx().clone();
-    // 分割线：浅色模式用很淡的灰，深色模式略亮于卡片，不再是系统默认的粗灰线。
-    ui.visuals_mut().widgets.noninteractive.bg_stroke=egui::Stroke::new(1.0,settings_color(ctx,Color32::from_rgb(52,52,57),Color32::from_rgb(233,235,240)));
-    ui.spacing_mut().item_spacing.y=ui.spacing().item_spacing.y.max(5.0);
-    ui.spacing_mut().item_spacing=egui::vec2(8.0,5.0);
-    ui.spacing_mut().button_padding=egui::vec2(10.0,6.0);
+    let system=crate::settings_theme::windows_colors(ctx);
+    let contrast=system.contrast;
+    let outline=Brush::CardBorder.get(ctx);
+    ui.visuals_mut().widgets.noninteractive.bg_stroke=egui::Stroke::new(1.0,outline);
+    ui.spacing_mut().item_spacing=egui::vec2(8.0,6.0);
+    ui.style_mut().text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(14.0));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(14.0));
     ui.style_mut().text_styles.insert(egui::TextStyle::Small,egui::FontId::proportional(12.0));
-    ui.visuals_mut().override_text_color=Some(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41)));
-    ui.visuals_mut().extreme_bg_color=settings_color(ctx,Color32::from_rgb(25,25,28),Color32::from_rgb(244,246,249));
-    ui.visuals_mut().widgets.inactive.bg_fill=settings_color(ctx,Color32::from_rgb(50,50,54),Color32::from_rgb(228,231,236));
-    ui.visuals_mut().widgets.hovered.bg_fill=settings_color(ctx,Color32::from_rgb(65,65,71),Color32::from_rgb(216,222,231));
-    // 统一按钮：高度 28、圆角 7、内边距 12×5，无描边；默认按钮也套用这套样式。
-    ui.spacing_mut().button_padding=egui::vec2(12.0,5.0);
-    ui.spacing_mut().interact_size.y=28.0;
+    ui.visuals_mut().override_text_color=Some(Brush::Text.get(ctx));
+    ui.visuals_mut().extreme_bg_color=Brush::Control.get(ctx);
+    ui.spacing_mut().button_padding=egui::vec2(10.0,4.0);
+    ui.spacing_mut().interact_size.y=32.0;
     {
-        let fill=settings_color(ctx,Color32::from_rgb(50,50,54),Color32::from_rgb(228,231,236));
-        let hover=settings_color(ctx,Color32::from_rgb(65,65,71),Color32::from_rgb(216,222,231));
+        let fill=Brush::Control.get(ctx);
+        let hover=Brush::HoveredControl.get(ctx);
         let widgets=&mut ui.visuals_mut().widgets;
         for (w,f) in [(&mut widgets.inactive,fill),(&mut widgets.hovered,hover),(&mut widgets.active,hover)] {
-            w.corner_radius=egui::CornerRadius::same(7);
+            w.corner_radius=egui::CornerRadius::same(4);
+            w.bg_fill=f;
             w.weak_bg_fill=f;
-            w.bg_stroke=egui::Stroke::NONE;
+            w.bg_stroke=egui::Stroke::new(1.0,Brush::ControlBorder.get(ctx));
+            w.fg_stroke.color=Brush::Text.get(ctx);
         }
     }
     let accent = crate::settings_theme::accent(ctx);
-    ui.visuals_mut().selection.bg_fill = accent.gamma_multiply(0.35);
-    ui.visuals_mut().selection.stroke.color = accent;
+    ui.visuals_mut().selection.bg_fill = contrast.map_or_else(||accent.gamma_multiply(0.26),|c|c.highlight);
+    ui.visuals_mut().selection.stroke.color = contrast.map_or(accent,|c|c.on_highlight);
 }
 /// 设置页弹窗的外框：卡片底色、大圆角、细描边和阴影。
 pub(crate) fn settings_modal_frame(ctx:&egui::Context)->egui::Frame{
@@ -1604,30 +1638,41 @@ fn settings_toggle_chip(ui:&mut egui::Ui,text:&str,on:bool)->egui::Response{
     let stroke=if on{egui::Stroke::NONE}else{egui::Stroke::new(1.0,settings_color(ctx,Color32::from_rgb(60,60,66),Color32::from_rgb(214,218,225)))};
     ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(fg)).fill(fill).stroke(stroke).corner_radius(13.0).min_size(egui::vec2(0.0,26.0)))
 }
-/// 功能页面对应的图标，与侧栏同一套。
-/// 纹理缓存只按地址区分、不分尺寸：侧栏 23px 先加载后，36px 的卡片图标会被放大发糊，所以这里用独立地址。
-fn settings_page_icon(page:usize)->egui::ImageSource<'static>{
-    use crate::app::*;
-    let (name,bytes):(&str,&'static [u8])=match page {
-        MUSIC_PAGE=>("music",include_bytes!("../assets/settings-icons/system/music.svg")),
-        FOCUS_PAGE=>("focus",include_bytes!("../assets/settings-icons/system/focus.svg")),
-        WATER_PAGE=>("health",include_bytes!("../assets/settings-icons/system/health.svg")),
-        SHELF_PAGE=>("shelf",include_bytes!("../assets/settings-icons/system/shelf.svg")),
-        TODO_PAGE=>("tasks",include_bytes!("../assets/settings-icons/system/tasks.svg")),
-        MAIL_PAGE=>("mail",include_bytes!("../assets/settings-icons/system/mail.svg")),
-        QUOTA_PAGE=>("quota",include_bytes!("../assets/settings-icons/system/quota.svg")),
-        CALENDAR_PAGE=>("calendar",include_bytes!("../assets/settings-icons/system/calendar.svg")),
-        PERFORMANCE_PAGE=>("performance",include_bytes!("../assets/settings-icons/system/performance.svg")),
-        BLUETOOTH_PAGE=>("wireless",include_bytes!("../assets/device-icons/bluetooth-linear.svg")),
-        PAYROLL_PAGE=>("coins",include_bytes!("../assets/desk-lucide/coins.svg")),
-        _=>("weather",include_bytes!("../assets/settings-icons/system/weather.svg")),
-    };
-    egui::ImageSource::Bytes{uri:format!("bytes://settings-header-{name}.svg").into(),bytes:bytes.into()}
+/// Microsoft Fluent System Icons, also used when a Windows symbol font is unavailable.
+fn settings_fluent_icon(tab: usize) -> egui::ImageSource<'static> {
+    macro_rules! fluent {
+        ($name:literal) => { egui::ImageSource::Bytes {
+            uri: concat!("bytes://settings-fluent/", $name, ".svg").into(),
+            bytes: include_bytes!(concat!("../assets/settings-fluent/", $name, ".svg")).as_slice().into(),
+        } };
+    }
+    match tab {
+        0 => fluent!("system"),
+        1 => fluent!("music"),
+        2 => fluent!("focus"),
+        3 => fluent!("drop"),
+        4 => fluent!("tasks"),
+        5 => fluent!("folder"),
+        6 => fluent!("messages"),
+        7 => fluent!("mail"),
+        8 => fluent!("calendar"),
+        9 => fluent!("about"),
+        10 => fluent!("pages"),
+        11 => fluent!("quota"),
+        12 => fluent!("weather"),
+        13 => fluent!("appearance"),
+        14 => fluent!("location"),
+        15 => fluent!("performance"),
+        16 => fluent!("wireless"),
+        17 => fluent!("pages"),
+        19 => fluent!("agent"),
+        20 => fluent!("payroll"),
+        _ => fluent!("system"),
+    }
 }
 
-fn paint_wireless_settings_icon(ui:&egui::Ui,rect:egui::Rect,icon:egui::ImageSource<'static>){
-    ui.painter().rect_filled(rect,rect.width()*0.25,Color32::from_rgb(57,118,211));
-    egui::Image::new(icon).paint_at(ui,rect.shrink(rect.width()*0.15));
+fn settings_page_icon(page: usize) -> egui::ImageSource<'static> {
+    settings_fluent_icon(crate::app::PAGE_SETTINGS_TABS[page])
 }
 
 /// 设置分页对应的功能模块（页面序号）；通用、外观、位置、消息提醒、关于、页面管理不属于任何模块。
@@ -1646,10 +1691,19 @@ pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,c
     ui.horizontal(|ui|{
         // 同一张卡片里的控件左缘对齐：标签列至少 SETTINGS_LABEL_W。
         let (label_rect,_)=ui.allocate_exact_size(egui::vec2(label_width.max(SETTINGS_LABEL_W),30.0),egui::Sense::hover());
+        let layer=ui.layer_id();
+        let start=ui.ctx().graphics(|g|g.get(layer).map_or(0,|list|list.next_idx().0));
         let content=controls(ui);
+        // DragValue, ComboBox and segmented controls place mixed CJK and Latin
+        // text differently. Align to the first value's actual ink in this row.
+        let value_y=ui.ctx().graphics(|g|g.get(layer)?.all_entries().skip(start).find_map(|entry|{
+            let egui::Shape::Text(t)=&entry.shape else{return None;};
+            let center=t.visual_bounding_rect().center();
+            (content.rect.contains(center) && t.galley.text().chars().any(char::is_alphanumeric)).then_some(center.y)
+        })).unwrap_or(content.rect.center().y);
         let color=ui.visuals().text_color();
         let text=ui.painter().layout_no_wrap(title.to_owned(),egui::TextStyle::Body.resolve(ui.style()),color);
-        ui.painter().galley(egui::pos2(label_rect.left(),content.rect.center().y-text.mesh_bounds.center().y),text,color);
+        ui.painter().galley(egui::pos2(label_rect.left(),value_y-text.mesh_bounds.center().y),text,color);
         content
     }).inner
 }
@@ -1678,21 +1732,28 @@ fn setting_number<N:egui::emath::Numeric>(ui:&mut egui::Ui,title:&str,value:&mut
     });
     changed
 }
+fn setting_step_button(ui:&mut egui::Ui, increase:bool, enabled:bool, name:&str)->bool {
+    let (glyph,fallback)=if increase {('\u{e710}',"+")} else {('\u{e738}',"−")};
+    let label=settings_navigation::symbol_font(ui,glyph,12.0)
+        .map_or_else(||egui::RichText::new(fallback).size(15.0),|font|egui::RichText::new(glyph.to_string()).font(font));
+    let button=egui::Button::new(label).corner_radius(4.0).min_size(egui::vec2(26.0,28.0));
+    let response=ui.add_enabled(enabled,button).on_hover_text(name);
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,response.enabled(),name));
+    settings_navigation::focus_ring(ui,&response);
+    response.clicked()
+}
+
 fn number_stepper<N:egui::emath::Numeric>(ui:&mut egui::Ui,value:&mut N,min:N,max:N,suffix:&str,step:N,field_width:f32)->bool{
-    let ctx=&ui.ctx().clone();
     let mut changed=false;
     ui.scope(|ui|{
         ui.spacing_mut().item_spacing.x=6.0;
         ui.spacing_mut().button_padding=egui::vec2(4.0,2.0);
-        let button=|text|egui::Button::new(egui::RichText::new(text).size(16.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))))
-            .fill(settings_color(ctx,Color32::from_rgb(48,48,51),Color32::from_rgb(229,232,238))).stroke(egui::Stroke::NONE).corner_radius(13.0);
-        let decrease=ui.add_enabled(*value>min,button("−").min_size(egui::vec2(26.0,26.0))).on_hover_text(crate::tr!("减少", "Decrease"));
-        if decrease.clicked(){
+        if setting_step_button(ui,false,*value>min,crate::tr!("减少", "Decrease")){
             *value=N::from_f64((value.to_f64()-step.to_f64()).max(min.to_f64()));changed=true;
         }
         let field=ui.add_sized([field_width,28.0],egui::DragValue::new(value).range(min..=max).speed(step.to_f64()).suffix(suffix).fixed_decimals(if N::INTEGRAL{0}else{2}));
         changed|=field.changed();
-        if ui.add_enabled(*value<max,button("+").min_size(egui::vec2(26.0,26.0))).on_hover_text(crate::tr!("增加", "Increase")).clicked(){
+        if setting_step_button(ui,true,*value<max,crate::tr!("增加", "Increase")){
             *value=N::from_f64((value.to_f64()+step.to_f64()).min(max.to_f64()));changed=true;
         }
     });
@@ -1704,19 +1765,16 @@ const TIME_RANGE_HOURS_W:f32=(26.0+6.0+48.0+6.0+26.0)*2.0+8.0+13.0+8.0;
 const TIME_RANGE_CLOCK_W:f32=(26.0+6.0+56.0+6.0+26.0)*2.0+8.0+13.0+8.0;
 /// 时刻加减器（一天中的分钟数，15 分钟一档，跨午夜循环），中间可直接输入 12:30。
 pub(crate) fn time_stepper(ui:&mut egui::Ui,value:&mut u32,id:&str)->bool{
-    let ctx=&ui.ctx().clone();
     let mut changed=false;
     ui.push_id(id,|ui|{
         ui.spacing_mut().item_spacing.x=6.0;
         ui.spacing_mut().button_padding=egui::vec2(4.0,2.0);
-        let button=|text|egui::Button::new(egui::RichText::new(text).size(16.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))))
-            .fill(settings_color(ctx,Color32::from_rgb(48,48,51),Color32::from_rgb(229,232,238))).stroke(egui::Stroke::NONE).corner_radius(13.0);
-        if ui.add(button("−").min_size(egui::vec2(26.0,26.0))).on_hover_text(crate::tr!("提前 15 分钟", "15 minutes earlier")).clicked(){*value=(*value+1440-15)%1440;changed=true;}
+        if setting_step_button(ui,false,true,crate::tr!("提前 15 分钟", "15 minutes earlier")){*value=(*value+1440-15)%1440;changed=true;}
         let field=ui.add_sized([56.0,28.0],egui::DragValue::new(value).range(0..=1439).speed(1.0)
             .custom_formatter(|v,_|{let m=v as u32;format!("{:02}:{:02}",m/60,m%60)})
             .custom_parser(|t|{let (h,m)=t.trim().split_once([':','：'])?;Some((h.parse::<u32>().ok()?.min(23)*60+m.parse::<u32>().ok()?.min(59)) as f64)}));
         changed|=field.changed();
-        if ui.add(button("+").min_size(egui::vec2(26.0,26.0))).on_hover_text(crate::tr!("推后 15 分钟", "15 minutes later")).clicked(){*value=(*value+15)%1440;changed=true;}
+        if setting_step_button(ui,true,true,crate::tr!("推后 15 分钟", "15 minutes later")){*value=(*value+15)%1440;changed=true;}
     });
     changed
 }
@@ -1768,32 +1826,40 @@ pub(crate) fn settings_tab_group_for_tests(tab:usize)->&'static str{settings_tab
 
 fn settings_sidebar_row(
     ui: &mut egui::Ui, name: &str, icon: egui::ImageSource<'static>, row_h: f32,
-    selected: bool, wireless: bool, plugin: Option<&str>,
+    selected: bool, tab: Option<usize>, plugin: Option<&str>,
     #[cfg(feature="sdk-js")] navigation_icon: Option<&crate::sdk_spike::local::NavigationIcon>,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, name));
+    let contrast=crate::settings_theme::windows_colors(&ctx).contrast;
     if selected || response.hovered() {
-        let fill = if selected {
+        let fill = if let Some(c)=contrast {
+            if selected {c.highlight} else {c.surface}
+        } else if selected {
             settings_color(&ctx, Color32::from_rgb(43,43,46), Color32::from_rgb(214,221,232))
         } else {
             settings_color(&ctx, Color32::from_rgb(30,30,33), Color32::from_rgb(225,230,238))
         };
-        ui.painter().rect_filled(rect, 7.0, fill);
+        ui.painter().rect_filled(rect, 4.0, fill);
     }
-    if selected{ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(rect.left()+2.0,rect.center().y),egui::vec2(3.0,15.0)),1.5,crate::settings_theme::accent(&ctx));}
-    let icon_bg = egui::Rect::from_center_size(egui::pos2(rect.left()+21.0,rect.center().y),egui::vec2(23.0,23.0));
-    if let Some(id) = plugin {
-        settings_plugin_icon(ui, icon_bg, id, #[cfg(feature="sdk-js")] navigation_icon);
-    }
-    else if wireless { paint_wireless_settings_icon(ui, icon_bg, icon); }
-    else { egui::Image::new(icon).paint_at(ui,icon_bg.shrink(1.0)); }
-    let color = if selected {
+    if selected{ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(rect.left()+2.0,rect.center().y),egui::vec2(3.0,16.0)),1.5,contrast.map_or_else(||crate::settings_theme::accent(&ctx),|c|c.on_highlight));}
+    let icon_bg = egui::Rect::from_center_size(egui::pos2(rect.left()+21.0,rect.center().y),egui::vec2(22.0,22.0));
+    let color = if let Some(c)=contrast { if selected {c.on_highlight} else {c.text} } else if selected {
         settings_color(&ctx, Color32::WHITE, Color32::from_rgb(30,34,41))
     } else {
-        settings_color(&ctx, Color32::from_gray(225), Color32::from_gray(55))
+        settings_color(&ctx, Color32::from_gray(229), Color32::from_gray(48))
     };
+    let symbol=tab.filter(|_|contrast.is_some()).and_then(|tab|{
+        let glyph=settings_navigation::glyph_for_tab(tab);
+        settings_navigation::symbol_font(ui,glyph,18.0).map(|font|(glyph,font))
+    });
+    if let Some((glyph,font))=symbol {
+        ui.painter().text(icon_bg.center(),egui::Align2::CENTER_CENTER,glyph,font,color);
+    } else if let Some(id) = plugin {
+        settings_plugin_icon(ui, icon_bg, id, #[cfg(feature="sdk-js")] navigation_icon);
+    }
+    else { egui::Image::new(icon).paint_at(ui,icon_bg.shrink(1.0)); }
     let mut text_clip = rect.shrink2(egui::vec2(5.0,0.0));
     #[cfg(feature="sdk-js")]
     if plugin.is_some() {
@@ -1802,8 +1868,9 @@ fn settings_sidebar_row(
     }
     ui.painter().with_clip_rect(text_clip).text(
         egui::pos2(rect.left()+40.0,rect.center().y), egui::Align2::LEFT_CENTER, name,
-        egui::FontId::proportional(13.0), color,
+        egui::FontId::proportional(14.0), color,
     );
+    settings_navigation::focus_ring(ui, &response);
     response
 }
 
@@ -1872,42 +1939,19 @@ impl App {
         &mut self, ui: &mut egui::Ui, (name, start, end): (&str, usize, usize),
         row_h: f32, row_gap: f32,
     ) {
-        macro_rules! fluent {
-            ($name:literal) => { egui::ImageSource::Bytes {
-                uri: concat!("bytes://settings-fluent/", $name, ".svg").into(),
-                bytes: include_bytes!(concat!("../assets/settings-fluent/", $name, ".svg")).as_slice().into(),
-            } };
-        }
-        let icon = match start {
-            0 => fluent!("system"),
-            1 => fluent!("music"),
-            2 => fluent!("focus"),
-            4 => fluent!("tasks"),
-            6 => fluent!("messages"),
-            7 => fluent!("mail"),
-            8 => fluent!("calendar"),
-            9 => fluent!("about"),
-            10 => fluent!("pages"),
-            11 => fluent!("quota"),
-            12 => fluent!("weather"),
-            13 => fluent!("appearance"),
-            14 => fluent!("location"),
-            15 => fluent!("performance"),
-            16 => fluent!("wireless"),
-            17 => fluent!("pages"),
-            19 => fluent!("agent"),
-            20 => fluent!("payroll"),
-            _ => fluent!("system"),
-        };
+        let icon = settings_fluent_icon(start);
         let selected = (start..=end).contains(&self.settings_tab);
         if settings_sidebar_row(
-            ui, name, icon, row_h, selected, false, None,
+            ui, name, icon, row_h, selected, Some(start), None,
             #[cfg(feature="sdk-js")]
             None,
-        ).clicked() && !selected {
-            self.settings_tab = start;
-            #[cfg(feature="sdk-js")]
-            { self.settings_plugin = None; }
+        ).clicked() {
+            settings_navigation::dismiss_search(ui.ctx());
+            if !selected {
+                self.settings_tab = start;
+                #[cfg(feature="sdk-js")]
+                { self.settings_plugin = None; }
+            }
         }
         ui.add_space(row_gap);
     }
@@ -1933,15 +1977,12 @@ impl App {
         let (mut enable,mut open)=(false,false);
         settings_card(ui,|ui|{
             ui.horizontal(|ui|{
-                let icon=settings_page_icon(page);
                 #[cfg(feature="sdk-js")]
-                let icon=self.plugins.appearance_icon(page,false).unwrap_or(icon);
-                if page==crate::app::BLUETOOTH_PAGE {
-                    let (rect,_)=ui.allocate_exact_size(egui::vec2(36.0,36.0),egui::Sense::hover());
-                    paint_wireless_settings_icon(ui,rect,icon);
-                }else{
-                    ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(36.0,36.0)));
-                }
+                if let Some(icon)=self.plugins.appearance_icon(page,false) {
+                    ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(28.0,28.0)));
+                } else { settings_navigation::feature_icon(ui,page,settings_page_icon(page)); }
+                #[cfg(not(feature="sdk-js"))]
+                settings_navigation::feature_icon(ui,page,settings_page_icon(page));
                 ui.add_space(4.0);
                 ui.vertical(|ui|{
                     if crate::locale::is_english() {
@@ -1953,7 +1994,12 @@ impl App {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     // 每个功能卡片同一个位置：开着时「打开」跳到岛上对应页面，关着时「开启」。
-                    if on {open=ui.button(crate::tr!("打开", "Open")).on_hover_text(crate::tr!("在岛上打开「{}」", "Open {} on the island"; self.navigation_page_name(page))).clicked();extra(self,ui);} else {enable=ui.button(crate::tr!("开启", "Enable")).clicked();}
+                    let label=if on{crate::tr!("打开", "Open")}else{crate::tr!("开启", "Enable")};
+                    let action=egui::Button::new(egui::RichText::new(label).color(crate::settings_theme::on_accent(ctx)))
+                        .min_size(egui::vec2(54.0,30.0)).fill(crate::settings_theme::accent(ctx));
+                    let response=ui.add(action);
+                    settings_navigation::focus_ring(ui,&response);
+                    if on {open=response.on_hover_text(crate::tr!("在岛上打开「{}」", "Open {} on the island"; self.navigation_page_name(page))).clicked();extra(self,ui);} else {enable=response.clicked();}
                     settings_state_chip(ui,on);
                 });
             });
@@ -1985,7 +2031,11 @@ impl App {
         ctx.show_viewport_immediate(id,egui::ViewportBuilder::default().with_title(crate::tr!("大白的岛-灵动胶囊设置", "大白的岛-灵动胶囊 Settings")).with_icon(theme::app_icon()).with_inner_size([690.0,560.0]).with_min_inner_size([600.0,450.0]).with_visible(false).with_active(false).with_window_level(egui::WindowLevel::Normal),|ctx,_|{
             let restored=opening && self.window_layout().restore(ctx);
             if !restored{self.window_layout().observe(ctx);}
-            let dark=self.settings.settings_theme.dark(crate::settings_theme::system_dark(ctx));
+            let system=crate::settings_theme::windows_colors(ctx);
+            #[cfg(all(windows,not(test)))]
+            crate::settings_window::caption_backdrop(ctx,opening,system.contrast.is_some());
+            let dark=system.contrast.map_or_else(||self.settings.settings_theme.dark(system.dark),
+                |c|egui::Rgba::from(c.surface).intensity()<egui::Rgba::from(c.text).intensity());
             let original_style=ctx.style();
             let mut style=(*original_style).clone();
             style.visuals=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
@@ -2019,7 +2069,8 @@ impl App {
                 self.settings_tab = SETTINGS_TAB_PLUGINS;
                 self.settings_plugin = None;
             }
-            egui::SidePanel::left("settings-sidebar").resizable(false).exact_width(180.0).frame(egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(29,29,32),Color32::from_rgb(237,239,243))).stroke(egui::Stroke::NONE).inner_margin(egui::Margin::symmetric(10,12))).show(ctx,|ui|{
+            let pane_width=(ctx.screen_rect().width()*0.23).clamp(150.0,224.0);
+            egui::SidePanel::left("settings-sidebar").resizable(false).exact_width(pane_width).frame(egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(29,29,32),Color32::from_rgb(237,239,243))).stroke(egui::Stroke::NONE).inner_margin(egui::Margin::symmetric(10,12))).show(ctx,|ui|{
                 crate::settings_theme::paint_sidebar(ui);
                 ui.add_space(2.0);
                 let groups = settings_groups();
@@ -2030,7 +2081,7 @@ impl App {
                 let plugin_rows=0;
                 // Space occupied by the group captions and the pinned About row.
                 let per=(ui.available_height()-106.0)/(builtin_rows+plugin_rows) as f32;
-                let row_h=(per-6.0).clamp(20.0,32.0);
+                let row_h=(per-6.0).clamp(20.0,36.0);
                 let row_gap=(per-3.0-row_h).clamp(0.0,3.0);
                 let (main, bottom) = groups.split_at(groups.len()-SETTINGS_BOTTOM_ROWS);
                 let (general, rest)=main.split_at(4);let (desk,features)=rest.split_at(2);
@@ -2082,7 +2133,7 @@ impl App {
                                         let icon = egui::include_image!("../assets/settings-icons/system/shelf.svg");
                                         let response = ui.push_id(("plugin-settings-sidebar", id), |ui| {
                                             settings_sidebar_row(
-                                                ui, name, icon, row_h, selected, false, Some(id),
+                                                ui, name, icon, row_h, selected, None, Some(id),
                                                 self.plugins.navigation_icon(id),
                                             ).on_hover_text(name)
                                         }).inner;
@@ -2104,8 +2155,10 @@ impl App {
                     self.settings_sidebar_builtin(ui, (name, start, end), row_h, row_gap);
                 }
             });
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(25,25,27),Color32::from_rgb(246,247,249))).inner_margin(egui::Margin::symmetric(22,16))).show(ctx,|ui|{
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Brush::Surface.get(ctx)).inner_margin(egui::Margin::symmetric(22,16))).show(ctx,|ui|{
                 settings_apply_style(ui);
+                if settings_navigation::toolbar(self,ui,opening) { return; }
+                ui.add_space(8.0);
                 #[cfg(feature="sdk-js")]
                 let plugin = plugin_pages.iter().find(|(id, _)| {
                     self.settings_tab == SETTINGS_TAB_PLUGIN_DETAIL && self.settings_plugin.as_ref() == Some(id)
@@ -2114,7 +2167,7 @@ impl App {
                 #[cfg(feature="sdk-js")]
                 let title = plugin.map_or(title, |(_, name)| name.as_str());
                 ui.horizontal(|ui|{
-                    let label = egui::RichText::new(title).size(18.0).strong()
+                    let label = egui::RichText::new(title).size(24.0).strong()
                         .color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41)));
                     #[cfg(feature="sdk-js")]
                     if let Some((id, _)) = plugin {
@@ -2415,7 +2468,7 @@ impl App {
                     }
                     SETTINGS_TAB_POSITION=>{
                         self.edge_settings(ui);
-                        if self.settings.dabai.auto_edge{self.avoidance.settings(ui,&mut self.settings);}
+                        self.avoidance.settings(ui,&mut self.settings);
                         settings_card(ui,|ui|{
                             let selected=self.displays.iter().find(|d|d.id==self.settings.display_id);
                             let label=if self.settings.display_id.is_empty(){crate::tr!("跟随主屏", "Primary Display")}else{selected.map_or(crate::tr!("所选屏幕未连接", "Display disconnected"),|d|d.label.as_str())};
@@ -2504,20 +2557,20 @@ impl App {
                             settings_card(ui,|ui|{
                                 // 喝水：开关一行，数量与间隔紧随其后。
                                 let old_remind=self.water.remind;
-                                setting_row(ui,crate::tr!("喝水提醒", "Hydration Alerts"),crate::tr!("确认或喝水后重新计时；达标后停止提醒", "Dismiss or log a drink to reset the timer. Alerts stop once you reach your goal."),&mut self.water.remind);
+                                let show_water=disclosure_switch(ui,"water",crate::tr!("喝水提醒", "Hydration Alerts"),crate::tr!("确认或喝水后重新计时；达标后停止提醒", "Dismiss or log a drink to reset the timer. Alerts stop once you reach your goal."),&mut self.water.remind);
                                 if self.water.remind!=old_remind{self.water.save();self.confirm_health_reminder(HealthReminder::Water);}
-                                ui.add_enabled_ui(self.water.remind,|ui|{
+                                if show_water { ui.add_enabled_ui(self.water.remind,|ui|{
                                     setting_number(ui,crate::tr!("提醒间隔", "Interval"),&mut self.settings.water_minutes,5,180,crate::tr!(" 分钟", " min"),1.0);
                                     setting_number(ui,crate::tr!("每次记录", "Serving Size"),&mut self.settings.serving_ml,50,1000," ml",25.0);
                                     if setting_number(ui,crate::tr!("每日目标", "Daily Goal"),&mut self.water.goal_ml,500,6000," ml",50.0){self.water.save();}
-                                });
+                                }); }
                                 ui.separator();
                                 let old_sit=self.settings.sit_remind;
-                                setting_row(ui,crate::tr!("久坐提醒", "Stand-up Alerts"),crate::tr!("确认提醒或点「起身了」后重新计时", "Dismiss the alert or select Stood Up to reset the timer"),&mut self.settings.sit_remind);
+                                let show_sit=disclosure_switch(ui,"sit",crate::tr!("久坐提醒", "Stand-up Alerts"),crate::tr!("确认提醒或点「起身了」后重新计时", "Dismiss the alert or select Stood Up to reset the timer"),&mut self.settings.sit_remind);
                                 if self.settings.sit_remind!=old_sit {self.confirm_health_reminder(HealthReminder::Sit);}
-                                ui.add_enabled_ui(self.settings.sit_remind,|ui|{
+                                if show_sit { ui.add_enabled_ui(self.settings.sit_remind,|ui|{
                                     setting_number(ui,crate::tr!("久坐时长", "Sitting Limit"),&mut self.settings.sit_minutes,15,180,crate::tr!(" 分钟", " min"),1.0);
-                                });
+                                }); }
                                 ui.separator();
                                 // 提醒时段与午休对喝水和久坐都生效。
                                 // 喝水和久坐提醒都关掉时，时段和午休不起作用，一起置灰。
@@ -2576,15 +2629,6 @@ impl App {
                         };
                         settings_label(ui,crate::tr!("提醒", "Alerts"));
                         settings_card(ui,|ui|{
-                            let was_hidden=!self.settings.notification_preview;
-                            let mut hidden=was_hidden;
-                            setting_row(ui,crate::tr!("消息内容隐身","Hide message content"),
-                                crate::tr!("开启只显示应用名。关闭后，新消息会显示发件人和正文摘要。","Show only the app name when on. Turn off to preview the sender and text of new messages."),&mut hidden);
-                            if hidden!=was_hidden{
-                                self.settings.notification_preview=!hidden;
-                                if hidden{self.desk.redact();self.desk.reveal_reply=false;}
-                            }
-                            ui.separator();
                             setting_row(ui,crate::tr!("提醒总开关", "Enable Alerts"),crate::tr!("关闭后饮水、专注、待办及聊天软件提醒都不显示", "Show alerts for hydration, focus, tasks, and chat apps"),&mut self.settings.notifications);
                             // 提醒方式由系统通知和提示音两个设置共同决定。
                             ui.separator();
@@ -2614,8 +2658,8 @@ impl App {
                         let mut open_connect=false;
                         settings_card(ui,|ui|{
                             ui.add_enabled_ui(master,|ui|{
-                                setting_row(ui,crate::tr!("微信", "WeChat"),crate::tr!("显示微信入口。收到系统通知或微信会话预览时显示正文。", "Show WeChat and use its notification or conversation preview."),&mut self.settings.wechat_notifications);
-                                if self.settings.wechat_notifications {
+                                let show_wechat=disclosure_switch(ui,"wechat",crate::tr!("微信", "WeChat"),crate::tr!("有新消息时显示微信图标，可点击打开微信。", "Show the WeChat icon for new messages. Click to open WeChat."),&mut self.settings.wechat_notifications);
+                                if show_wechat {
                                     use crate::model::{WechatWakeMethod,WechatWakeShortcut};
                                     ui.horizontal(|ui|{ui.add_space(22.0);ui.vertical(|ui|{
                                         setting_row(ui,crate::tr!("托盘一键唤起", "Open from the Tray"),crate::tr!("微信缩在托盘时，点提醒直接唤起微信", "Click an alert to open WeChat when it is in the system tray"),&mut self.settings.wechat_tray_open);
@@ -2642,7 +2686,7 @@ impl App {
                                         }
                                     });});
                                 }
-                                if master && !self.messenger_status(crate::app::Messenger::Wechat).is_empty(){settings_hint(ui,&self.messenger_status(crate::app::Messenger::Wechat));}
+                                if show_wechat && master && !self.messenger_status(crate::app::Messenger::Wechat).is_empty(){settings_hint(ui,&self.messenger_status(crate::app::Messenger::Wechat));}
                                 ui.separator();
                                 let qq=crate::message_source::Source::Client(crate::messenger::Messenger::Qq);
                                 let mut enabled=qq.enabled(&self.settings);

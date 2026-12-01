@@ -446,6 +446,16 @@ fn claude_disclaimer(ui:&mut egui::Ui){
     ui.label(egui::RichText::new(crate::tr!("免责声明", "Disclaimer")).size(12.0).strong());
     ui.add(egui::Label::new(egui::RichText::new(crate::tr!("大白的岛为非官方辅助工具，数据仅供参考，以 Claude 官方显示为准；本地读取不构成账号安全保证。", "大白的岛 is an independent tool. The official Claude usage display is authoritative. Reading local records does not guarantee account security.")).size(12.0).color(crate::settings_theme::color(ui.ctx(),Color32::from_gray(180),Color32::from_gray(75)))).wrap());
 }
+/// The animated panel origin can approach a half-pixel from either side.
+pub(crate) fn resident_logo_rect(center:egui::Pos2, size:f32, pixels_per_point:f32)->egui::Rect {
+    let pixels=(size*pixels_per_point).round().max(1.0);
+    let corner=|coordinate:f32| {
+        let physical=(f64::from(coordinate)*f64::from(pixels_per_point)*64.0).round()/64.0;
+        ((physical-f64::from(pixels)*0.5).round()/f64::from(pixels_per_point)) as f32
+    };
+    egui::Rect::from_min_size(egui::pos2(corner(center.x),corner(center.y)),egui::Vec2::splat(pixels/pixels_per_point))
+}
+
 impl App {
     fn quota_badge_skin(&self)->crate::model::Skin {
         use crate::model::Skin;
@@ -573,11 +583,7 @@ impl App {
     }
     pub(crate) fn draw_jimeng_pin(&self,c:&Card,x:f32,y:f32){
         let ctx=c.ui.ctx();
-        let scale=ctx.pixels_per_point();
-        let pixels=(18.0*c.s*scale).round().max(1.0);
-        let center=c.pos(x,y);
-        let origin=egui::pos2((center.x*scale-pixels/2.0).round()/scale,(center.y*scale-pixels/2.0).round()/scale);
-        let rect=egui::Rect::from_min_size(origin,egui::Vec2::splat(pixels/scale));
+        let rect=resident_logo_rect(c.pos(x,y),18.0*c.s,ctx.pixels_per_point());
         if let Some(texture)=jimeng_texture(ctx){
             c.painter.image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
         }
@@ -915,7 +921,6 @@ impl App {
         if self.quota.config.selected==id{self.quota.config.selected=self.quota.config.accounts.first().map(|a|a.id.clone()).unwrap_or_default();}
     }
     pub(crate) fn quota_settings(&mut self,ui:&mut egui::Ui){
-        self.jimeng_settings(ui);
         let before=self.quota.config.clone();
         // 「开启 AI 额度」并入页面管理的模块开关；「收起时显示常驻账号」在页面管理的岛上显示里。
         ui.horizontal_wrapped(|ui|{
@@ -927,6 +932,7 @@ impl App {
                 self.pending.push(Cmd::QuotaRefresh);
             }
         });ui.add_space(8.0);
+        self.jimeng_settings(ui);
         let accounts=self.quota.config.accounts.clone();let mut remove=None;let mut connect=None;let mut reorder=None;
         for mut a in accounts{
             let fill=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(35,35,38),Color32::WHITE);
@@ -1240,7 +1246,16 @@ impl App {
     }
     fn quota_file_form(&mut self,ui:&mut egui::Ui){
         let local=self.quota.provider==Provider::Claude;
-        ui.label(if local{crate::tr!("本地用量 JSON 文件", "Local usage JSON")}else{crate::tr!("登录 JSON 文件", "Login JSON")});ui.horizontal(|ui|{ui.add_sized([(ui.available_width()-70.0).max(100.0),28.0],egui::TextEdit::singleline(&mut self.quota.source).vertical_align(egui::Align::Center).hint_text(if local{crate::tr!("选择 Claude 本地用量记录", "Choose a local Claude usage file")}else{crate::tr!("选择该账号的登录文件", "Choose the account's login file")}));if ui.add_sized([62.0,28.0],egui::Button::new(crate::tr!("选择…", "Browse…"))).clicked(){self.pending.push(Cmd::QuotaChooseFile);}});
+        let hint=if local{crate::tr!("选择 Claude 本地用量记录", "Choose a local Claude usage file")}else{crate::tr!("选择该账号的登录文件", "Choose the account's login file")};
+        ui.label(if local{crate::tr!("本地用量 JSON 文件", "Local usage JSON")}else{crate::tr!("登录 JSON 文件", "Login JSON")});
+        ui.horizontal(|ui|{
+            let row_height=ui.spacing().interact_size.y;
+            let width=(ui.available_width()-62.0-ui.spacing().item_spacing.x).max(100.0);
+            ui.add_sized([width,row_height],egui::TextEdit::singleline(&mut self.quota.source).vertical_align(egui::Align::Center).hint_text(hint));
+            if ui.add_sized([62.0,row_height],egui::Button::new(crate::tr!("选择…", "Browse…"))).clicked(){
+                self.pending.push(Cmd::QuotaChooseFile);
+            }
+        });
         if self.quota.provider==Provider::Kiro{
             if ui.add_enabled(self.quota.kiro_connecting.is_none()&&!self.quota.source.trim().is_empty(),egui::Button::new(crate::tr!("验证并连接", "Verify and connect"))).clicked(){self.quota_start_kiro(self.quota.source.trim().into());}
         }else if ui.button(crate::tr!("添加账号", "Add account")).clicked(){match self.quota.config.add(self.quota.provider,self.quota.alias.clone(),self.quota.source.trim().into()){Ok(())=>{self.quota.alias.clear();self.quota.source.clear();self.quota.note=crate::tr!("账号已添加", "Account added").into();},Err(e)=>self.quota.note=e}}
@@ -1346,7 +1361,7 @@ mod tests {
         let mut restarted=State::restore(config,path.clone());assert_eq!(restarted.rows[&id].as_ref().unwrap().windows,snapshot.windows);restarted.receive(quota::Event{id:id.clone(),result:Err("等待新记录".into())});assert_eq!(restarted.rows[&id].as_ref().unwrap().windows,snapshot.windows);assert_eq!(restarted.rows[&id].as_ref().unwrap().at,at);std::fs::remove_file(path).unwrap();
     }
     #[test] fn compact_points_round_to_tenths_without_touching_details(){
-        for (n,expected) in [(0.0,"0.0"),(9.24,"9.2"),(999.96,"1.0k"),(1053.0,"1.1k"),(3331.61,"3.3k"),(1_000_000.0,"1.0M")]{
+        for (n,expected) in [(-0.0,"0"),(0.04,"0"),(9.24,"9.2"),(994.0,"994"),(994.01,"994"),(994.5,"994.5"),(999.96,"1k"),(1000.0,"1k"),(1053.0,"1.1k"),(3331.61,"3.3k"),(1_000_000.0,"1M")]{
             assert_eq!(resident_points(n),expected);
         }
         assert_eq!(crate::jimeng::amount(3331.61),"3,331.61");
@@ -1519,9 +1534,12 @@ pub(crate) const SIDE_QUOTA_RING_H:f32=30.0;
 
 fn resident_points(value:f64)->String{
     if !value.is_finite() || value<0.0{return "—".into();}
-    let mut n=value;
+    let mut n=value.abs();
     for unit in ["","k","M","B","T"] {
-        if n<999.95 || unit=="T"{return format!("{n:.1}{unit}");}
+        if n<999.95 || unit=="T"{
+            let rounded=format!("{n:.1}");
+            return format!("{}{unit}",rounded.strip_suffix(".0").unwrap_or(&rounded));
+        }
         n/=1000.0;
     }
     unreachable!()

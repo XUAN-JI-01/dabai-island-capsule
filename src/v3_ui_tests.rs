@@ -1,0 +1,132 @@
+#[test]
+fn capsule_desk_v3_face_opens_home_and_launches_the_selected_app() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.preview_textures=Some(Default::default());
+    h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.settings.pet=true;
+    h.app.settings.dabai.home_enabled=true;
+    h.app.settings.dabai.auto_edge=false;
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    for _ in 0..90 { h.frame(vec![]); }
+    let pet_x=h.region.center().x+h.app.resident.position(crate::bar_layout::PET);
+    h.hover(egui::pos2(pet_x,h.region.center().y),1.4);
+    assert!(h.app.open);
+    assert_eq!(h.app.desk.view,View::Home);
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    h.app.forced_open_until=h.t+6.0;
+    capture(&mut h,&mut raster,"v3-home.png");
+    h.click_text("计算器");
+    assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Open(path) if path.ends_with("calc.exe"))));
+    h.app.choose_tab(&crate::dabai::Tab::Controls);
+    h.app.dabai.controls=crate::control_page::State::preview(true,false,64,true);
+    capture(&mut h,&mut raster,"v3-controls.png");
+    for label in ["音量","亮度","WLAN","蓝牙","Clash Verge"] {
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(label))),"missing {label}");
+    }
+}
+
+#[test]
+fn capsule_desk_v3_jimeng_collapses_to_a_stable_device_pixel() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for scale in [1.0,1.25,1.5,2.0] {
+        let mut h=H::new();
+        h.ctx.set_pixels_per_point(scale);
+        h.app.settings.dabai.jimeng_enabled=true;
+        h.app.settings.dabai.jimeng_pinned=true;
+        h.app.dabai.jimeng.last=Some(std::time::Instant::now());
+        h.app.dabai.jimeng.balance=Some(1053.0);
+        h.app.settings.dabai.auto_edge=false;
+        for _ in 0..75 { h.frame(vec![]); }
+        let logo=crate::quota_ui::jimeng_texture(&h.ctx).unwrap().id();
+        let pixel=|h:&H|h.shapes.iter().find_map(|s|match &s.shape {
+            egui::Shape::Mesh(m) if m.texture_id==logo=>Some((m.calc_bounds().left()*scale).round() as i32),
+            _=>None,
+        });
+        let initial=pixel(&h).expect("resident icon");
+        h.app.choose_tab(&crate::dabai::Tab::Home);
+        h.app.open=true;
+        h.app.forced_open_until=h.t+1.;
+        for _ in 0..48 { h.frame(vec![]); }
+        assert!(pixel(&h).is_none(),"resident icon should be hidden in Home");
+        h.app.forced_open_until=0.;
+        let mut samples=0;
+        for _ in 0..120 {
+            h.frame(vec![]);
+            if let Some(left)=pixel(&h) {
+                samples+=1;
+                assert_eq!(left,initial,"icon shifted at scale {scale} after collapse");
+            }
+        }
+        assert!(samples>20);
+        let tie=(210.5+(18_f32*scale).round()/2.)/scale;
+        let left=|x|crate::quota_ui::resident_logo_rect(egui::pos2(x,15.),18.,scale).left();
+        assert_eq!(left(tie-0.0001),left(tie+0.0001),"half-pixel tie at {scale}");
+    }
+}
+
+#[test]
+fn capsule_desk_v3_avoidance_works_independently_of_idle_hiding() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.dabai.auto_edge=false;
+    h.app.settings.browser_minimal=true;
+    h.app.settings.island_lyrics=true;
+    h.browser_at_top=Some(true);
+    for _ in 0..80 {h.frame(vec![]);}
+    assert!(h.app.effective_minimal());
+    h.browser_at_top=Some(false);
+    for _ in 0..80 {h.frame(vec![]);}
+    assert!(!h.app.effective_minimal());
+    assert!(crate::avoidance::same_app(r"\\?\D:\Apps\Editor.exe","d:/apps/EDITOR.EXE"));
+    assert!(crate::avoidance::same_app(r"\\?\UNC\server\apps\Editor.exe",r"\\server\apps\EDITOR.EXE"));
+    assert!(!crate::avoidance::same_app(r"C:\Editor.exe",r"D:\Editor.exe"));
+}
+
+
+#[test]
+fn capsule_desk_v3_expression_gallery_reflows_its_actual_artwork() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let mut counts=Vec::new();
+    for width in [320.,640.,960.] {
+        let draw=|h:&mut H|h.ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,1000.))),
+            ..Default::default()
+        },|ctx|{egui::CentralPanel::default().show(ctx,|ui|h.app.expression_gallery(ui));});
+        let _=draw(&mut h);
+        let output=draw(&mut h);
+        let art:Vec<_>=output.shapes.iter().filter_map(|s|match &s.shape{
+            egui::Shape::Mesh(m) if m.texture_id!=egui::TextureId::Managed(0)=>Some(m.calc_bounds()),
+            egui::Shape::Rect(r) if r.brush.is_some()=>Some(r.rect),
+            _=>None
+        }).filter(|r|r.width()>30.&&(r.aspect_ratio()-67./40.).abs()<0.10).collect();
+        assert_eq!(art.len(),30,"faces at width {width}");
+        let row:Vec<_>=art.iter().filter(|r|(r.center().y-art[0].center().y).abs()<2.).collect();
+        assert!((width-row.last().unwrap().right()-row[0].left()).abs()<6.,"unequal outside margins at {width}");
+        assert!(art.iter().all(|r|r.left()>0.&&r.right()<width));
+        counts.push(row.len());
+    }
+    assert!(counts.windows(2).all(|w|w[1]>w[0]),"rendered columns {counts:?}");
+}
+
+#[test]
+fn capsule_desk_v3_resident_credit_labels_show_only_significant_tenths() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.dabai.auto_edge=false;
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.settings.dabai.jimeng_enabled=true;
+    h.app.settings.dabai.jimeng_pinned=true;
+    h.app.dabai.jimeng.last=Some(std::time::Instant::now());
+    h.preview_textures=Some(Default::default());
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    for (points,expected,shot) in [(994.0,"994","v3-points.png"),(994.5,"994.5",""),(1000.0,"1k",""),(3331.61,"3.3k","")] {
+        h.app.dabai.jimeng.balance=Some(points);
+        capture_at(&mut h,&mut raster,shot,None);
+        let labels=h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect::<Vec<_>>();
+        assert!(labels.contains(&expected),"{points} did not paint {expected}");
+        assert!(!labels.contains(&"994.0") && !labels.contains(&"1.0k"));
+    }
+}

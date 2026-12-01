@@ -45,7 +45,7 @@ struct Shell {
     #[cfg(windows)]
     horizontal_width: f32,
     /// 上次定位时的目标屏幕、水平位置与 OLED 像素偏移；变化后立即重新定位，不等下一次轮询。
-    placement_key: (String, i32, daozai::model::Dock, bool, (i32, i32)),
+    placement_key: (String, i32, daozai::model::Dock, bool, (i32, i32), (i32,i32)),
     /// OLED 像素偏移当前实际使用的位移；展开、拖拽、隐藏时保持不变。
     #[cfg(windows)]
     oled_shift: (i32, i32),
@@ -369,7 +369,7 @@ impl Shell {
             placement_scale: 0.0,
             #[cfg(windows)] placed_bounds:None,
             #[cfg(windows)] horizontal_width:app::WIN_W,
-            placement_key: (String::new(), 0, daozai::model::Dock::Top, true, (0, 0)),
+            placement_key: (String::new(), 0, daozai::model::Dock::Top, true, (0, 0), (0, 0)),
             #[cfg(windows)]
             oled_shift: (0, 0),
             win_x: 0.0,
@@ -491,7 +491,7 @@ impl Shell {
         let desktop_cursor=desktop_cursor();
         let cursor=desktop_cursor.map(|(x,y)|Pos2::new(x as f32/ppp-origin.x,y as f32/ppp-origin.y));
         #[cfg(windows)]
-        let cursor=cursor.filter(|_|!self.native.as_ref().is_some_and(|w|w.holding_through_strip()));
+        let cursor=cursor.filter(|_|self.app.tracking_position_pointer() || !self.native.as_ref().is_some_and(|w|w.holding_through_strip()));
         // 所在屏幕换算到窗口逻辑坐标，供通知详情等浮层避开屏幕边缘。
         #[cfg(windows)]
         let screen=self.placed_bounds.map(|b|{
@@ -518,7 +518,7 @@ impl Shell {
             cursor,
             desktop_cursor,
             primary_down:{
-                #[cfg(windows)] {self.app.dragging_position().then(||unsafe {
+                #[cfg(windows)] {self.app.tracking_position_pointer().then(||unsafe {
                     use windows::Win32::UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON},WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON}};
                     let key=if GetSystemMetrics(SM_SWAPBUTTON)!=0 {VK_RBUTTON}else{VK_LBUTTON};
                     GetAsyncKeyState(key.0 as i32)<0
@@ -669,7 +669,10 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         if self.native.as_ref().is_some_and(|w|w.take_display_change()) {self.placement_at=PollClock::default();}
         #[cfg(windows)]
-        let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift);
+        let drag_offset=self.app.drag_window_offset();
+        #[cfg(windows)]
+        let placement_key=(self.app.settings.display_id.clone(),(offset*10000.0).round() as i32,self.app.settings.dock,self.app.settings.avoids_top_bar(),shift,
+            ((drag_offset.x*64.0).round() as i32,(drag_offset.y*64.0).round() as i32));
         #[cfg(windows)]
         let refresh=self.placement_at.ready(Duration::from_secs(1));
         #[cfg(windows)]
@@ -691,7 +694,7 @@ impl eframe::App for Shell {
             let moving_display=self.placed && (self.app.dragging_position() || self.placement_key.0!=placement_key.0);
             self.placement_key=placement_key;
             let scale=display.filter(|_|moving_display).map_or(self.placement_scale,|d|d.scale(self.app.settings.island_scale()*ctx.zoom_factor()));
-            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.settings.dock,shift,self.horizontal_width))) {
+            if bounds.is_some_and(|b|self.native.as_mut().is_some_and(|w|w.place_on_display(scale,b,offset,self.app.settings.dock,shift,drag_offset,self.horizontal_width))) {
                 self.placed_bounds=bounds;
                 if !self.placed {
                     diagnostics::startup("目标屏幕物理坐标定位完成，已请求显示");
@@ -987,7 +990,7 @@ impl eframe::App for Shell {
             if shift!=self.oled_shift {
                 self.oled_shift=shift;
                 let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
-                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width))) {
+                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.app.drag_window_offset(),self.horizontal_width))) {
                     self.placement_key.4=shift;
                 }
                 ctx.request_repaint();

@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "2.1.1"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 description = "大白的岛-灵动胶囊 · Windows 桌面助手"
@@ -140,6 +140,7 @@ windows = { version = "0.58", features = [
   "Win32_Devices_Bluetooth",
   "Devices_Bluetooth", "Devices_Enumeration", "Devices_Bluetooth_GenericAttributeProfile",
   "Devices_Bluetooth_Advertisement", "implement",
+  "Devices_Radios", "Win32_Devices_Display", "Win32_System_Wmi", "Win32_System_Rpc",
 ] }
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_EventLog", "Win32_System_ProcessStatus"] }
 # v0.5.5 邮件：IMAP 走系统 TLS，凭据进 Windows 凭据管理器。

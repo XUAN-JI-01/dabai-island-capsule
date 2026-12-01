@@ -7,6 +7,7 @@ use std::time::Duration;
 #[serde(default)]
 pub(crate) struct Preferences {
     pub payroll:crate::payroll::Preferences,
+    pub home_apps:Vec<crate::island_home::Shortcut>, pub home_enabled:bool, pub controls_enabled:bool,
     pub check_releases:bool,
     pub message_sources:Vec<String>,pub inbox_qq:Option<bool>,pub inbox_mail:bool,
     pub workbuddy:bool,pub kimi:bool,pub doubao:bool,pub jimeng_enabled:bool,pub jimeng_cli:String,
@@ -21,7 +22,7 @@ pub(crate) struct Preferences {
     pub popup_wait:bool, pub popup_done:bool,pub reply_popup:bool, pub agent_sound:bool, pub island_approval:bool,
 }
 impl Default for Preferences {
-    fn default()->Self {Self{payroll:Default::default(),check_releases:false,message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
+    fn default()->Self {Self{home_apps:crate::island_home::defaults(),home_enabled:true,controls_enabled:true,payroll:Default::default(),check_releases:false,message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
         keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new(),
         jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,
@@ -38,6 +39,8 @@ impl Preferences {
 }
 #[derive(Default)]
 pub(crate) struct Runtime {
+    pub home:crate::island_home::State,
+    pub controls:crate::control_page::State,
     pub privacy:crate::privacy_activity::Watch,
     pub foreground:Option<Tab>, pub last_tab:Option<Tab>,
     pub jimeng:crate::jimeng::State,
@@ -46,10 +49,10 @@ pub(crate) struct Runtime {
     pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub taps:usize, pub pet_gesture_until:f64,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) enum Tab { Agent, Messages, Clipboard, Page(usize) }
+pub(crate) enum Tab { Home, Controls, Agent, Messages, Clipboard, Page(usize) }
 impl App {
     pub(crate) fn tab_key(&self,tab:&Tab)->String {
-        match tab {Tab::Agent=>"agent".into(),Tab::Messages=>"messages".into(),Tab::Clipboard=>"clipboard".into(),
+        match tab {Tab::Home=>"home".into(),Tab::Controls=>"controls".into(),Tab::Agent=>"agent".into(),Tab::Messages=>"messages".into(),Tab::Clipboard=>"clipboard".into(),
             Tab::Page(i)=>{
                 #[cfg(feature="sdk-js")]
                 if let Some((id,_))=i.checked_sub(crate::app::PAGE_NAMES.len()).and_then(|n|self.status_pages.get(n)){return format!("plugin:{id}");}
@@ -58,8 +61,10 @@ impl App {
     }
     pub(crate) fn toolbar(&self,all:bool)->Vec<Tab> {
         let mut tabs=Vec::new();
+        if all||self.settings.dabai.home_enabled{tabs.push(Tab::Home);}
         if all||self.settings.dabai.agent{tabs.push(Tab::Agent);}
         tabs.push(Tab::Messages);
+        if all||self.settings.dabai.controls_enabled{tabs.push(Tab::Controls);}
         let order=self.settings.page_order;
         let visible:Vec<usize>=self.navigation_pages().collect();
         if all {
@@ -73,12 +78,13 @@ impl App {
         tabs.sort_by_key(|tab|self.settings.dabai.toolbar.iter().position(|k|k==&self.tab_key(tab)).unwrap_or(usize::MAX));
         tabs
     }
-    pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{Tab::Agent=>"AI Agent",Tab::Messages=>"消息",Tab::Clipboard=>"剪贴板",Tab::Page(i)=>self.navigation_page_name(*i)}}
+    pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{Tab::Home=>"主页",Tab::Controls=>"系统控制",Tab::Agent=>"AI Agent",Tab::Messages=>"消息",Tab::Clipboard=>"剪贴板",Tab::Page(i)=>self.navigation_page_name(*i)}}
     pub(crate) fn choose_tab(&mut self,tab:&Tab) {
         self.dabai.last_tab=Some(tab.clone());self.desk.reply_selected=None;self.desk.reveal_reply=false;
         self.desk.overflow=false;self.desk.setup=false;self.desk.selected=None;self.desk.message_focus=None;self.desk.feedback.clear();
         self.dabai.peek=None;
-        match tab {Tab::Agent=>self.desk.view=View::Agent,Tab::Messages=>self.desk.view=View::Messages,Tab::Clipboard=>{self.show_page(3);self.shelf_tab=1;},
+        self.dabai.home.editing=false;
+        match tab {Tab::Home=>self.desk.view=View::Home, Tab::Controls=>self.desk.view=View::Controls,Tab::Agent=>self.desk.view=View::Agent,Tab::Messages=>self.desk.view=View::Messages,Tab::Clipboard=>{self.show_page(3);self.shelf_tab=1;},
             Tab::Page(i)=>{self.show_page(*i);if *i==3{self.shelf_tab=0;}}}
     }
     pub(crate) fn foreground_tab(executable:&str,title:&str)->Option<Tab> {
@@ -126,7 +132,7 @@ impl App {
             let mut y=(pos.y-panel.center().y)/scale+total/2.0;
             if y<0.0{return None;}
             let item=items.into_iter().find(|i|{let h=i.height(self.settings.clock_seconds);if y<h{true}else{y-=h;false}})?;
-            match item{SideItem::Clock|SideItem::Focus=>plain(Tab::Page(1)),SideItem::Date(_)=>plain(Tab::Page(7)),
+            match item{SideItem::Pet if self.settings.dabai.home_enabled=>plain(Tab::Home),SideItem::Clock|SideItem::Focus=>plain(Tab::Page(1)),SideItem::Date(_)=>plain(Tab::Page(7)),
                 SideItem::Weather=>plain(Tab::Page(8)),SideItem::Wireless=>plain(Tab::Page(10)),SideItem::Music=>plain(Tab::Page(0)),
                 SideItem::Performance(_)|SideItem::Battery=>plain(Tab::Page(9)),SideItem::Bell=>plain(Tab::Messages),
                 SideItem::Pay=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),SideItem::Quota(i,_)=>account(i),SideItem::Jimeng=>Some(quota("@jimeng".into())),SideItem::AgentTitle=>plain(Tab::Agent),#[allow(unreachable_patterns)] _=>None}
@@ -135,7 +141,7 @@ impl App {
             let slot=layout.x.iter().enumerate().filter_map(|(i,v)|v.map(|cx|(i,(x-cx).abs())))
                 .filter(|(i,dx)|*dx<=layout.widths[*i]/2.0+2.0).min_by(|a,b|a.1.total_cmp(&b.1))?.0;
             match slot{bar::CLOCK|bar::FOCUS=>plain(Tab::Page(1)),bar::MUSIC=>plain(Tab::Page(0)),bar::WEATHER=>plain(Tab::Page(8)),
-                bar::PAYROLL=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),bar::PET|bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
+                bar::PAYROLL=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),bar::PET if self.settings.dabai.home_enabled=>plain(Tab::Home),bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
                 _=>{let n=layout.quota_slots().position(|s|s==slot)?;let ids=self.quota_bar_indices();
                     if n==ids.len()&&self.jimeng_on_bar(){Some(quota("@jimeng".into()))}else{ids.get(n).and_then(|&i|account(i))}}}
         };
@@ -151,7 +157,7 @@ impl App {
             let hold=self.forced_open_until;self.choose_tab(&target);self.forced_open_until=hold;return;
         }
         #[cfg(all(windows,not(test)))] self.refresh_front_app();
-        let available=|tab:&Tab| match tab {Tab::Agent=>self.settings.dabai.agent,Tab::Page(i)=>self.module_on(*i),Tab::Clipboard=>self.settings.clipboard_history,Tab::Messages=>true};
+        let available=|tab:&Tab| match tab {Tab::Home=>self.settings.dabai.home_enabled,Tab::Controls=>self.settings.dabai.controls_enabled,Tab::Agent=>self.settings.dabai.agent,Tab::Page(i)=>self.module_on(*i),Tab::Clipboard=>self.settings.clipboard_history,Tab::Messages=>true};
         let active_agent=self.desk.sessions.iter().any(|s|self.settings.dabai.enabled(s.event.agent)&&matches!(s.event.stage,Stage::Running|Stage::Waiting|Stage::Approval));
         let choice=self.dabai.foreground.as_ref().filter(|t|available(t)).cloned()
             .or_else(||self.dabai.last_tab.as_ref().filter(|t|available(t)).cloned())
@@ -168,7 +174,7 @@ impl App {
         if !p.auto_edge||hold {self.dabai.hidden=false;self.dabai.last_touch=Some(t);return;}
         if inside && !self.dabai.hidden { self.dabai.last_touch = Some(t); return; }
         let last=*self.dabai.last_touch.get_or_insert(t);
-        let delay=if self.browser_at_top&&self.settings.browser_minimal{0.0}else{f64::from(p.edge_delay.clamp(5,600))};
+        let delay=f64::from(p.edge_delay.clamp(5,600));
         let remaining=last+delay-t;
         if remaining<=0.0 {self.dabai.hidden=true;}else{ctx.request_repaint_after(Duration::from_secs_f64(remaining));}
     }

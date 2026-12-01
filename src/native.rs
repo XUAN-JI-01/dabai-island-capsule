@@ -758,7 +758,7 @@ impl Window {
     /// 使用目标屏幕的物理坐标定位，并在缩放、岛体大小、水平位置或屏幕连接变化后重新校正。
     /// `scale` 是主窗口的实际像素比（系统 DPI × 岛体大小），画布按它同步调整物理尺寸。
     /// `shift` 是 OLED 像素偏移的位移（物理像素），按当前停靠画面的屏幕余量收窄后叠加。
-    pub fn place_on_display(&mut self, scale:f32, bounds:crate::display_layout::Bounds, offset:f32, dock:crate::model::Dock, shift:(i32,i32), horizontal_width:f32)->bool {
+    pub fn place_on_display(&mut self, scale:f32, bounds:crate::display_layout::Bounds, offset:f32, dock:crate::model::Dock, shift:(i32,i32), drag:eframe::egui::Vec2, horizontal_width:f32)->bool {
         unsafe {
             let horizontal_width=horizontal_width.max(crate::app::WIN_W);
             // 顶部：水平居中 + 水平偏移；左右：贴边 + 竖直偏移，画布换成竖向的大小。
@@ -773,6 +773,9 @@ impl Window {
             let (back,forth)=crate::display_layout::shift_slack(bounds,scale,half,offset,dock);
             let (dx,dy)=(shift.0.clamp(-back,forth),shift.1.clamp(-back,forth));
             let (x,y)=if dock.is_side() {(x,y+dy)} else {(x+dx,y)};
+            // Use the target monitor's scale, including when crossing a mixed-DPI seam.
+            // Canvas and native crop keep the same origin relative to the island contents.
+            let (x,y)=(x+(drag.x*scale).round() as i32,y+(drag.y*scale).round() as i32);
             let (canvas_w,canvas_h)=if dock.is_side() {(crate::side_dock::SIDE_W,crate::side_dock::SIDE_H)}
                 else {(horizontal_width+crate::app::CANVAS_W-crate::app::WIN_W,crate::app::WIN_H)};
             let (w,h)=((canvas_w*scale).round() as i32,(canvas_h*scale).round() as i32);
@@ -1055,7 +1058,7 @@ impl Window {
                 }
                 rect
             });
-            self.browser_state=(bounds.and_then(|r|crate::system::browser_at_top(r,settings)),PollClock::now());
+            self.browser_state=(crate::system::browser_at_top(bounds.unwrap_or_default(),settings),PollClock::now());
         }
         self.browser_state.0
     }
@@ -1266,6 +1269,40 @@ impl Drop for Window {
 mod tests {
     use super::*;
     static NATIVE_STATE_LOCK:Mutex<()>=Mutex::new(());
+
+    #[test]
+    fn liquid_drag_moves_the_real_hwnd_and_preserves_cropped_canvas_coordinates() { unsafe {
+        use crate::{display_layout::Bounds,model::Dock};
+        use eframe::egui::{vec2,Vec2};
+        let _guard=NATIVE_STATE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,windows::core::w!("STATIC"),None,
+            WS_POPUP,-3000,-500,32,32,None,None,None,None).unwrap();
+        let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,
+            region:(0,0,0,0),expanded:false,hook:Default::default(),page_wheel_hook:None,
+            browser_state:(None,PollClock::default()),drag_capture:Default::default(),glass:None,backdrop:None,
+            blur:false,blur_unavailable:true,opaque_surface:false,outline:Default::default()};
+        let bounds=Bounds{left:-1900,top:-215,right:20,bottom:865};
+        for scale in [1.0,1.5] {for dock in Dock::ALL {
+            let crop=RECT{left:13,top:7,right:224,bottom:83};
+            native.crop.applied=Some(crop);
+            native.crop.managed_surface=true;
+            assert!(native.place_on_display(scale,bounds,0.16,dock,(0,0),Vec2::ZERO,crate::app::WIN_W));
+            let before=native.canvas_rect().unwrap();
+            let delta=vec2(143.5,-76.0);
+            assert!(native.place_on_display(scale,bounds,0.16,dock,(0,0),delta,crate::app::WIN_W));
+            let after=native.canvas_rect().unwrap();
+            let mut physical=RECT::default();
+            GetWindowRect(hwnd,&mut physical).unwrap();
+            assert_eq!(after.left-before.left,(delta.x*scale).round() as i32);
+            assert_eq!(after.top-before.top,(delta.y*scale).round() as i32);
+            assert_eq!((physical.left-after.left,physical.top-after.top),(crop.left,crop.top));
+            assert_eq!((physical.right-physical.left,physical.bottom-physical.top),(211,76));
+            assert!(native.place_on_display(scale,bounds,0.16,dock,(0,0),Vec2::ZERO,crate::app::WIN_W));
+            assert_eq!(before,native.canvas_rect().unwrap());
+        }}
+        drop(native);
+        let _=DestroyWindow(hwnd);
+    }}
 
     #[test]
     fn collapsed_pill_wakes_at_the_docked_edge_outside_the_native_outline() {

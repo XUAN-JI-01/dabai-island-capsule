@@ -86,7 +86,7 @@ fn wechat_wake_settings_switch_modes_and_validate_the_shortcut() {
     let toggle_tray = |h: &mut H| {
         let title = text_position(h, "托盘一键唤起").expect("原托盘开关应当保留");
         let pos = h.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect) if rect.rect.size() == egui::vec2(34.0, 20.0)
+            egui::Shape::Rect(rect) if rect.rect.size() == egui::vec2(crate::extras::SETTINGS_SWITCH_W, 20.0)
                 && (rect.rect.center().y - title.y).abs() < 15.0 => Some(rect.rect.center()),
             _ => None,
         }).expect("托盘开关应与标题在同一行");
@@ -94,6 +94,14 @@ fn wechat_wake_settings_switch_modes_and_validate_the_shortcut() {
     };
 
     for _ in 0..3 { draw(&mut h, vec![]); }
+    assert!(text_position(&h,"托盘一键唤起").is_none());
+    let row=text_position(&h,"微信").expect("微信来源应始终可见");
+    let arrow=h.shapes.iter().find_map(|item|match &item.shape{
+        egui::Shape::Text(t) if matches!(t.galley.text(),"\u{e76c}"|"›")
+            && (t.visual_bounding_rect().center().y-row.y).abs()<22.0 =>Some(t.visual_bounding_rect().center()),
+        _=>None,
+    }).expect("微信子设置应提供可点击的展开箭头");
+    click_at(&mut h,arrow);
     assert!(!h.app.settings.wechat_tray_open);
     assert_eq!(h.app.settings.wechat_wake_method, WechatWakeMethod::Tray);
     assert!(text_position(&h, "系统托盘").is_none());

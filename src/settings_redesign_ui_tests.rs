@@ -1,6 +1,76 @@
 use super::*;
 
 #[test]
+fn fluent_settings_keyboard_navigation_and_rendered_themes() {
+    use crate::settings_theme::{windows_colors, ContrastColors, SettingsTheme};
+    use crate::preview_raster::Raster;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    for (mode, width, height) in [("dark", 900, 700), ("light", 600, 450), ("contrast", 760, 600)] {
+        let mut h = H::new();
+        let size = egui::vec2(width as f32, height as f32);
+        let mut raster = Raster::new(width, height);
+        let mut colors = windows_colors(&h.ctx);
+        if mode == "contrast" {
+            colors.contrast = Some(ContrastColors {
+                surface: egui::Color32::from_rgb(28, 30, 49),
+                text: egui::Color32::from_rgb(250, 246, 211),
+                highlight: egui::Color32::from_rgb(240, 192, 106),
+                on_highlight: egui::Color32::BLACK,
+            });
+        }
+        h.app.settings.settings_theme = if mode == "light" { SettingsTheme::Light } else { SettingsTheme::Dark };
+        h.app.settings_tab = 2;
+        h.app.open_settings();
+        h.ctx.set_embed_viewports(false);
+        let mut draw = |h: &mut H, events: Vec<egui::Event>, modifiers: egui::Modifiers, file: Option<&str>| {
+            let capture = std::sync::Arc::new(Mutex::new(None));
+            let child = capture.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                let id = viewport.ids.this;
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("dabai-personalization"), (std::time::Instant::now(), colors)));
+                let raw = egui::RawInput {
+                    viewport_id: id, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    viewports: std::iter::once((id, egui::ViewportInfo { native_pixels_per_point: Some(1.0), ..Default::default() })).collect(),
+                    events: events.clone(), modifiers, focused: true, ..Default::default()
+                };
+                *child.lock().unwrap() = Some(ctx.run(raw, |ctx| (viewport.viewport_ui_cb)(ctx)));
+            });
+            let outer = h.ctx.run(Default::default(), |ctx| h.app.settings_ui(ctx, false));
+            raster.update_textures(&outer.textures_delta);
+            let out = capture.lock().unwrap().take().unwrap();
+            raster.update_textures(&out.textures_delta);
+            if let (Some(file), Some(dir)) = (file, std::env::var_os("CAPSULE_DESK_SHOTS")) {
+                let atlas = h.ctx.fonts(|f| f.image());
+                raster.update_textures(&egui::TexturesDelta { set: vec![(egui::TextureId::Managed(0), egui::epaint::ImageDelta::full(atlas, egui::TextureOptions::LINEAR))], free: vec![] });
+                raster.buf.fill([0.; 4]);
+                raster.draw(&h.ctx.tessellate(out.shapes.clone(), 1.0), 1.0);
+                let mut pixels = Vec::new();
+                raster.to_rgba8(&mut pixels);
+                image::save_buffer(std::path::Path::new(&dir).join(file), &pixels, width as u32, height as u32, image::ColorType::Rgba8).unwrap();
+            }
+            out
+        };
+        let none = egui::Modifiers::NONE;
+        for _ in 0..3 { draw(&mut h, vec![], none, None); }
+        let out = draw(&mut h, vec![], none, Some(&format!("v30-settings-{mode}.png")));
+        let visible = |out: &egui::FullOutput, label: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains_rect(t.visual_bounding_rect())));
+        assert!(visible(&out, crate::tr!("查找设置", "Find a setting")));
+        #[cfg(windows)]
+        assert!(visible(&out, "\u{e721}"), "The search field should use the installed Segoe symbol");
+        let ctrl = egui::Modifiers::CTRL;
+        draw(&mut h, vec![key(egui::Key::F, ctrl)], ctrl, None);
+        let results = draw(&mut h, vec![egui::Event::Text("即梦".into())], none, (mode=="dark").then_some("v30-settings-search.png"));
+        assert!(visible(&results, crate::tr!("搜索结果", "Search results")));
+        draw(&mut h, vec![key(egui::Key::Enter, none)], none, None);
+        assert_eq!(h.app.settings_tab, 11);
+        let alt = egui::Modifiers::ALT;
+        draw(&mut h, vec![key(egui::Key::ArrowLeft, alt)], alt, None);
+        assert_eq!(h.app.settings_tab, 2);
+    }
+}
+
+#[test]
 fn interface_language_switches_and_survives_restart() {
     use crate::locale::Language;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,8 +201,8 @@ fn merged_mail_switch_keeps_last_page_behavior(){
 fn settings_old_tab_numbers_open_merged_pages(){
     use crate::extras::settings_tab_group_for_tests as group;
     assert_eq!(group(2),"专注与健康");assert_eq!(group(3),"专注与健康");
-    assert_eq!(group(4),"待办与置物");assert_eq!(group(5),"待办与置物");
-    assert_eq!(group(6),"消息提醒");assert_eq!(group(7),"邮箱");assert_eq!(group(8),"日程");
+    assert_eq!(group(4),"待办与中转站");assert_eq!(group(5),"待办与中转站");
+    assert_eq!(group(6),"消息提醒");assert_eq!(group(7),"消息提醒");assert_eq!(group(8),"日程");
     assert_eq!(group(0),"通用");assert_eq!(group(13),"外观");assert_eq!(group(14),"位置");
     assert_eq!(group(10),"页面管理");assert_eq!(group(9),"关于");
 }

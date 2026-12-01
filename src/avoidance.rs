@@ -6,7 +6,18 @@ use std::sync::mpsc::{self,Receiver};
 #[derive(Clone,Debug)]
 pub(crate) struct Candidate {pub path:String,pub name:String,pub title:String,pub browser:bool}
 
-pub(crate) fn same_app(a:&str,b:&str)->bool {a.replace('/',"\\").to_lowercase()==b.replace('/',"\\").to_lowercase()}
+pub(crate) fn same_app(a:&str,b:&str)->bool {
+    fn normalized(path:&str)->String {
+        let path=path.trim_matches('"').replace('/',"\\").to_lowercase();
+        let ordinary=path.strip_prefix(r"\\?\").or_else(||path.strip_prefix(r"\??\"));
+        match ordinary {
+            Some(path) if path.starts_with(r"unc\")=>format!(r"\\{}",&path[4..]),
+            Some(path)=>path.to_owned(),
+            None=>path,
+        }
+    }
+    normalized(a)==normalized(b)
+}
 pub(crate) fn contains_app(apps:&[(String,String)],path:&str)->bool {apps.iter().any(|(p,_)|same_app(p,path))}
 
 #[derive(Default)]
@@ -41,12 +52,12 @@ impl Picker {
         }
     }
     pub(crate) fn settings(&mut self,ui:&mut egui::Ui,settings:&mut Settings) {
-        settings_label(ui,crate::tr!("前台应用遮挡时立即贴边", "Dock immediately when overlapped"));
+        settings_label(ui,crate::tr!("前台应用避让", "Foreground apps"));
         settings_card(ui,|ui|{
-            setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("下列应用遮住岛时，岛会收成细线", "Shrink to a thin line when an app listed below covers the island"),&mut settings.browser_minimal);
+            setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("切到下列应用时收成细线，切走后恢复胶囊。", "Shrink while a listed app is in the foreground and restore the capsule when you switch away."),&mut settings.browser_minimal);
             ui.add_enabled_ui(settings.browser_minimal,|ui|{
                 ui.separator();
-                setting_row(ui,crate::tr!("常用浏览器", "Popular browsers"),crate::tr!("前台浏览器窗口遮住岛时避让", "Shrink when the active browser window covers the island"),&mut settings.avoid_browsers);
+                setting_row(ui,crate::tr!("常用浏览器", "Popular browsers"),crate::tr!("浏览器在前台时避让，包括未最大化的窗口。", "Shrink while a browser is active, including windowed browsers."),&mut settings.avoid_browsers);
                 ui.separator();
                 crate::extras::settings_control_row(ui,crate::tr!("自定义应用", "Custom apps"),100.0,|ui|{
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
@@ -79,7 +90,7 @@ impl Picker {
                 });
                 if let Some(index)=remove{settings.avoid_apps.remove(index);}
                 ui.add_space(5.0);
-                ui.label(egui::RichText::new(crate::tr!("切到插件浮窗时，宿主窗口仍遮住岛就会继续避让。", "If a floating tool is open, the island stays hidden while the main app covers it.")).size(11.0).weak());
+                ui.label(egui::RichText::new(crate::tr!("切到已添加应用的子窗口时也会避让。", "The island also yields to child windows of the selected apps.")).size(11.0).weak());
             });
         });
     }
@@ -91,7 +102,7 @@ impl Picker {
         if !self.open{return;}
         if let Some(rx)=&self.rx {
             match rx.try_recv() {
-                Ok(result)=>{self.rx=None;match result{Ok(entries)=>self.entries=entries,Err(error)=>self.error=error}},
+                Ok(result)=>{self.rx=None;match result{Ok(entries)=>self.entries=entries,Err(error)=>{self.entries.clear();self.error=error;}}},
                 Err(mpsc::TryRecvError::Disconnected)=>{self.rx=None;self.error=crate::tr!("无法读取应用列表，请刷新重试", "Could not read the app list. Refresh to try again.").into();},
                 _=>{},
             }
@@ -111,7 +122,7 @@ impl Picker {
             let query=self.query.trim().to_lowercase();
             let entries:Vec<_>=self.entries.iter().filter(|a|a.name.to_lowercase().contains(&query)||a.title.to_lowercase().contains(&query)).cloned().collect();
             egui::ScrollArea::vertical().id_salt("avoidance-apps").max_height((ctx.screen_rect().height()-250.0).clamp(100.0,285.0)).show(ui,|ui|{
-                if entries.is_empty() && self.rx.is_none(){ui.label(crate::tr!("未找到匹配的应用，请先打开应用后刷新。", "No matches. Open the app, then refresh."));}
+                if entries.is_empty() && self.rx.is_none() && self.error.is_empty(){ui.label(crate::tr!("未找到匹配的窗口，可刷新或选择应用文件。", "No matching windows. Refresh or choose an app file."));}
                 for app in &entries {
                     let reason=Self::reason(app,settings);
                     let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),58.0),egui::Sense::click());
@@ -131,8 +142,21 @@ impl Picker {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui|{
-                ui.label(egui::RichText::new(crate::tr!("没有找到？先打开应用，再", "Missing an app? Open it, then")).size(11.5).weak());
                 if ui.add_enabled(self.rx.is_none(),egui::Button::new(crate::tr!("刷新列表", "Refresh"))).clicked(){self.refresh(ctx);}
+                #[cfg(windows)]
+                if ui.button(crate::tr!("选择 .exe 文件…", "Choose .exe file…")).clicked() {
+                    match crate::system::pick_files_for(crate::tr!("选择要避让的应用", "Choose an app to avoid"),false) {
+                        Ok(paths)=>if let Some(file)=paths.first(){
+                            if let Some((path,name))=crate::system::avoidance_executable(file) {
+                                let own=std::env::current_exe().ok().is_some_and(|p|same_app(&p.to_string_lossy(),&path));
+                                if own {self.error=crate::tr!("请选择其他应用。", "Choose a different application.").into();}
+                                else if contains_app(&settings.avoid_apps,&path){self.error=crate::tr!("这个应用已在列表中。", "This app is already in the list.").into();}
+                                else {settings.avoid_apps.push((path,name));close=true;}
+                            } else {self.error=crate::tr!("请选择 .exe 应用文件。", "Choose an .exe application file.").into();}
+                        },
+                        Err(_)=>self.error=crate::tr!("无法打开文件选择器，请重试。", "Couldn't open the file picker. Try again.").into(),
+                    }
+                }
             });
             ui.add_space(12.0);
             // 二次确认：一次添加很多应用，先说清楚数量。

@@ -148,12 +148,32 @@ impl App {
         if primary.on_hover_text(&state.error).clicked(){
             if needs_login {self.connect_jimeng(c.ui.ctx());} else {self.refresh_jimeng(c.ui.ctx());}
         }
-        if settings.clicked(){self.open_feature_settings(6);}
+        if settings.clicked(){self.quota.detail_account=Some("@jimeng".into());self.open_feature_settings(6);}
         if self.settings.dabai.jimeng_enabled && self.dabai.jimeng.last.is_none_or(|t|t.elapsed()>=Duration::from_secs(300)){self.refresh_jimeng(c.ui.ctx());}
     }
     pub(crate) fn jimeng_settings(&mut self,ui:&mut egui::Ui){
-        crate::extras::settings_label(ui,"即梦积分");
-        crate::extras::settings_card(ui,|ui|{
+        let open_id=egui::Id::new(("quota-account-open","@jimeng"));
+        let mut open=ui.ctx().data(|d|d.get_temp::<bool>(open_id)).unwrap_or(false) || self.quota.detail_account.as_deref()==Some("@jimeng");
+        if self.quota.detail_account.as_deref()==Some("@jimeng"){self.quota.detail_account=None;}
+        let fill=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(35,35,38),Color32::WHITE);
+        egui::Frame::new().fill(fill).corner_radius(10).inner_margin(egui::Margin::symmetric(16,12)).show(ui,|ui|{
+            ui.set_width((ui.available_width()-1.0).max(0.0));
+            ui.horizontal(|ui|{
+                ui.add_space(14.0);
+                let (rect,_)=ui.allocate_exact_size(egui::vec2(26.0,28.0),egui::Sense::hover());
+                if let Some(tex)=crate::quota_ui::jimeng_texture(ui.ctx()){
+                    ui.painter().image(tex.id(),egui::Rect::from_center_size(rect.center(),egui::Vec2::splat(23.0)),egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                }
+                ui.strong("即梦");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if ui.button(if open{"收起"}else{"详情"}).clicked(){open=!open;}
+                    if self.jimeng_on_bar(){ui.weak("常驻");}
+                    ui.label(if !self.settings.dabai.jimeng_enabled{"已暂停".into()}else{self.dabai.jimeng.balance.map(|n|format!("积分 {}",amount(n))).unwrap_or_else(||"等待更新".into())});
+                });
+            });
+            ui.ctx().data_mut(|d|d.insert_temp(open_id,open));
+            if !open{return;}
+            ui.separator();
             let enabled = self.settings.dabai.jimeng_enabled;
             crate::extras::setting_row(ui,"显示即梦积分","用即梦官方工具读取当前账户余额。首次连接会在浏览器中请求授权。",&mut self.settings.dabai.jimeng_enabled);
             ui.add_enabled_ui(self.settings.dabai.jimeng_enabled,|ui|{
