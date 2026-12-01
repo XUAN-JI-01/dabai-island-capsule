@@ -5,6 +5,35 @@ use eframe::egui::Color32;
 use std::f32::consts::{PI,TAU};
 use std::time::Instant;
 
+#[cfg(all(windows,not(feature="sdk-js")))]
+impl App{
+    pub(crate) fn builtin_wireless_settings(&mut self,ui:&mut eframe::egui::Ui){
+        use crate::extras::{settings_card,settings_label};
+        let Some(table)=self.wireless_compat_store().package()else{return};
+        settings_label(ui,"设备兼容");
+        settings_card(ui,|ui|{
+            let count=table.receivers().len();
+            ui.collapsing(format!("内置接收器名单 · {count} 组硬件 ID"),|ui|{
+                ui.weak(format!("识别表 v{}。电量以设备实际报告为准。",table.version()));
+                eframe::egui::ScrollArea::vertical().id_salt("built-in-radio-list").max_height(144.0)
+                    .show_rows(ui,18.0,count,|ui,range|{
+                        for ((vid,pid),name) in table.receivers().skip(range.start).take(range.len()){
+                            ui.horizontal(|ui|{ui.monospace(format!("{vid:04X}:{pid:04X}"));ui.label(name);});
+                        }
+                    });
+            });
+            let state=self.wireless_enhancement.status();
+            let mut enabled=state.enabled;
+            if ui.checkbox(&mut enabled,"增强电量读取").on_hover_text("部分接收器需要额外的只读电量组件，开启后按需获取。").changed(){
+                let ctx=ui.ctx().clone();
+                if let Err(error)=self.wireless_enhancement.set_enabled(enabled,true,move||ctx.request_repaint()){ui.label(error);}
+            }
+            if state.busy{ui.weak("正在准备电量组件…");}
+            if let Some(error)=state.error{ui.label(error);if ui.small_button("重试").clicked(){let ctx=ui.ctx().clone();self.wireless_enhancement.retry(move||ctx.request_repaint());}}
+        });
+    }
+}
+
 /// 一次性事件的起始时间（秒，取 App::t）。
 #[derive(Clone,Debug,Default)]
 pub(crate) struct WirelessFx {

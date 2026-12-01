@@ -118,6 +118,10 @@ impl<'a> Card<'a> {
         let pos=self.pos(x,cy)-Vec2::new(dx,g.mesh_bounds.center().y);
         self.painter.galley(pos,g,color);
     }
+    /// Single-line numeric readouts share a centerline, font size and weight.
+    pub fn resident_value(&self, x:f32, center_y:f32, text:&str, color:Color32, align:H) {
+        self.centered_text(x,center_y,text,theme::size::RESIDENT_VALUE,W::Semibold,color,align);
+    }
     /// 超宽时末尾加省略号。
     pub fn fit(&self, t: &str, size: f32, w: W, max_w: f32) -> String {
         if self.text_w(t, size, w) <= max_w {
@@ -442,7 +446,7 @@ pub fn capsule<'a>(
     y: f32,
     w: f32,
     h: f32,
-    id: &str,
+    id: impl std::hash::Hash,
     base: Color32,
     hover: Color32,
 ) -> (Response, Card<'a>) {

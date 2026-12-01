@@ -50,7 +50,7 @@ impl App {
             });
         });
         settings_label(ui,"会话读取");
-        settings_card(ui,|ui|{setting_row(ui,"读取本机会话状态","直接跟随 Codex 和 WorkBuddy，仅读取会话状态和项目名。",&mut self.settings.dabai.local_activity);});
+        settings_card(ui,|ui|{setting_row(ui,"读取本机会话状态","从 Codex、Claude Code 和 WorkBuddy 的本机记录读取会话状态和助手回复。",&mut self.settings.dabai.local_activity);});
         settings_label(ui,"额度显示");
         settings_card(ui,|ui|{ui.add_enabled_ui(self.settings.dabai.agent,|ui|{
             setting_row(ui,"显示额度摘要","显示已接入来源最近一次可用的额度读数",&mut self.settings.dabai.quota);
@@ -68,6 +68,7 @@ impl App {
         });
         settings_label(ui,"弹出提醒");
         settings_card(ui,|ui|{
+            setting_row(ui,"新回复自动弹出","收到 AI 回复时展开正文卡片。内容隐身时需手动查看。",&mut self.settings.dabai.reply_popup);
             setting_row(ui,"等待确认或回答时展开","",&mut self.settings.dabai.popup_wait);
             setting_row(ui,"会话完成或出错时展开","",&mut self.settings.dabai.popup_done);
             setting_row(ui,"会话提示音","",&mut self.settings.dabai.agent_sound);

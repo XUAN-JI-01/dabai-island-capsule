@@ -380,6 +380,16 @@ impl Pet {
             }
         }
         let ink=palette.is_some_and(|p|p.ink[0]<128);
+        let follow=crate::bar_layout::animations_enabled();
+        let drift=if follow && self.hovered && !matches!(self.state,PetState::Sleeping|PetState::Dozing){
+            [self.gaze[0].clamp(-2.0,2.0),self.gaze[1].clamp(-1.0,1.0)]
+        }else{[0.0,0.0]};
+        let beat=if follow && self.state==PetState::Music{
+            let phase=self.music_age*3.0;
+            [phase.sin()*0.75,-(phase*0.5).sin().abs()*1.15]
+        }else{[0.0,0.0]};
+        let card=c.shifted(drift[0]+beat[0],drift[1]+beat[1]);
+        let c=&card;
         if let Some(age)=self.face_changed_at.map(|start|(t-start).max(0.0) as f32).filter(|age|*age<0.22 && crate::bar_layout::animations_enabled()){
             let p=age/0.22;
             let face=if p<0.42{self.previous_face}else{self.dabai_face};

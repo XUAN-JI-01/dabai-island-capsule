@@ -67,7 +67,8 @@ impl Alert {
             _=>None,
         }
     }
-    pub(crate) fn is_hud(&self)->bool {self.source==AlertSource::Internal && matches!(self.title.as_str(),"系统音量"|"大写锁定"|"键盘输入语言"|"网络连接"|"电源已连接"|"已切换电池供电"|"蓝牙设备")}
+    pub(crate) fn keyboard_hud(&self)->bool{self.source==AlertSource::Internal && matches!(self.title.as_str(),"大写锁定"|"小键盘锁定"|"键盘输入语言")}
+    pub(crate) fn is_hud(&self)->bool {self.source==AlertSource::Internal && matches!(self.title.as_str(),"系统音量"|"大写锁定"|"小键盘锁定"|"键盘输入语言"|"网络连接"|"电源已连接"|"已切换电池供电"|"蓝牙设备")}
 
     pub(crate) fn display_title(&self)->&str {
         match self.source {
@@ -227,6 +228,7 @@ fn notice_icon(c:&Card,x:f32,y:f32,a:&Alert) {
             c.fill(x-3.0,y-1.5,6.0,6.5,0.5,ink);
             c.fill(x-4.0,y+7.0,8.0,2.0,0.8,ink);
         },
+        "小键盘锁定"=>{let ink=if a.body=="已开启"{theme::GREEN}else{theme::GRAY};c.stroke(x-8.5,y-7.5,17.0,15.0,3.0,1.2,ink);c.centered_text(x,y,"1",10.0,W::Semibold,ink,H::Center);},
         "键盘输入语言"=>{
             c.stroke(x-10.0,y-8.5,20.0,17.0,4.0,1.2,theme::GRAY);
             let label=match a.body.as_str(){"中文"=>crate::tr!("中", "ZH"),"英语"=>"EN",_=>"Aa"};
@@ -276,6 +278,7 @@ impl App {
         match title {
             "系统音量"=>crate::tr!("系统音量", "Volume"),
             "大写锁定"=>crate::tr!("大写锁定", "Caps Lock"),
+            "小键盘锁定"=>crate::tr!("小键盘锁定","Num Lock"),
             "键盘输入语言"=>crate::tr!("键盘输入语言", "Input Language"),
             "网络连接"=>crate::tr!("网络连接", "Network"),
             "电源已连接"=>crate::tr!("电源已连接", "Power Connected"),
@@ -298,8 +301,8 @@ impl App {
     pub fn notification_body<'a>(title:&str,body:&'a str)->Cow<'a,str> {
         if !crate::locale::is_english() {return Cow::Borrowed(body);}
         let text=match (title,body) {
-            ("大写锁定","已开启")=>"On",
-            ("大写锁定","已关闭")=>"Off",
+            ("大写锁定"|"小键盘锁定","已开启")=>"On",
+            ("大写锁定"|"小键盘锁定","已关闭")=>"Off",
             ("键盘输入语言","中文")=>"Chinese",
             ("键盘输入语言","英语")=>"English",
             ("键盘输入语言","日语")=>"Japanese",
@@ -436,7 +439,7 @@ impl App {
         }
         let transient = matches!(
             title.as_str(),
-            "系统音量" | "大写锁定" | "键盘输入语言" | "网络连接" | "电源已连接" | "已切换电池供电" | "蓝牙设备"
+            "系统音量" | "大写锁定" | "小键盘锁定" | "键盘输入语言" | "网络连接" | "电源已连接" | "已切换电池供电" | "蓝牙设备"
         );
         let a = Alert {
             source: AlertSource::Internal,
@@ -778,6 +781,14 @@ impl App {
             }
             return;
         }
+        if a.keyboard_hud(){
+            let cy=crate::app::BAR_H*0.5;
+            notice_icon(&nc,16.0,cy,a);
+            let label=if a.title=="键盘输入语言"{crate::tr!("输入语言","Language")}else{a.display_title()};
+            nc.centered_text(33.0,cy,label,11.0,W::Semibold,theme::WHITE,H::Left);
+            nc.centered_text(KEYBOARD_HUD_WIDTH-12.0,cy,&a.display_body(),11.0,W::Semibold,if a.body=="已开启"{theme::GREEN}else{theme::GRAY},H::Right);
+            return;
+        }
         if a.is_hud(){
             if a.title=="蓝牙设备" {
                 let (name,status,battery)=bluetooth_notice_content(&a.body);
@@ -1024,13 +1035,15 @@ mod tests {
 
     #[test]
     fn settings_groups_keep_every_page_reachable() {
-        let groups = ["通用", "音乐", "专注与健康", "专注与健康", "待办与置物", "待办与置物", "消息提醒", "邮箱", "日程", "关于", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
+        let groups = ["通用", "音乐", "专注与健康", "专注与健康", "待办与中转站", "待办与中转站", "消息提醒", "消息提醒", "日程", "关于", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
         for (tab, expected) in groups.iter().enumerate() {
             let groups = settings_groups();
             let matches: Vec<_> = groups.iter().filter(|(_,start,end,_)| (*start..=*end).contains(&tab)).collect();
             assert_eq!(matches.len(), 1, "页面 {tab} 必须且只能属于一个分组");
             assert_eq!(matches[0].0, *expected);
         }
+        assert!(settings_groups().iter().any(|&(name,start,end,_)|(name,start,end)==("实时工资",20,20)));
+        assert_eq!(settings_tab_module(20),Some(crate::app::PAYROLL_PAGE));
     }
 
     #[test]
@@ -1592,6 +1605,7 @@ fn settings_page_icon(page:usize)->egui::ImageSource<'static>{
         CALENDAR_PAGE=>("calendar",include_bytes!("../assets/settings-icons/system/calendar.svg")),
         PERFORMANCE_PAGE=>("performance",include_bytes!("../assets/settings-icons/system/performance.svg")),
         BLUETOOTH_PAGE=>("wireless",include_bytes!("../assets/device-icons/bluetooth-linear.svg")),
+        PAYROLL_PAGE=>("coins",include_bytes!("../assets/desk-lucide/coins.svg")),
         _=>("weather",include_bytes!("../assets/settings-icons/system/weather.svg")),
     };
     egui::ImageSource::Bytes{uri:format!("bytes://settings-header-{name}.svg").into(),bytes:bytes.into()}
@@ -1605,7 +1619,7 @@ fn paint_wireless_settings_icon(ui:&egui::Ui,rect:egui::Rect,icon:egui::ImageSou
 /// 设置分页对应的功能模块（页面序号）；通用、外观、位置、消息提醒、关于、页面管理不属于任何模块。
 pub(crate) fn settings_tab_module(tab:usize)->Option<usize>{
     use crate::app::*;
-    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),_=>None}
+    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),20=>Some(PAYROLL_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),_=>None}
 }
 
 pub(crate) fn settings_label(ui:&mut egui::Ui,text:&str){
@@ -1709,7 +1723,7 @@ pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
 /// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
 /// 插件和关于固定在左下角，上方一条细线和功能页分开。
 /// 第四列是这一项之前的分组标题。
-fn settings_groups()->[(&'static str,usize,usize,&'static str);15] {
+fn settings_groups()->[(&'static str,usize,usize,&'static str);16] {
     [
         (crate::tr!("通用", "General"),0,0,crate::tr!("外观与行为", "Appearance & behavior")),
         (crate::tr!("外观", "Appearance"),SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""),
@@ -1723,6 +1737,7 @@ fn settings_groups()->[(&'static str,usize,usize,&'static str);15] {
         
         (crate::tr!("日程", "Calendar"),8,8,""),
         (crate::tr!("AI 额度", "AI Usage"),11,11,""),
+        (crate::tr!("实时工资","Live Pay"),20,20,""),
         (crate::tr!("天气", "Weather"),12,12,""),
         (crate::tr!("系统性能", "Performance"),15,15,""),
         (crate::tr!("无线设备", "Wireless Devices"),SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
@@ -1843,7 +1858,7 @@ impl App {
         &mut self, ui: &mut egui::Ui, (name, start, end): (&str, usize, usize),
         row_h: f32, row_gap: f32,
     ) {
-        let key=match start{0=>"settings-2",1=>"music-2",2=>"timer",4=>"list-checks",6=>"bell",7=>"mail",8=>"calendar-days",9=>"info",10=>"panels-top-left",11=>"gauge",12=>"cloud-sun",13=>"palette",14=>"map-pin",15=>"activity",16=>"bluetooth",17=>"blocks",19=>"bot",_=>"settings"};
+        let key=match start{0=>"settings-2",1=>"music-2",2=>"timer",4=>"list-checks",6=>"bell",7=>"mail",8=>"calendar-days",9=>"info",10=>"panels-top-left",11=>"gauge",12=>"cloud-sun",13=>"palette",14=>"map-pin",15=>"activity",16=>"bluetooth",17=>"blocks",19=>"bot",20=>"coins",_=>"settings"};
         let (icon_name,bytes)=crate::desk_icons::svg(key);
         let icon=egui::ImageSource::Bytes{uri:format!("bytes://dabai/sidebar-{icon_name}.svg").into(),bytes:bytes.into()};
         let selected = (start..=end).contains(&self.settings_tab);
@@ -2122,6 +2137,8 @@ impl App {
                         let on=self.settings_feature_header(ui,crate::app::BLUETOOTH_PAGE,crate::tr!("查看蓝牙电量和 2.4G 接收器状态", "Bluetooth battery levels and 2.4 GHz receiver status"),|_,_|{});
                         #[cfg(all(windows,feature="sdk-js"))]
                         self.plugins.wireless_settings(ui, &self.wireless_enhancement, on);
+                        #[cfg(all(windows,not(feature="sdk-js")))]
+                        ui.add_enabled_ui(on,|ui|self.builtin_wireless_settings(ui));
                         ui.add_enabled_ui(on,|ui|{
                             settings_label(ui,crate::tr!("岛上常驻", "Always on the Island"));
                             settings_card(ui,|ui|{
@@ -2201,6 +2218,7 @@ impl App {
                         });
                     }
                     19=>self.agent_settings(ui),
+                    20=>{let on=self.settings_feature_header(ui,crate::app::PAYROLL_PAGE,"按月薪与实际排班估算",|_,_|{});ui.add_enabled_ui(on,|ui|self.payroll_settings(ui));},
                     0=>{
                         settings_card(ui,|ui|{
                             use crate::locale::Language;
@@ -2539,6 +2557,15 @@ impl App {
                         };
                         settings_label(ui,crate::tr!("提醒", "Alerts"));
                         settings_card(ui,|ui|{
+                            let was_hidden=!self.settings.notification_preview;
+                            let mut hidden=was_hidden;
+                            setting_row(ui,crate::tr!("消息内容隐身","Hide message content"),
+                                crate::tr!("开启只显示应用名。关闭后，新消息会显示发件人和正文摘要。","Show only the app name when on. Turn off to preview the sender and text of new messages."),&mut hidden);
+                            if hidden!=was_hidden{
+                                self.settings.notification_preview=!hidden;
+                                if hidden{self.desk.redact();self.desk.reveal_reply=false;}
+                            }
+                            ui.separator();
                             setting_row(ui,crate::tr!("提醒总开关", "Enable Alerts"),crate::tr!("关闭后饮水、专注、待办及聊天软件提醒都不显示", "Show alerts for hydration, focus, tasks, and chat apps"),&mut self.settings.notifications);
                             // 提醒方式由系统通知和提示音两个设置共同决定。
                             ui.separator();
@@ -2568,7 +2595,7 @@ impl App {
                         let mut open_connect=false;
                         settings_card(ui,|ui|{
                             ui.add_enabled_ui(master,|ui|{
-                                setting_row(ui,crate::tr!("微信", "WeChat"),crate::tr!("根据任务栏闪动提醒，不读取联系人或聊天正文", "Detects taskbar flashes without reading contacts or messages"),&mut self.settings.wechat_notifications);
+                                setting_row(ui,crate::tr!("微信", "WeChat"),crate::tr!("从任务栏接收提醒，微信提供预览时可显示正文", "Receive taskbar alerts and show previews when WeChat provides them"),&mut self.settings.wechat_notifications);
                                 if self.settings.wechat_notifications {
                                     use crate::model::{WechatWakeMethod,WechatWakeShortcut};
                                     ui.horizontal(|ui|{ui.add_space(22.0);ui.vertical(|ui|{
@@ -2618,9 +2645,6 @@ impl App {
                                         } else if ui.button(crate::tr!("连接…", "Connect…")).clicked(){open_connect=true;}
                                     });
                                 });
-                                let mut hidden=!self.settings.notification_preview;
-                                sub(ui,crate::tr!("内容隐身","Hide message content"),crate::tr!("胶囊只显示「收到一条新消息」，点击仍可打开来源。","Hide sender and text on the capsule. Opening a message still works."),&mut hidden);
-                                self.settings.notification_preview=!hidden; if hidden{self.desk.redact();}
                                 // 收到过通知的应用可能有几十个：默认收起，展开后用可点选的标签排成几行，不再一应用一行。
                                 let before_apps=self.notification_apps.items.clone();
                                 let total=self.notification_apps.items.len();
@@ -3035,7 +3059,7 @@ impl App {
                             )).wrap());
                             ui.add_space(7.0);
                             ui.label(crate::tr!("作者   XUAN-JI", "Author   XUAN-JI"));
-                            ui.label(crate::tr!("发布渠道   GitHub 尝鲜版", "Release channel   GitHub preview"));
+                            ui.label(crate::tr!("发布渠道   GitHub 正式版", "Release channel   GitHub stable"));
                             ui.label(crate::tr!("平台   Windows x64", "Platform   Windows x64"));
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
@@ -3080,3 +3104,5 @@ impl App {
         else {self.weather_source.close();}
     }
 }
+
+pub(crate) const KEYBOARD_HUD_WIDTH:f32=159.0;

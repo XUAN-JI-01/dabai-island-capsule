@@ -34,6 +34,7 @@ pub struct Snapshot {
     pub volume: Option<(u32, bool)>,
     pub audio_endpoint: Option<String>,
     pub caps: bool,
+    pub num_lock: bool,
     pub network: bool,
     pub network_kind: NetworkKind,
 }
@@ -98,7 +99,7 @@ impl Snapshot {
                 else if p.NetworkAdapter().ok().and_then(|a|a.IanaInterfaceType().ok())==Some(6){NetworkKind::Ethernet}
                 else{NetworkKind::Other}
             }).unwrap_or_default();
-            Self{volume,audio_endpoint,network,network_kind,caps:GetKeyState(0x14)&1!=0}
+            Self{volume,audio_endpoint,network,network_kind,caps:GetKeyState(0x14)&1!=0,num_lock:GetKeyState(0x90)&1!=0}
         }
     }
     pub fn changes(&self, old: &Self) -> Vec<(String, String)> {
@@ -121,6 +122,7 @@ impl Snapshot {
                 if self.caps { "已开启" } else { "已关闭" }.into(),
             ));
         }
+        if self.num_lock!=old.num_lock {out.push(("小键盘锁定".into(),if self.num_lock{"已开启"}else{"已关闭"}.into()));}
         if self.network != old.network || self.network && self.network_kind != old.network_kind {
             let kind=if self.network {self.network_kind}else{old.network_kind};
             let status=if self.network {"网络已连接"}else{"网络已断开"};
@@ -1084,14 +1086,24 @@ mod tests {
         assert!(!browser_overlaps_island(top_strip,left,Dock::Left),"没盖到岛所在的那一段边缘");
     }
     #[test]
+    fn keyboard_locks_emit_only_on_state_changes() {
+        let off=Snapshot::default();
+        let num=Snapshot{num_lock:true,..off.clone()};
+        assert_eq!(num.changes(&off),[("小键盘锁定".into(),"已开启".into())]);
+        assert!(num.changes(&num).is_empty());
+        assert_eq!(off.changes(&num),[("小键盘锁定".into(),"已关闭".into())]);
+        let both=Snapshot{caps:true,..num.clone()};
+        assert_eq!(both.changes(&num),[("大写锁定".into(),"已开启".into())]);
+    }
+    #[test]
     fn network_connection_uses_connected_wording() {
-        let old=Snapshot{volume:None,audio_endpoint:None,caps:false,network:false,network_kind:NetworkKind::Other};
+        let old=Snapshot{volume:None,audio_endpoint:None,caps:false,num_lock:false,network:false,network_kind:NetworkKind::Other};
         let mut connected=old.clone();connected.network=true;
         assert_eq!(connected.changes(&old),vec![("网络连接".into(),"网络已连接".into())]);
     }
     #[test]
     fn network_switches_transport_and_keeps_the_disconnected_type() {
-        let wifi=Snapshot{volume:None,audio_endpoint:None,caps:false,network:true,network_kind:NetworkKind::Wifi};
+        let wifi=Snapshot{volume:None,audio_endpoint:None,caps:false,num_lock:false,network:true,network_kind:NetworkKind::Wifi};
         let mut cable=wifi.clone();cable.network_kind=NetworkKind::Ethernet;
         assert_eq!(cable.changes(&wifi),vec![("网络连接".into(),"以太网 · 网络已连接".into())]);
         let mut off=cable.clone();off.network=false;off.network_kind=NetworkKind::Other;
@@ -1100,7 +1112,7 @@ mod tests {
     }
     #[test]
     fn switching_audio_endpoints_is_not_a_volume_adjustment() {
-        let old=Snapshot{volume:Some((20,false)),audio_endpoint:Some("speakers".into()),caps:false,network:true,network_kind:NetworkKind::Other};
+        let old=Snapshot{volume:Some((20,false)),audio_endpoint:Some("speakers".into()),caps:false,num_lock:false,network:true,network_kind:NetworkKind::Other};
         let mut new=old.clone();
         new.audio_endpoint=Some("headphones".into());new.volume=Some((80,false));new.caps=true;
         assert_eq!(new.changes(&old),vec![("大写锁定".into(),"已开启".into())]);

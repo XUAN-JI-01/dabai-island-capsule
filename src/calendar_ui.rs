@@ -7,6 +7,7 @@ use eframe::egui::{self,Color32};
 use std::collections::{BTreeMap, HashMap};
 
 const AGENDA_ROWS: usize = 7;
+pub(crate) const CALENDAR_ACCENT: Color32 = Color32::from_rgb(82,162,255);
 const AGENDA_TOP: f32 = 53.0;
 const AGENDA_ROW_H: f32 = 22.0;
 const DAY_ROWS: usize = 4;
@@ -371,32 +372,32 @@ impl App {
     }
 
     pub(crate) fn page_calendar(&mut self,c:&Card,header:&Card,env:&Env) {
-        let accent=Color32::from_rgb(82,162,255);
+        let accent=CALENDAR_ACCENT;
         let muted=Color32::from_rgb(142,142,150);
         let today=calendar_today(env);
         let current_month=calendar::month_start(today);
         let now=calendar_now(env);
-        header.fill(37.0,9.0,54.0,18.0,8.0,Color32::from_rgb(30,30,33));
-        source_icon(header,Source::Calendar(None),43.0,13.0,10.0);
-        header.centered_text(69.0,18.0,crate::tr!("日程", "Events"),if crate::locale::is_english(){9.0}else{10.0},W::Semibold,theme::WHITE,H::Center);
-        if header.hit(37.0,9.0,54.0,18.0,"calendar-today").on_hover_text(crate::tr!("回到今天", "Go to today")).clicked() {
+        header.fill(280.0,9.0,54.0,18.0,8.0,Color32::from_rgb(30,30,33));
+        source_icon(header,Source::Calendar(None),286.0,13.0,10.0);
+        header.centered_text(312.0,18.0,crate::tr!("日程", "Events"),if crate::locale::is_english(){9.0}else{10.0},W::Semibold,theme::WHITE,H::Center);
+        if header.hit(280.0,9.0,54.0,18.0,"calendar-today").on_hover_text(crate::tr!("回到今天", "Go to today")).clicked() {
             if self.calendar.agenda {self.show_calendar_agenda(current_month);}
             else {self.select_calendar_day(today);}
         }
-        let (add,b)=paint::material_capsule(header,101.0,9.0,46.0,18.0,"calendar-add-local",theme::BTN,theme::BTN_HOVER,
+        let (add,b)=paint::material_capsule(header,339.0,9.0,46.0,18.0,"calendar-add-local",theme::BTN,theme::BTN_HOVER,
             self.glassy().then_some((self.glass_controls_ready(),0.16,0.42)),
             #[cfg(all(windows, feature = "sdk-material"))] ControlRole::CalAdd);
-        b.centered_text(124.0,18.0,crate::tr!("＋ 新增", "+ Add"),9.0,W::Regular,theme::WHITE,H::Center);
+        b.centered_text(362.0,18.0,crate::tr!("＋ 新增", "+ Add"),9.0,W::Regular,theme::WHITE,H::Center);
         if add.clicked(){self.open_calendar_editor(None);return;}
 
-        c.fill(34.0,33.0,92.0,18.0,9.0,theme::CARD);
+        header.fill(34.0,9.0,92.0,18.0,9.0,theme::CARD);
         for (agenda,label,x) in [(false,crate::tr!("日历", "Calendar"),36.0),(true,crate::tr!("列表", "List"),80.0)] {
             let active=self.calendar.agenda==agenda;
-            let tab=c.hit(x,33.0,44.0,18.0,("calendar-view",agenda));
+            let tab=header.hit(x,9.0,44.0,18.0,("calendar-view",agenda));
             if active || tab.hovered() {
-                c.fill(x,35.0,44.0,14.0,7.0,if active {theme::BTN_HOVER}else{theme::BTN});
+                header.fill(x,11.0,44.0,14.0,7.0,if active {theme::BTN_HOVER}else{theme::BTN});
             }
-            c.centered_text(x+22.0,42.0,label,9.5,W::Semibold,if active{theme::WHITE}else{theme::GRAY},H::Center);
+            header.centered_text(x+22.0,18.0,label,9.5,W::Semibold,if active{theme::WHITE}else{theme::GRAY},H::Center);
             if tab.clicked() && !active {
                 if agenda {self.show_calendar_agenda(current_month);}
                 else {

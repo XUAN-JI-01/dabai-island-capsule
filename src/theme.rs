@@ -59,6 +59,7 @@ pub fn font(size: f32, w: W) -> FontId {
 /// 字号表（逻辑点）。汉字天然比拉丁字母「显大」，中文字号单独一套，
 /// 让两种文字的视觉重量一致，而不是硬把墨高压到拉丁大写高度。
 pub mod size {
+    pub const RESIDENT_VALUE: f32 = 11.0;
     pub const TITLE: f32 = 14.5; // 页标题（中文）
     pub const DATE: f32 = 11.0; // 顶栏日期
     pub const CLOCK: f32 = 12.5; // 顶栏时钟

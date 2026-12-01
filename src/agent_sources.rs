@@ -11,7 +11,7 @@ pub(crate) fn ark_event(v:&serde_json::Value)->Option<Event>{
     };
     let id=response.get("id")?.as_str()?;
     if id.is_empty()||id.len()>180||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-.".contains(&b)){return None;}
-    Some(Event{agent:Agent::Doubao,session:id.into(),workspace:"火山方舟".into(),stage,activity:response.get("model").and_then(|s|s.as_str()).unwrap_or("").chars().filter(|c|!c.is_control()).take(80).collect(),details:String::new()})
+    Some(Event{agent:Agent::Doubao,session:id.into(),workspace:"火山方舟".into(),stage,activity:response.get("model").and_then(|s|s.as_str()).unwrap_or("").chars().filter(|c|!c.is_control()).take(80).collect(),details:String::new(),reply:if stage==Stage::Complete{crate::agent_reply::from_ark(response)}else{None}})
 }
 
 const BEGIN:&str="# BEGIN dabai-island Kimi hooks";

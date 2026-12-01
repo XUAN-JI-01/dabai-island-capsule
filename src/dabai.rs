@@ -6,6 +6,7 @@ use std::time::Duration;
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
+    pub payroll:crate::payroll::Preferences,
     pub workbuddy:bool,pub kimi:bool,pub doubao:bool,pub jimeng_enabled:bool,pub jimeng_cli:String,
     pub agent:bool, pub claude:bool, pub codex:bool, pub quota:bool, pub status_first:bool,
     pub auto_edge:bool, pub edge_delay:u32, pub dwell:f32, pub click_only:bool,
@@ -15,14 +16,14 @@ pub(crate) struct Preferences {
     pub hidden_agent_quotas:Vec<String>,
     pub jimeng_pinned:bool, pub local_activity:bool, pub show_session_title:bool,
     pub first_seen_sort:bool, pub group_sessions:u8,
-    pub popup_wait:bool, pub popup_done:bool, pub agent_sound:bool, pub island_approval:bool,
+    pub popup_wait:bool, pub popup_done:bool,pub reply_popup:bool, pub agent_sound:bool, pub island_approval:bool,
 }
 impl Default for Preferences {
-    fn default()->Self {Self{workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
+    fn default()->Self {Self{payroll:Default::default(),workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
         keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new(),
         jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,
-        popup_wait:true,popup_done:false,agent_sound:false,island_approval:true}}
+        popup_wait:true,popup_done:false,reply_popup:true,agent_sound:false,island_approval:true}}
 }
 impl Preferences {
     pub fn privacy_mask(&self)->u8 {
@@ -40,7 +41,7 @@ pub(crate) struct Runtime {
     pub jimeng:crate::jimeng::State,
     pub hover_tab:Option<(Tab,Option<String>)>,
     pub colors:crate::settings_theme::WindowsColors, pub hidden:bool, pub last_touch:Option<f64>,
-    pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub taps:usize,
+    pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub taps:usize, pub pet_gesture_until:f64,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) enum Tab { Agent, Messages, Clipboard, Page(usize) }
@@ -72,7 +73,7 @@ impl App {
     }
     pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{Tab::Agent=>"AI Agent",Tab::Messages=>"消息",Tab::Clipboard=>"剪贴板",Tab::Page(i)=>self.navigation_page_name(*i)}}
     pub(crate) fn choose_tab(&mut self,tab:&Tab) {
-        self.dabai.last_tab=Some(tab.clone());
+        self.dabai.last_tab=Some(tab.clone());self.desk.reply_selected=None;self.desk.reveal_reply=false;
         self.desk.overflow=false;self.desk.setup=false;self.desk.selected=None;self.desk.message_focus=None;self.desk.feedback.clear();
         self.dabai.peek=None;
         match tab {Tab::Agent=>self.desk.view=View::Agent,Tab::Messages=>self.desk.view=View::Messages,Tab::Clipboard=>{self.show_page(3);self.shelf_tab=1;},
@@ -126,13 +127,13 @@ impl App {
             match item{SideItem::Clock|SideItem::Focus=>plain(Tab::Page(1)),SideItem::Date(_)=>plain(Tab::Page(7)),
                 SideItem::Weather=>plain(Tab::Page(8)),SideItem::Wireless=>plain(Tab::Page(10)),SideItem::Music=>plain(Tab::Page(0)),
                 SideItem::Performance(_)|SideItem::Battery=>plain(Tab::Page(9)),SideItem::Bell=>plain(Tab::Messages),
-                SideItem::Quota(i,_)=>account(i),SideItem::Jimeng=>Some(quota("@jimeng".into())),SideItem::AgentTitle=>plain(Tab::Agent),#[allow(unreachable_patterns)] _=>None}
+                SideItem::Pay=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),SideItem::Quota(i,_)=>account(i),SideItem::Jimeng=>Some(quota("@jimeng".into())),SideItem::AgentTitle=>plain(Tab::Agent),#[allow(unreachable_patterns)] _=>None}
         }else{
             let layout=self.resident.current();let x=(pos.x-panel.center().x)/self.resident_fit().max(0.01);
             let slot=layout.x.iter().enumerate().filter_map(|(i,v)|v.map(|cx|(i,(x-cx).abs())))
                 .filter(|(i,dx)|*dx<=layout.widths[*i]/2.0+2.0).min_by(|a,b|a.1.total_cmp(&b.1))?.0;
             match slot{bar::CLOCK|bar::FOCUS=>plain(Tab::Page(1)),bar::MUSIC=>plain(Tab::Page(0)),bar::WEATHER=>plain(Tab::Page(8)),
-                bar::PET|bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
+                bar::PAYROLL=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),bar::PET|bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
                 _=>{let n=layout.quota_slots().position(|s|s==slot)?;let ids=self.quota_bar_indices();
                     if n==ids.len()&&self.jimeng_on_bar(){Some(quota("@jimeng".into()))}else{ids.get(n).and_then(|&i|account(i))}}}
         };
@@ -187,4 +188,13 @@ impl App {
         match self.pet.state {Awake=>0,Curious=>3,Waking=>1,Happy=>2,Satisfied=>20,Music=>13,Worried=>8,Focused=>12,Dozing|Sleeping=>14}
     }
     pub(crate) fn react_face(&mut self,face:usize){self.dabai.reaction=Some((face,self.t+4.0));}
+    pub(crate) fn touch_dabai(&mut self,double:bool){
+        use crate::pet::PetState;
+        let sleeping=matches!(self.pet.state,PetState::Sleeping|PetState::Dozing);
+        let face=if sleeping{self.pet.waking_until=self.t+2.2;1}
+            else if double{20}
+            else{let sequence=[3,2,1,16,15,19];let face=sequence[self.dabai.taps%sequence.len()];self.dabai.taps=self.dabai.taps.wrapping_add(1);face};
+        self.pet.react(if sleeping{PetState::Waking}else if double{PetState::Satisfied}else{PetState::Happy});
+        self.react_face(face);
+    }
 }

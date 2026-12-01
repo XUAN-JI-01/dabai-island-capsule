@@ -24,6 +24,7 @@ impl Stage {
 pub(crate) struct Event {
     pub agent: Agent, pub session: String, pub workspace: String, pub stage: Stage,
     pub activity: String, pub details: String,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<crate::agent_reply::ReplyText>,
 }
 fn plain(text:&str, max:usize)->String {
     text.chars().filter(|ch|!ch.is_control() && !matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(max).collect()
@@ -53,11 +54,11 @@ fn parse(agent:Agent, v:&Value)->Option<Event>{
         text
     } else { String::new() };
     let activity=match name {
-        "UserPromptSubmit"=>plain(get("prompt"),150), "Stop"=>plain(get("last_assistant_message"),150),
+        "UserPromptSubmit"=>plain(get("prompt"),150), "Stop"=>String::new(),
         "Notification"=>plain(get("message"),150), _=>plain(tool,100),
     };
     let workspace=plain(get("cwd").trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(""),100);
-    Some(Event{agent,session:session.into(),workspace,stage,activity,details})
+    Some(Event{agent,session:session.into(),workspace,stage,activity,details,reply:crate::agent_reply::from_hook(v)})
 }
 pub(crate) struct Delivery {
     pub event: Event, pub reply: Option<mpsc::SyncSender<u8>>, pub expires: Instant,

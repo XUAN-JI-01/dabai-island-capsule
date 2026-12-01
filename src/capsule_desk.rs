@@ -29,9 +29,15 @@ pub(crate) struct SourceBadge {
     pub mail:bool, pub count:usize, pub latest:u64,
 }
 pub(crate) struct Session {pub event:Event, pub seen:Instant, pub first:Instant, pub at:i64}
+pub(crate) struct AgentReply {
+    pub id:u64,pub agent:Agent,pub session:String,pub workspace:String,pub at:i64,
+    pub text:String,pub summary:String,pub asks:bool,turn:String,
+}
 pub(crate) struct Approval {pub id:u64,pub delivery:Delivery}
 #[derive(Default)]
 pub(crate) struct Desk {
+    pub replies:VecDeque<AgentReply>,pub reply_queue:VecDeque<u64>,pub reply_selected:Option<u64>,
+    pub reveal_reply:bool,
     pub view:View, pub inbox:VecDeque<Message>, pub sessions:VecDeque<Session>, pub approvals:Vec<Approval>,
     pub selected:Option<u64>, pub source:Option<String>, pub approval:Option<u64>,
     pub connections: Option<Vec<(Agent, Connection)>>,
@@ -183,7 +189,36 @@ impl Desk {
         let priority=|s|match s {Stage::Approval=>4,Stage::Waiting=>3,Stage::Failed|Stage::Complete=>2,Stage::Running=>1,_=>0};
         if self.activity_alert.is_none_or(|earlier|priority(stage)>=priority(earlier)){self.activity_alert=Some(stage);}
     }
-    pub fn receive(&mut self,d:Delivery,locked:bool) {
+    pub(crate) fn remember_reply(&mut self,event:&mut Event,at:i64,notify:bool) {
+        let Some(reply)=event.reply.take() else{return};
+        let duplicate=self.replies.iter_mut().find(|r|r.agent==event.agent && r.session==event.session && r.text==reply.text &&
+            (r.at==at || !r.turn.is_empty() && r.turn==reply.turn ||
+             (r.turn.is_empty()||reply.turn.is_empty()) && r.at.abs_diff(at)<=15_000));
+        if let Some(previous)=duplicate{
+            if previous.turn.is_empty(){previous.turn=reply.turn;}
+            if previous.workspace.is_empty(){previous.workspace=event.workspace.clone();}
+            return;
+        }
+        let id=self.next();
+        let item=AgentReply{id,agent:event.agent,session:event.session.clone(),workspace:event.workspace.clone(),at,
+            summary:reply.preview(),asks:reply.asks_user(),text:reply.text,turn:reply.turn};
+        let position=self.replies.partition_point(|r|r.at>at);
+        self.replies.insert(position,item);
+        if notify{self.reply_queue.push_back(id);}
+        while self.replies.len()>96 {
+            let old=self.replies.pop_back().unwrap().id;
+            self.reply_queue.retain(|&queued|queued!=old);
+            if self.reply_selected==Some(old){self.reply_selected=None;self.reveal_reply=false;}
+        }
+    }
+    pub(crate) fn select_reply(&mut self,id:u64){
+        self.view=View::Agent;self.setup=false;self.overflow=false;
+        self.reply_selected=Some(id);self.reveal_reply=false;
+        self.reply_queue.retain(|&other|other!=id);
+    }
+    pub fn receive(&mut self,mut d:Delivery,locked:bool) {
+        let now=chrono::Utc::now().timestamp_millis();
+        self.remember_reply(&mut d.event,now,!locked);
         let event=d.event.clone();let id=self.next();
         if !self.hook_sources.contains(&event.agent){self.hook_sources.push(event.agent);}
         let previous=self.sessions.iter().find(|s|s.event.agent==event.agent&&s.event.session==event.session);
@@ -202,14 +237,15 @@ impl Desk {
     }
     #[cfg(windows)]
     pub fn poll_local(&mut self,ctx:&eframe::egui::Context,prefs:&crate::dabai::Preferences,quiet:bool){
-        let mask=(prefs.enabled(Agent::Codex),prefs.enabled(Agent::WorkBuddy));
-        if !prefs.local_activity||quiet||mask==(false,false){self.monitor=None;return;}
+        let mask=(prefs.enabled(Agent::Codex),prefs.enabled(Agent::WorkBuddy),prefs.enabled(Agent::Claude));
+        if !prefs.local_activity||quiet||mask==(false,false,false){self.monitor=None;return;}
         if self.monitor.as_ref().is_none_or(|monitor|monitor.mask!=mask){
             self.monitor=Some(crate::local_sessions::Monitor::start(mask,ctx.clone()));
         }
         while let Some(batch)=self.monitor.as_ref().and_then(|m|m.events.try_recv().ok()){
             for sample in batch{
-                let e=sample.event;
+                let mut e=sample.event;
+                self.remember_reply(&mut e,sample.at,sample.notify);
                 if !self.local_sources.contains(&e.agent){self.local_sources.push(e.agent);}
                 let prior=self.sessions.iter().position(|s|s.event.agent==e.agent&&s.event.session==e.session);
                 if self.approvals.iter().any(|a|a.delivery.event.agent==e.agent&&a.delivery.event.session==e.session){continue;}
@@ -263,6 +299,8 @@ impl Desk {
         match self.view {
             View::Agent if self.setup=>312.0,
             View::Agent if !self.approvals.is_empty()=>278.0,
+            View::Agent if self.reply_selected.is_some()=>self.replies.iter().find(|r|Some(r.id)==self.reply_selected)
+                .map_or(176.0,|r|if preview||self.reveal_reply{(142.0+17.0*r.text.lines().map(|l|l.chars().count().max(1).div_ceil(28).min(16)).take(18).sum::<usize>() as f32).clamp(174.0,330.0)}else{165.0}),
             View::Agent if self.sessions.is_empty()=>196.0,
             View::Agent=> (118.0+44.0*self.sessions.len() as f32).clamp(176.0,310.0),
             View::Messages=>if let Some(m)=self.inbox.iter().find(|m|Some(m.id)==self.selected){

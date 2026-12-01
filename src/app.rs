@@ -44,6 +44,7 @@ pub const CALENDAR_PAGE: usize = 7;
 pub const WEATHER_PAGE: usize = 8;
 pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
+pub const PAYROLL_PAGE: usize = 11;
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
@@ -89,13 +90,13 @@ fn pill_shadow(painter:&egui::Painter,rect:Rect,radius:f32,strength:f32){
         painter.rect_filled(r,radius+grow*0.8,Color32::from_black_alpha((255.0*a*strength) as u8));
     }
 }
-pub(crate) const PAGE_NAMES: [&str; 11] = ["音乐", "专注", "健康", "中转站", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备"];
-const PAGE_NAMES_ENGLISH: [&str; PAGE_NAMES.len()] = ["Music", "Focus", "Health", "Shelf", "Tasks", "Mail", "AI Usage", "Calendar", "Weather", "Performance", "Wireless"];
+pub(crate) const PAGE_NAMES: [&str; 12] = ["音乐", "专注", "健康", "中转站", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备", "实时工资"];
+const PAGE_NAMES_ENGLISH: [&str; PAGE_NAMES.len()] = ["Music", "Focus", "Health", "Shelf", "Tasks", "Mail", "AI Usage", "Calendar", "Weather", "Performance", "Wireless", "Live Pay"];
 pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
     "music", "focus", "health", "shelf", "tasks", "mail", "quota", "calendar", "weather",
-    "performance", "wireless",
+    "performance", "wireless", "payroll",
 ];
-pub(crate) const PAGE_SETTINGS_TABS: [usize; 11] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS];
+pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,20];
 
 // ---------- 动效参数 ----------
 /// 悬停意图缓冲：光标停留这么久才真正展开（期间药丸轻微胀大作为反馈），防误触。
@@ -1069,6 +1070,7 @@ pub struct App {
     pub(crate) weather: crate::weather::State,
     pub(crate) weather_source: crate::weather_source_ui::State,
     pub(crate) resident: bar::Motion,
+    pub(crate) payroll:crate::payroll::Cache,
     pub(crate) performance: crate::performance::Monitor,
     pub(crate) resident_power: (Option<u8>,bool),
 }
@@ -1262,7 +1264,7 @@ impl App {
             quota: crate::quota_ui::State::load(),
             weather,
             weather_source,
-            performance: Default::default(), resident: Default::default(), resident_power:(None,false),
+            payroll:Default::default(), performance: Default::default(), resident: Default::default(), resident_power:(None,false),
         }
     }
 
@@ -1272,7 +1274,7 @@ impl App {
         let store = self.plugins.wireless_store();
 
         #[cfg(not(feature = "sdk-js"))]
-        let store = crate::bt::compat::Store::default();
+        let store = crate::bt::compat::Store::shipped();
         store.with_component(self.wireless_enhancement.clone())
     }
 
@@ -2275,6 +2277,7 @@ impl App {
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn notice_size(&self,a:&Alert)->(f32,f32) {
+        if a.keyboard_hud(){return (crate::extras::KEYBOARD_HUD_WIDTH,BAR_H);}
         if matches!(a.source, crate::extras::AlertSource::MailCode(..)) { return (270.0,60.0); }
         let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.source==crate::extras::AlertSource::Internal && a.title=="蓝牙设备"{(HUD_W,48.0)}else if a.is_hud(){(HUD_W,38.0)}else{(334.0,44.0)};
         (width,height)
@@ -2292,7 +2295,7 @@ impl App {
         }else{mail}
     }
     fn base_size(&self) -> (f32, f32) {
-        if !self.open && self.dabai.peek.is_some(){return (248.0,57.0);}
+        if !self.open && self.dabai.peek.is_some(){return crate::desk_ui::MESSAGE_BANNER;}
         if !self.compact_notices()&&!self.open {
             if let Some(a)=&self.notice {let (width,height)=self.notice_size(a);return (width+self.pet_space(),height);}
         }
@@ -2386,7 +2389,7 @@ impl App {
             }
             if self.page==TODO_PAGE && self.plugins.has_card(){return PH+46.0;}
         }
-        if self.page==PERFORMANCE_PAGE {if self.performance_view()==crate::performance::View::Overview{crate::performance_ui::OVERVIEW_H}else{crate::performance_ui::PAGE_H}}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
+        if self.page==PERFORMANCE_PAGE {if self.performance_view()==crate::performance::View::Overview{crate::performance_ui::OVERVIEW_H}else{crate::performance_ui::PAGE_H}}else if self.page==BLUETOOTH_PAGE {194.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==PAYROLL_PAGE{169.0}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
     }
 
     // ---------------------------------------------------------------
@@ -2475,6 +2478,8 @@ impl App {
         self.performance.tick(self.module_on(PERFORMANCE_PAGE),performance_visible,performance_detail,self.settings.performance_temperature,&ctx);
         // 鼠标移开收起再移回来，接着看刚才的详情；切到别的页面才回到设置里的起始页。
         if self.page!=PERFORMANCE_PAGE {self.performance.view=None;}
+        self.tick_payroll(&ctx);
+        if self.payroll_pinned(){let width=self.payroll_pin_width(&ctx);layout.append_slot(bar::PAYROLL,width);}
         if performance_bar {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order));}
         for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
         let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
@@ -2643,7 +2648,12 @@ impl App {
         self.page_scroll_area=self.page_scroll_area.filter(|area|self.open && !self.hover_lock
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
-        let page_hover=inside || self.page_scroll_area.is_some();
+        let over_pet=!self.open && self.pet_enabled() && self.notice.is_none() && self.dabai.peek.is_none()
+            && ctx.read_response(egui::Id::new(("card",true,"dabai-pet-touch")))
+                .is_some_and(|r|env.cursor.is_some_and(|p|r.interact_rect.contains(p)));
+        if over_pet && ctx.input(|i|i.pointer.primary_down()) {self.dabai.pet_gesture_until=env.t+2.0;}
+        let pet_handling_tap=over_pet && env.t<self.dabai.pet_gesture_until;
+        let page_hover=inside && !pet_handling_tap || self.page_scroll_area.is_some();
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
         let on_notice=env.cursor.is_some_and(|c|previous_circles.iter().any(|s|crate::activity_indicators::contains(s.bounds,c)) || badge.into_iter().chain(notice).any(|mut r|{
             if self.open {
@@ -2759,12 +2769,12 @@ impl App {
         let was_open = self.open;
         self.idle_edge(&ctx,inside,env.t,self.drag_hot||plugin_drop_hovered);
         let grip_press=self.dabai.hidden&&inside&&ctx.input(|i|i.pointer.primary_pressed());
-        let capsule_click=!self.open && inside && self.notice.is_none() && self.dabai.peek.is_none()
+        let capsule_click=!self.open && inside && !over_pet && self.notice.is_none() && self.dabai.peek.is_none()
             && self.position_drag.is_none() && ctx.input(|i|i.pointer.button_clicked(egui::PointerButton::Primary));
         let explicit_open=grip_press || capsule_click;
         if explicit_open {self.hover_lock=false;self.hover_since=Some(env.t-3.0);}
         let want=explicit_open||(want&&(!self.dabai.hidden||!self.settings.dabai.click_only||self.drag_hot));
-        self.morph(want, inside, env.t, dt);
+        self.morph(want, inside, env.t, dt, over_pet);
         if self.open {self.dabai.hidden=false;self.dabai.last_touch=Some(env.t);}
         // 长条收窄后仍认原来的悬停位置，实际点击和滚轮继续按展开面板命中。
         if can_keep_hover && !was_open && self.open && hover_wants_open && !self.drag_hot {
@@ -2897,7 +2907,7 @@ impl App {
             let overlay=Card::new(ui,panel.min,clip);
             top_bar_notice=Some(panel);self.draw_message_peek(&overlay,&mut cmds);
         }else if fading_hud {
-            let from=self.resident.target.width;let to=HUD_W+self.pet_space();
+            let from=self.resident.target.width;let to=self.hud_notice.as_ref().map(|a|self.notice_size(a).0).unwrap_or(HUD_W)+self.pet_space();
             let width_progress=if (to-from).abs()<1.0 {if banner{1.0}else{0.0}}else{((self.w.pos-from)/(to-from)).clamp(0.0,1.0)};
             let (opacity,header_opacity)=if banner {(self.hud_alpha*smoothstep(0.45,0.85,width_progress),1.0-smoothstep(0.05,0.40,width_progress))}
                 else {(self.hud_alpha*smoothstep(0.20,0.60,width_progress),1.0-smoothstep(0.05,0.25,width_progress))};
@@ -2974,10 +2984,14 @@ impl App {
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
             let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
             let face_card=base.scaled(cx-origin.x,15.0,fit).shifted(0.0,y);
-            let pet_x=cx-origin.x+self.resident.position(bar::PET);
-            if !self.open && self.notice.is_none() && face_card.hit(pet_x-18.0,3.0,36.0,24.0,"dabai-pet-touch").on_hover_text("大白").clicked(){
-                const TOUCH:[usize;12]=[2,3,4,15,16,18,17,6,7,20,25,26];
-                self.react_face(TOUCH[self.dabai.taps%TOUCH.len()]);self.dabai.taps=self.dabai.taps.wrapping_add(1);
+            let resident_x=cx-origin.x+self.resident.position(bar::PET);
+            let pet_x=if !self.compact_notices() && !self.open && self.hud_notice.as_ref().is_some_and(|a|a.keyboard_hud()){
+                lerp(resident_x,panel.left()-origin.x+self.pet_space()/2.0,self.hud_alpha)
+            }else{resident_x};
+            if !self.open && self.notice.is_none(){
+                let tap=face_card.hit(pet_x-18.0,3.0,36.0,24.0,"dabai-pet-touch").on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("轻点打招呼，双击抱心");
+                if tap.clicked(){self.touch_dabai(tap.double_clicked());}
             }
             self.pet.select_face(self.face_index(),self.t);
             self.pet.draw(&face_card.faded(pet_alpha),pet_x,self.t,palette);
@@ -3881,7 +3895,7 @@ impl App {
     }
 
     /// 悬停状态机：意图缓冲 → 弹簧展开 → 离开延迟 → 临界阻尼收起；全程可打断。
-    fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32) {
+    fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32, over_pet:bool) {
         let (bw, bh) = self.base_size();
         if self.position_drag.is_some() {
             // 拿起后面板快速收成常驻形态；放大效果由 `drag_scale` 叠加在外形上。
@@ -3898,7 +3912,7 @@ impl App {
         } else if want {
             self.leave_since = None;
             let since = *self.hover_since.get_or_insert(t);
-            let intent=if self.dabai.hidden{self.settings.dabai.dwell.clamp(0.1,2.0) as f64}else if self.effective_minimal() {MINIMAL_HOVER_INTENT}else{HOVER_INTENT};
+            let intent=if self.dabai.hidden{self.settings.dabai.dwell.clamp(0.1,2.0) as f64}else if self.effective_minimal() {MINIMAL_HOVER_INTENT}else if over_pet{0.75}else{HOVER_INTENT};
             if !self.open && (self.drag_hot || t - since >= intent) {
                 if !self.drag_hot {
                     self.open_context_page();
@@ -4139,6 +4153,7 @@ impl App {
                 crate::desk_ui::icon(&c,"bot",left,8.0,14.0,self.tab_color(&crate::dabai::Tab::Agent));
                 c.text(left+18.0,19.0,&c.fit(title,11.0,W::Semibold,width-18.0),11.0,W::Semibold,theme::WHITE,H::Left);
             }
+            if let Some(x)=layout.x[bar::PAYROLL]{self.payroll_bar(&c,local_cx+x,layout.widths[bar::PAYROLL]);}
             if let Some(x)=layout.x[bar::PERFORMANCE] {self.performance_bar(&c,local_cx+x);}
             self.draw_wireless_bar(&c,local_cx,&layout);
             if let Some(x)=layout.x[bar::WEATHER] { self.draw_pill_weather(&c,local_cx+x,&layout); }
@@ -4413,6 +4428,7 @@ impl App {
         }
         let (a, b, col) = match page {
             0 | CALENDAR_PAGE => return,
+            PAYROLL_PAGE => (crate::tr!("实时","Live "),crate::tr!("工资","Pay"), crate::payroll::ACCENT),
             1 => (crate::tr!("番茄", "Pomodoro"), crate::tr!("专注", ""), theme::RED_TOP),
             // 健康页的标题由页面自己画（「健康提醒」+ 喝水/久坐分段切换）。
             2 => return,
@@ -4578,6 +4594,7 @@ impl App {
             8 => self.page_weather(c,&actions,env,cmds),
             BLUETOOTH_PAGE => self.page_wireless(c,env),
             CALENDAR_PAGE => self.page_calendar(c,header,env),
+            PAYROLL_PAGE => self.payroll_page(c),
             _ => self.page_settings(c),
         }
     }

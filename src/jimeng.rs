@@ -10,6 +10,24 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 pub(crate) const BRAND:Color32=Color32::from_rgb(62,195,205);
 
+// The three account cards share their column edges, row centers and footer baseline.
+pub(crate) const LEFT:f32 = 44.0;
+pub(crate) const RIGHT:f32 = 373.0;
+pub(crate) const FOOTER_Y:f32 = 150.0;
+pub(crate) fn details_grid(c:&Card,lines:&[(String,String)],color:Color32){
+    c.seg((219.0,65.0),(219.0,134.0),0.8,Color32::from_white_alpha(43));
+    for (i,(key,value)) in lines.iter().take(3).enumerate(){
+        let y=75.0+22.0*i as f32;
+        c.circle(233.0,y,2.1,color);
+        c.centered_text(241.0,y,&c.fit(key,10.5,W::Regular,65.0),10.5,W::Regular,theme::GRAY,H::Left);
+        c.centered_text(RIGHT,y,&c.fit(value,11.0,W::Semibold,82.0),11.0,W::Semibold,theme::WHITE,H::Right);
+    }
+}
+pub(crate) fn footer(c:&Card,id:&str,text:&str,tip:&str,tint:Color32){
+    c.centered_text(LEFT,FOOTER_Y,&c.fit(text,10.5,W::Regular,167.0),10.5,W::Regular,tint,H::Left);
+    c.hit(LEFT,FOOTER_Y-9.0,167.0,18.0,("quota-footer",id)).on_hover_text(tip);
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub selected: bool,
@@ -47,16 +65,13 @@ pub(crate) fn amount(n:f64)->String{
     if !fraction.is_empty(){out.push('.');out.push_str(fraction);}out
 }
 pub(crate) fn summary(c:&Card,label:&str,value:&str,status:&str,lines:&[(String,String)],color:Color32){
-    c.seg((219.0,66.0),(219.0,148.0),0.7,Color32::from_white_alpha(40));
-    c.text(44.0,80.0,label,10.0,W::Regular,theme::GRAY,H::Left);
+    details_grid(c,lines,color);
+    c.centered_text(LEFT,75.0,label,10.5,W::Regular,theme::GRAY,H::Left);
     let size=if value.chars().count()>10{18.0}else{27.0};
-    c.text(43.0,113.0,&c.fit(value,size,W::Semibold,167.0),size,W::Semibold,color,H::Left);
-    c.text(44.0,139.0,&c.fit(status,9.5,W::Regular,167.0),9.5,W::Regular,theme::DIM,H::Left);
-    for (i,(k,v)) in lines.iter().take(3).enumerate(){
-        let y=83.0+23.0*i as f32;
-        c.circle(234.0,y-3.0,2.0,color);
-        c.text(242.0,y,&c.fit(k,10.0,W::Regular,66.0),10.0,W::Regular,theme::GRAY,H::Left);
-        c.text(373.0,y,&c.fit(v,10.5,W::Semibold,70.0),10.5,W::Semibold,theme::WHITE,H::Right);
+    c.centered_text(LEFT,101.0,&c.fit(value,size,W::Semibold,167.0),size,W::Semibold,color,H::Left);
+    if !status.is_empty(){
+        c.centered_text(LEFT,125.0,&c.fit(status,10.0,W::Regular,167.0),10.0,W::Regular,theme::GRAY,H::Left);
+        c.hit(LEFT,117.0,167.0,16.0,"quota-credit-status").on_hover_text(status);
     }
 }
 impl App {
@@ -121,18 +136,19 @@ impl App {
         let value=state.balance.map(amount).unwrap_or_else(||"—".into());
         let status=if state.busy.is_some(){"正在查询".into()}else if !state.error.is_empty()&&state.balance.is_some(){format!("上次记录 · {}",state.checked)}else if state.balance.is_some(){format!("{} 更新",state.checked)}else{"即梦画布 CLI".into()};
         let label=if state.busy.is_some(){"查询中"}else if !self.settings.dabai.jimeng_enabled && state.balance.is_some(){"已暂停"}else if !state.error.is_empty(){"需处理"}else if state.balance.is_some(){"已连接"}else{"待连接"};
-        summary(c,"可用积分",&value,&status,&[("账户来源".into(),"即梦画布".into()),("连接状态".into(),label.into())],BRAND);
+        let note=if state.busy.is_some(){&state.notice}else{&state.error};
+        summary(c,"可用积分",&value,note,&[("账户来源".into(),"即梦画布".into()),("连接状态".into(),label.into())],BRAND);
+        footer(c,"jimeng",&status,&status,theme::GRAY);
         let needs_login=state.balance.is_none() || !state.error.is_empty() || !self.settings.dabai.jimeng_enabled;
         let action=if state.busy.is_some(){"连接中…"}else if needs_login{"登录即梦"}else{"刷新积分"};
-        if c.hit(232.0,119.0,65.0,22.0,"jimeng-connect").on_hover_text(&state.error).clicked(){
+        let primary=c.hit(231.0,FOOTER_Y-10.0,70.0,20.0,"jimeng-connect").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let settings=c.hit(307.0,FOOTER_Y-10.0,66.0,20.0,"jimeng-settings").on_hover_cursor(egui::CursorIcon::PointingHand);
+        c.centered_text(241.0,FOOTER_Y,action,10.5,W::Semibold,if primary.hovered(){BRAND}else{theme::WHITE},H::Left);
+        c.centered_text(RIGHT,FOOTER_Y,"接入设置",10.5,W::Regular,if settings.hovered(){theme::WHITE}else{theme::GRAY},H::Right);
+        if primary.on_hover_text(&state.error).clicked(){
             if needs_login {self.connect_jimeng(c.ui.ctx());} else {self.refresh_jimeng(c.ui.ctx());}
         }
-        c.text(240.0,134.0,action,10.0,W::Semibold,theme::WHITE,H::Left);
-        if c.hit(305.0,119.0,62.0,22.0,"jimeng-settings").clicked(){self.open_feature_settings(6);}
-        c.text(316.0,134.0,"接入设置",10.0,W::Regular,theme::GRAY,H::Left);
-        let state=&self.dabai.jimeng;
-        let note=if state.busy.is_some(){&state.notice}else{&state.error};
-        if !note.is_empty(){c.text(44.0,162.0,&c.fit(note,9.5,W::Regular,325.0),9.5,W::Regular,theme::GRAY,H::Left);}
+        if settings.clicked(){self.open_feature_settings(6);}
         if self.settings.dabai.jimeng_enabled && self.dabai.jimeng.last.is_none_or(|t|t.elapsed()>=Duration::from_secs(300)){self.refresh_jimeng(c.ui.ctx());}
     }
     pub(crate) fn jimeng_settings(&mut self,ui:&mut egui::Ui){

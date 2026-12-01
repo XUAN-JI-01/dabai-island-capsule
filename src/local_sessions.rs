@@ -1,5 +1,7 @@
 //! Read activity from desktop clients that can run without invoking a user hook.
-//! Only lifecycle metadata reaches the UI. A local observation can never answer an approval.
+//! Lifecycle and visible assistant replies reach the UI. Observations cannot answer approvals.
+#[path="agent_reply_files.rs"]
+mod reply_files;
 use crate::agent_bridge::{Agent, Event, Stage};
 use std::{
     collections::HashMap,
@@ -107,6 +109,7 @@ fn event(agent: Agent, id: &str, cwd: &str, stage: Stage) -> Event {
         stage,
         activity: stage.label().into(),
         details: String::new(),
+        reply: None,
     }
 }
 
@@ -230,6 +233,8 @@ fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 4]> {
 
 #[derive(Default)]
 pub(crate) struct Scan {
+    claude_files:reply_files::Transcripts,
+    buddy_files:reply_files::Transcripts,
     // Per file, start the next read at the end of the last complete line.
     cursors: HashMap<PathBuf, (u64, u64, Option<std::time::SystemTime>)>,
     work_times: HashMap<String, (i64, Stage)>,
@@ -244,6 +249,7 @@ impl Scan {
     ) -> Vec<Observation> {
         let mut activity = Vec::new();
         if let Some(root) = buddy {
+            self.buddy_files.read(root,Agent::WorkBuddy,now,notify,&mut activity);
             let sql=c"SELECT id,cwd,status,updated_at FROM sessions WHERE deleted_at IS NULL AND updated_at >= (strftime('%s','now')-86400)*1000 ORDER BY updated_at DESC LIMIT 32";
             let rows = metadata(&root.join("workbuddy.db"), sql);
             for [id, cwd, status, date] in rows {
@@ -320,6 +326,17 @@ impl Scan {
                     };
                     self.cursors
                         .insert(path, (from + end as u64, len, modified));
+                    let mut replies=Vec::new();
+                    for line in bytes[skip..end].split(|&c|c==b'\n'){
+                        if !line.windows(7).any(|s|s==b"message"){continue;}
+                        let Ok(record)=serde_json::from_slice::<serde_json::Value>(line) else{continue};
+                        let Some(reply)=crate::agent_reply::from_record(Agent::Codex,&record) else{continue};
+                        let Some(at)=crate::agent_reply::timestamp(&record) else{continue};
+                        if now.saturating_sub(at)>=86_400_000{continue;}
+                        let mut e=event(Agent::Codex,&id,&cwd,Stage::Complete);e.reply=Some(reply);
+                        replies.push(Observation{event:e,at,notify:notify && now.abs_diff(at)<120_000});
+                    }
+                    if notify{activity.extend(replies);}else if let Some(last)=replies.pop(){activity.push(last);}
                     if let Some((at, stage)) = bytes[skip..end]
                         .rsplit(|b| *b == b'\n')
                         .find_map(rollout_stage)
@@ -342,12 +359,12 @@ impl Scan {
 }
 
 pub(crate) struct Monitor {
-    pub mask: (bool, bool),
+    pub mask: (bool, bool, bool),
     pub events: mpsc::Receiver<Vec<Observation>>,
     _stop: mpsc::Sender<()>,
 }
 impl Monitor {
-    pub fn start(mask: (bool, bool), ctx: eframe::egui::Context) -> Self {
+    pub fn start(mask: (bool, bool, bool), ctx: eframe::egui::Context) -> Self {
         let (stop, shutdown) = mpsc::channel();
         let (output, events) = mpsc::channel();
         std::thread::spawn(move || {
@@ -357,16 +374,19 @@ impl Monitor {
             let codex = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex"));
-            let buddy = home.join(".workbuddy");
+            let buddy=std::env::var_os("WORKBUDDY_CONFIG_DIR").filter(|v|!v.is_empty()).map(PathBuf::from).unwrap_or_else(||home.join(".workbuddy"));
+            let claude=std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v|!v.is_empty()).map(PathBuf::from).unwrap_or_else(||home.join(".claude"));
             let mut scan = Scan::default();
             let mut notify = false;
             loop {
-                let next = scan.read(
+                let now=chrono::Utc::now().timestamp_millis();
+                let mut next = scan.read(
                     mask.0.then_some(codex.as_path()),
                     mask.1.then_some(buddy.as_path()),
-                    chrono::Utc::now().timestamp_millis(),
+                    now,
                     notify,
                 );
+                if mask.2{scan.claude_files.read(&claude,Agent::Claude,now,notify,&mut next);next.sort_by_key(|o|o.at);}
                 if !next.is_empty() {
                     if output.send(next).is_err() {
                         break;
@@ -394,6 +414,41 @@ impl Monitor {
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn capsule_desk_visible_replies_from_local_files_restore_silently_then_notify() {
+        let now=chrono::Utc::now();
+        let time=now.timestamp_millis();
+        let root=std::env::temp_dir().join(format!("reply-fixture-{}-{time}",std::process::id()));
+        let id="12345678-1234-1234-1234-123456789abc";
+        let day=root.join("sessions").join(now.format("%Y/%m/%d").to_string());
+        let project=root.join("projects").join("example");
+        for dir in [&day,&project]{fs::create_dir_all(dir).unwrap();}
+        let codex=day.join(format!("rollout-test-{id}.jsonl"));
+        let buddy=project.join(format!("{id}.jsonl"));
+        let row=|body:&str|serde_json::json!({"timestamp":now.to_rfc3339(),"type":"event_msg","payload":{"type":"agent_message","message":body,"phase":"final_answer"}}).to_string();
+        fs::write(&codex,format!("{}\n",row("历史回复"))).unwrap();
+        fs::write(&buddy,b"").unwrap();
+        let mut scan=Scan::default();
+        let history=scan.read(Some(&root),Some(&root),time,false);
+        assert!(history.iter().any(|o|!o.notify && o.event.reply.as_ref().is_some_and(|r|r.text=="历史回复")));
+        let live=serde_json::json!({"timestamp":time,"type":"message","sessionId":id,"id":"turn-1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"积分已更新"},{"type":"reasoning","text":"私有内容"}]});
+        fs::write(&buddy,live.to_string()).unwrap();
+        assert!(scan.read(Some(&root),Some(&root),time+100,true).is_empty());
+        writeln!(fs::OpenOptions::new().append(true).open(&buddy).unwrap()).unwrap();
+        writeln!(fs::OpenOptions::new().append(true).open(&codex).unwrap(),"{}",row("新的完整答复")).unwrap();
+        let batch=scan.read(Some(&root),Some(&root),time+300,true);
+        for (agent,body) in [(Agent::Codex,"新的完整答复"),(Agent::WorkBuddy,"积分已更新")]{
+            assert!(batch.iter().any(|o|o.notify && o.event.agent==agent && o.event.session==id && o.event.reply.as_ref().is_some_and(|r|r.text==body)));
+        }
+        assert!(scan.read(Some(&root),Some(&root),time+600,true).is_empty());
+        let claude=serde_json::json!({"timestamp":now.to_rfc3339(),"sessionId":id,"type":"assistant","message":{"id":"turn","content":[{"type":"thinking","thinking":"内部内容"},{"type":"text","text":"这是给用户的答复。"}]}});
+        fs::write(&buddy,format!("{claude}\n")).unwrap();
+        let mut samples=Vec::new();
+        scan.claude_files.read(&root,Agent::Claude,time+800,false,&mut samples);
+        assert_eq!(samples[0].event.reply.as_ref().unwrap().text,"这是给用户的答复。");
+        assert!(!samples[0].notify);
+    }
 
     fn fixture_sql(path: &Path, sql: &str) {
         let filename = CString::new(path.to_str().unwrap()).unwrap();

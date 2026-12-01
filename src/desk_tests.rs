@@ -6,7 +6,7 @@ use std::{sync::{atomic::AtomicBool,mpsc,Arc},time::Instant};
 fn event(agent:Agent,session:&str,stage:Stage,activity:&str)->(Delivery,mpsc::Receiver<u8>){
     let (tx,rx)=mpsc::sync_channel(1);
     (Delivery{event:Event{agent,session:session.into(),workspace:"大白的岛".into(),stage,activity:activity.into(),
-        details:if stage==Stage::Approval{"{\n  \"command\": \"cargo check --offline\"\n}".into()}else{String::new()}},
+        reply:None,details:if stage==Stage::Approval{"{\n  \"command\": \"cargo check --offline\"\n}".into()}else{String::new()}},
         reply:(stage==Stage::Approval).then_some(tx),expires:Instant::now()+crate::agent_bridge::WAIT,alive:Arc::new(AtomicBool::new(true))},rx)
 }
 fn target()->Target{Target::Windows{app_id:String::new(),client:Some(crate::messenger::Messenger::Feishu),unread:None,chat:"项目协作组".into()}}
@@ -112,12 +112,18 @@ fn capsule_desk_one_click_connections_show_actual_first_session(){
     assert_eq!(std::fs::read(&file).unwrap(),b"invalid-json");
 }
 fn capture(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str){
+    capture_at(h,raster,filename,Some(Pos2::new(WIN_W/2.0,12.0)));
+}
+fn capture_at(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str,cursor:Option<Pos2>){
     let width=WIN_W as usize;let height=WIN_H as usize;
     let mut final_shape=None;
-    for _ in 0..60{
+    let pending=h.preview_textures.get_or_insert_with(Default::default);
+    raster.update_textures(&std::mem::take(pending));
+    for frame in 0..60{
         h.t+=1.0/60.0;
-        let env=Env{t:h.t,clock:"17:49:00".into(),today:"2026-11-30".into(),date:"11月30日 周一".into(),cursor:Some(Pos2::new(WIN_W/2.0,12.0)),..Default::default()};
-        let out=h.ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H))),time:Some(h.t),focused:true,..Default::default()},|ctx|{
+        let env=Env{t:h.t,clock:"17:49:00".into(),today:"2026-11-30".into(),date:"11月30日 周一".into(),cursor,..Default::default()};
+        let events=if frame==0{vec![egui::Event::PointerGone]}else{vec![]};
+        let out=h.ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H))),time:Some(h.t),focused:true,events,..Default::default()},|ctx|{
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{h.app.frame(ui,Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H)),&env);});
         });
         raster.update_textures(&out.textures_delta);final_shape=Some(out.shapes);
@@ -128,11 +134,16 @@ fn capture(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str){
         let atlas=h.ctx.fonts(|fonts|fonts.image());
         raster.update_textures(&egui::TexturesDelta{set:vec![(egui::TextureId::Managed(0),egui::epaint::ImageDelta::full(atlas,egui::TextureOptions::LINEAR))],free:vec![]});
         raster.buf.fill([0.;4]);raster.draw(&h.ctx.tessellate(h.shapes.clone(),1.0),1.0);
-        let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+        let rgba=raster.buf.iter().flat_map(|p|{
+            let [r,g,b,a]=p.map(|v|(v.clamp(0.0,1.0)*255.0).round() as u8);
+            egui::Color32::from_rgba_premultiplied(r,g,b,a).to_srgba_unmultiplied()
+        }).collect();
         let im=image::RgbaImage::from_raw(width as u32,height as u32,rgba).unwrap();
         let rect=if h.app.dabai.peek.is_some()&&!h.app.open{
-            Rect::from_min_size(egui::pos2((WIN_W-266.0)/2.0,0.0),egui::vec2(266.0,74.0))
-        }else{egui::Rect::from_min_size(egui::pos2((WIN_W-crate::app::PW)/2.0-9.0,0.0),egui::vec2(crate::app::PW+18.0,h.app.expanded_height()+12.0))};
+            let (w,h)=crate::desk_ui::MESSAGE_BANNER;
+            Rect::from_min_size(egui::pos2((WIN_W-w)/2.0-1.0,0.0),egui::vec2(w+2.0,h+12.0))
+        }else if !h.app.open{Rect::from_min_size(Pos2::ZERO,egui::vec2(WIN_W,40.0))}
+        else{egui::Rect::from_min_size(egui::pos2((WIN_W-crate::app::PW)/2.0-9.0,0.0),egui::vec2(crate::app::PW+18.0,h.app.expanded_height()+12.0))};
         let shot=image::imageops::crop_imm(&im,rect.left().max(0.0) as u32,0,rect.width() as u32,rect.height() as u32).to_image();
         shot.save(std::path::Path::new(&dir).join(filename)).unwrap();
     }
@@ -173,18 +184,30 @@ fn capsule_desk_native_hover_preemption_and_actions(){
 }
 
 #[test]
-fn capsule_desk_dabai_small_private_peek_and_click() {
+fn capsule_desk_message_banner_privacy_read_and_close() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_shape=crate::model::IslandShape::Pill;
     h.app.settings.notification_preview=false;
+    h.app.settings.skin=crate::model::Skin::GlassDark;
     h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
-    h.app.desk.add("微信","测试联系人","这段话不应显示",target(),false,false);
+    let wechat=||Target::Windows{app_id:String::new(),client:Some(crate::messenger::Messenger::Wechat),unread:None,chat:String::new()};
+    h.app.desk.add("微信","示例联系人","这段话不应显示",wechat(),false,false);
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
     capture(&mut h,&mut raster,"peek.png");
     assert!(h.app.dabai.peek.is_some()&&!h.app.open);
     let labels:Vec<_>=h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect();
-    assert!(labels.iter().any(|x|x.contains("你收到了一条新消息")));
+    assert!(labels.contains(&"有新消息 · 请到微信查看") && labels.contains(&"查看") && labels.contains(&"关闭"));
     assert!(!labels.iter().any(|x|x.contains("联系人")||x.contains("这段话")||x.contains("定位原会话")));
+    assert_eq!((h.app.w.target,h.app.h.target),crate::desk_ui::MESSAGE_BANNER);
+    h.click_text("关闭");h.frame(vec![]);
+    assert!(!h.app.open && h.app.dabai.peek.is_none() && h.app.desk.inbox[0].unread);
+    h.app.settings.notification_preview=true;
+    h.app.desk.add("微信","项目协作组","明天下午的方案评审改在三号会议室，记得带电脑。",wechat(),false,true);
+    capture(&mut h,&mut raster,"peek-content.png");
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("项目协作组"))));
+    let texts=["明天下午","查看","关闭"].map(|label|h.shapes.iter().find_map(|s|match &s.shape{
+        egui::Shape::Text(t) if t.galley.text().starts_with(label)=>Some(t.visual_bounding_rect()),_=>None}).unwrap());
+    assert!(texts[0].right()<texts[1].left() && texts[1].right()<texts[2].left());
     h.frame(vec![]);h.click(h.hit.center()-egui::vec2(15.0,0.0));h.frame(vec![]);
     assert!(h.app.open && h.app.dabai.peek.is_none());assert_eq!(h.app.desk.view,View::Messages);
     assert_eq!(h.app.desk.selected,Some(h.app.desk.inbox[0].id));
@@ -232,17 +255,20 @@ fn capsule_desk_dabai_reorders_by_holding_real_handle() {
 fn capsule_desk_dabai_settings_window_pages() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);
-    let output=Arc::new(std::sync::Mutex::new(None));let target=output.clone();
+    let output=Arc::new(std::sync::Mutex::new(None));let viewport_output=output.clone();
+    let events=Arc::new(std::sync::Mutex::new(Vec::new()));let pending=events.clone();
     egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
         let id=viewport.ids.this;
-        let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(720.0,620.0))),
+        let raw=egui::RawInput{viewport_id:id,focused:true,events:std::mem::take(&mut *pending.lock().unwrap()),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(720.0,620.0))),
             viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(1.0),..Default::default()})).collect(),..Default::default()};
-        *target.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+        *viewport_output.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
     });
     let mut raster=crate::preview_raster::Raster::new(720,620);
     for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","会话来源"]),
         (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","作者   XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
         (14,crate::settings_theme::SettingsTheme::Dark,vec!["贴边隐藏","永不自动贴边","闲置时贴边","仅点击唤出"]),
+        (6,crate::settings_theme::SettingsTheme::Dark,vec!["消息内容隐身","提醒总开关"]),
+        (20,crate::settings_theme::SettingsTheme::Dark,vec!["实时工资","月薪"]),
         (10,crate::settings_theme::SettingsTheme::Light,vec!["页面管理","功能页面","展开时显示功能图标"])]{
         h.app.settings_tab=tab;h.app.settings.settings_theme=mode;h.app.settings.dabai.auto_edge=true;
         for i in 0..4{
@@ -259,5 +285,22 @@ fn capsule_desk_dabai_settings_window_pages() {
             }
             raster.free_textures(&world.textures_delta);raster.free_textures(&child.textures_delta);
         }
+    }
+    h.app.settings_tab=6;h.app.settings.notification_preview=false;h.app.settings.notifications=false;
+    for expected in [true,false] {
+        if !expected {h.app.desk.add("微信","示例联系人","切换后须立即隐藏",target(),false,true);}
+        let mut frame=|events_in:Vec<egui::Event>|{
+            *events.lock().unwrap()=events_in;
+            let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+            output.lock().unwrap().take().unwrap().shapes
+        };
+        frame(vec![]);let shapes=frame(vec![]);
+        let title=shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()=="消息内容隐身" && s.clip_rect.contains_rect(t.visual_bounding_rect())=>Some(t.visual_bounding_rect()),_=>None}).expect("privacy switch is visible without scrolling");
+        let pos=shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Rect(r) if (r.rect.width()-34.).abs()<0.1 && (r.rect.height()-20.).abs()<0.1 && r.rect.left()>title.right()=>Some(r.rect.center()),_=>None})
+            .min_by(|a,b|(a.y-title.center().y).abs().total_cmp(&(b.y-title.center().y).abs())).unwrap();
+        for pressed in [true,false]{frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+        assert_eq!(h.app.settings.notification_preview,expected);
+        assert_eq!(crate::model::Settings::load().notification_preview,expected);
+        if !expected{assert!(h.app.desk.inbox[0].sender.is_empty() && h.app.desk.inbox[0].body.is_empty());}
     }
 }

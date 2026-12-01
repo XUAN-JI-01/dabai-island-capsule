@@ -76,12 +76,42 @@ fn capsule_desk_release_pages_in_native_renderer(){
     h.app.settings.dabai.jimeng_enabled=true;h.app.dabai.jimeng.last=Some(std::time::Instant::now());
     h.app.dabai.jimeng.selected=true;h.app.dabai.jimeng.balance=Some(2927.0);h.app.dabai.jimeng.checked="17:49".into();
     h.app.reveal_unread();
-    for (page,file) in [(6,"release-quota.png"),(7,"release-calendar.png"),(9,"release-performance.png")]{
+    h.app.settings.dabai.payroll=serde_json::from_value(serde_json::json!({"monthly":17600.,"start":"00:00","end":"23:59","days":[true,true,true,true,true,true,true],"breaks":[],"payday":10})).unwrap();
+    for (page,file) in [(6,"release-quota.png"),(7,"release-calendar.png"),(9,"release-performance.png"),(crate::app::PAYROLL_PAGE,"salary-native.png")]{
         h.app.show_page(page);capture(&mut h,&mut raster,file);
         assert_eq!(h.app.page(),page);
     }
     assert!(!h.app.toolbar(true).contains(&crate::dabai::Tab::Page(5)));
 }
+#[test]
+fn capsule_desk_keyboard_hud_and_pet_gestures() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.notifications=true;h.app.settings.input_language_hud=true;
+    h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.settings.pet=true;h.app.settings.minimal=false;
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    for (title,body,file) in [("键盘输入语言","英语","keyboard-language.png"),("大写锁定","已开启","keyboard-caps.png"),
+        ("小键盘锁定","已开启","keyboard-num.png"),("小键盘锁定","已关闭","keyboard-num-off.png")] {
+        h.app.alert(title,body,5,false);
+        capture_at(&mut h,&mut raster,file,None);
+        let active=h.app.notice.as_ref().expect("keyboard notice");
+        assert_eq!(active.title,title);
+        assert_eq!((h.app.w.target,h.app.h.target),(crate::extras::KEYBOARD_HUD_WIDTH+h.app.pet_space(),crate::app::BAR_H));
+        assert!((h.app.h.pos-crate::app::BAR_H).abs()<0.25);
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(body))));
+        for _ in 0..190{h.frame(vec![]);}
+    }
+    let point=h.ctx.read_response(egui::Id::new(("card",true,"dabai-pet-touch"))).unwrap().rect.center();
+    h.click(point);assert!(!h.app.open);assert_eq!(h.app.face_index(),3);
+    h.click(point);assert!(!h.app.open);assert_eq!(h.app.face_index(),20);
+    capture_at(&mut h,&mut raster,"pet-heart.png",None);
+    h.app.pet.state=crate::pet::PetState::Sleeping;h.app.touch_dabai(false);
+    assert_eq!(h.app.face_index(),1);assert!(h.app.pet.waking_until>h.t);
+    h.hover(point,3.2);assert!(h.app.open,"ordinary hover still opens the capsule");
+}
+
 #[test]
 fn capsule_desk_foreground_matches_visible_pages_and_explicit_messages() {
     use crate::dabai::Tab;
@@ -154,15 +184,16 @@ fn capsule_desk_hover_selects_the_account_under_the_pointer() {
     h.app.settings.dabai.jimeng_enabled=true;
     h.app.settings.dabai.jimeng_pinned=true;
     h.app.dabai.jimeng.last=Some(Instant::now());
-    h.app.dabai.jimeng.balance=Some(3153.0);
+    h.app.dabai.jimeng.balance=Some(1053.0);
     h.app.dabai.jimeng.checked="09:41".into();
     for (id,provider) in [("Codex",Provider::Codex),("WorkBuddy",Provider::WorkBuddy)] {
         h.app.quota.config.accounts.push(Account{id:id.into(),provider,alias:id.into(),source:Default::default(),slot:None,enabled:true,pinned:true});
-        let snapshot=if provider==Provider::Codex {Snapshot{plan:"Plus".into(),windows:vec![
-            Window{label:"5 小时".into(),seconds:Some(18_000),remaining:79.0,reset:None,amount:None},
-            Window{label:"本周".into(),seconds:Some(604_800),remaining:53.0,reset:None,amount:None}],..Default::default()}}
-            else{crate::quota::workbuddy::parse(&serde_json::json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":3260}],
-                "CreditGroups":[{"Kind":"plan_base","CycleRemainCapacity":3000},{"Kind":"benefit","CycleRemainCapacity":260}]}})).unwrap()};
+        let now=chrono::Utc::now().timestamp();
+        let snapshot=if provider==Provider::Codex {Snapshot{plan:"Plus".into(),at:now,windows:vec![
+            Window{label:"5 小时".into(),seconds:Some(18_000),remaining:79.0,reset:Some(now+4500),amount:None},
+            Window{label:"本周".into(),seconds:Some(604_800),remaining:53.0,reset:Some(now+259200),amount:None}],..Default::default()}}
+            else{crate::quota::workbuddy::parse(&serde_json::json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":3331.61}],
+                "CreditGroups":[{"Kind":"plan_base","CycleRemainCapacity":3000},{"Kind":"benefit","CycleRemainCapacity":331.61}]}})).unwrap()};
         h.app.quota.rows.insert(id.into(),Ok(snapshot));
     }
     let win=Rect::from_min_size(Pos2::ZERO,egui::vec2(WIN_W,WIN_H));
@@ -177,11 +208,22 @@ fn capsule_desk_hover_selects_the_account_under_the_pointer() {
         (bar_layout::quota_slot(2),6,Some("@jimeng"),Some("v13-jimeng.png"))] {
         h.hover(Pos2::new(1.0,WIN_H-2.0),5.0);
         assert!(!h.app.open,"resident slot {slot} should be closed before testing hover");
+        if slot==bar_layout::CLOCK {
+            h.app.settings.show_performance=true;h.app.settings.visible_pages[9]=true;
+            h.app.settings.performance_bar=crate::performance::BarStyle::Gauges;
+            h.app.performance.latest.cpu=Some(7.0);h.app.performance.latest.gpu=Some(1.0);h.app.performance.latest.memory=Some((53,100));
+            capture_at(&mut h,&mut raster,"resident-readouts.png",None);
+            let numbers=["1.1k","3.3k","7%","1%","53%"].map(|expected|h.shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==expected=>Some((t.visual_bounding_rect().center().y,t.galley.job.sections[0].format.font_id.clone())),_=>None
+            }).unwrap_or_else(||panic!("missing compact readout {expected}")));
+            for (cy,font) in &numbers{assert!((cy-numbers[0].0).abs()<0.8);assert_eq!(font,&numbers[0].1);}
+        }
         let layout=h.app.resident.current();
         let pointer=Pos2::new(WIN_W/2.0+layout.x[slot].expect("visible bar item")*h.app.resident_fit(),12.0);
         assert_eq!(h.app.resident_target(pointer,win),Some((Tab::Page(page),source.map(str::to_owned))));
         h.hover(pointer,0.8);
         assert!(h.app.open);assert_eq!(h.app.page(),page);
+        if slot==bar_layout::CLOCK{capture(&mut h,&mut raster,"focus-toolbar.png");}
         if let Some(name)=shot {
             assert_eq!(h.app.dabai.jimeng.selected,source==Some("@jimeng"));
             if !h.app.dabai.jimeng.selected {assert_eq!(Some(h.app.quota.config.selected.as_str()),source);}
@@ -217,4 +259,48 @@ fn capsule_desk_old_page_order_recovers_one_wireless_page() {
     for i in 0..sorted.len(){assert_eq!(sorted.iter().filter(|&&p|p==i).count(),1);}
     let all=h.app.toolbar(true);
     assert_eq!(all.iter().filter(|t|**t==crate::dabai::Tab::Page(10)).count(),1);
+}
+
+#[test]
+fn capsule_desk_new_reply_opens_readable_card_and_respects_privacy() {
+    use crate::{agent_reply::ReplyText, dabai::Tab};
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.notifications=true;
+    h.app.settings.notification_preview=true;
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    let send=|h:&mut H,body:&str,turn:&str|{
+        let mut d=event(Agent::Codex,"example-review",Stage::Complete,"").0;
+        d.event.reply=ReplyText::new(body,Some(turn));
+        h.app.desk.receive(d,false);
+    };
+    let painted=|h:&H,needle:&str|h.shapes.iter().any(|item|matches!(&item.shape,
+        egui::Shape::Text(t) if t.galley.text().contains(needle)));
+    let body="两处调整已完成。\n\n常驻栏的积分与性能读数已对齐，展开后可以查看完整积分。\n\n日历和列表已经移到左上角，新增日程在右侧。";
+    assert!(!h.app.open);
+    send(&mut h,body,"first");
+    capture(&mut h,&mut raster,"agent-reply.png");
+    assert!(h.app.open && painted(&h,"新增日程在右侧"));
+    send(&mut h,body,"first");
+    assert_eq!(h.app.desk.replies.len(),1);
+    assert!(h.app.desk.reply_queue.is_empty());
+    h.click_text("‹ 会话");h.frame(vec![]);
+    assert!(h.app.desk.reply_selected.is_none());
+    h.click_text("大白的岛");h.frame(vec![]);
+    assert!(painted(&h,"新增日程在右侧"));
+    h.app.choose_tab(&Tab::Page(1));
+    h.app.settings.notification_preview=false;
+    send(&mut h,"本条示例正文只在本人点击后可见。","second");
+    capture(&mut h,&mut raster,"");
+    assert!(painted(&h,"收到一条 AI 回复")&&!painted(&h,"本条示例正文"));
+    h.click_text("查看本条回复");h.frame(vec![]);
+    assert!(painted(&h,"本条示例正文"));
+    h.app.choose_tab(&Tab::Page(1));
+    h.app.settings.dabai.reply_popup=false;
+    send(&mut h,"保存在会话里的第三条回复。","third");
+    h.frame(vec![]);assert!(h.app.desk.reply_selected.is_none());
+    assert!(h.app.desk.replies[0].text.contains("第三条"));
 }

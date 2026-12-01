@@ -18,7 +18,8 @@ pub(crate) const WEATHER_WIDTH: f32 = 38.0;
 pub(crate) const PERFORMANCE: usize = 10;
 pub(crate) const BLUETOOTH:usize=11;
 pub(crate) const AGENT_TITLE:usize=12;
-const WIDTHS: [f32; 13] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,32.0,0.0,0.0,0.0];
+pub(crate) const PAYROLL:usize=13;
+const WIDTHS: [f32; 14] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,32.0,0.0,0.0,0.0,0.0];
 
 pub(crate) const DEFAULT_ORDER: [usize;9]=[BATTERY,PET,CLOCK,WEATHER,QUOTA,MUSIC,FOCUS,PERFORMANCE,BLUETOOTH];
 
@@ -206,7 +207,7 @@ impl Layout {
         let original=self.x.clone();
         let mut cursor=original.iter().enumerate().filter_map(|(i,x)|x.map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
         let unlisted_pins = self.pinned_slots().filter(|slot| !order.contains(slot));
-        for slot in order.iter().copied().chain([BELL,AGENT_TITLE]).chain(unlisted_pins) {
+        for slot in order.iter().copied().chain([BELL,AGENT_TITLE,PAYROLL]).chain(unlisted_pins) {
             let slots:Vec<usize>=if slot==QUOTA{self.quota_slots().collect()}else{vec![slot]};
             let left=slots.iter().filter_map(|&i|original[i].map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
             let right=slots.iter().filter_map(|&i|original[i].map(|x|x+self.widths[i]/2.0)).fold(f32::NEG_INFINITY,f32::max);

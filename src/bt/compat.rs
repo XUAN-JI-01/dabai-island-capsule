@@ -83,12 +83,12 @@ impl Package {
         })
     }
 
-    #[cfg(any(test, all(windows, feature = "sdk-js")))]
+    #[cfg(any(test,windows))]
     pub(crate) fn version(&self) -> &str {
         &self.version
     }
 
-    #[cfg(all(windows, feature = "sdk-js"))]
+    #[cfg(windows)]
     pub(crate) fn receivers(&self) -> impl ExactSizeIterator<Item = ((u16, u16), &str)> {
         self.table
             .0
@@ -207,6 +207,14 @@ pub struct Store(
 
 impl Store {
     #[cfg(windows)]
+    pub(crate) fn shipped() -> Self {
+        static STORE:std::sync::OnceLock<Store>=std::sync::OnceLock::new();
+        STORE.get_or_init(|| {
+            let pack=Package::parse(include_bytes!("../../assets/usb-receiver-compat.json")).expect("bundled receiver table");
+            Store(Arc::new(Mutex::new(Some(Arc::new(pack)))),None)
+        }).clone()
+    }
+    #[cfg(windows)]
     pub(crate) fn with_component(mut self, component: super::halo_component::Component) -> Self {
         self.1 = Some(component);
         self
@@ -244,6 +252,18 @@ pub(super) fn builtin_data() -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn shipped_receivers_recognize_names_and_only_supported_battery_protocols() {
+        let pack=Store::shipped().package().unwrap();
+        assert!(Arc::ptr_eq(&pack,&Store::shipped().package().unwrap()));
+        assert_eq!((pack.version(),pack.receivers().len()),("1.5.5",199));
+        assert_eq!(pack.receiver_name("VID_046D&PID_C542"),Some("罗技 M185 Nano 接收器"));
+        assert_eq!(pack.battery_protocol("VID_046D&PID_C542"),None);
+        assert_eq!(pack.battery_protocol("VID_373E&PID_001E"),Some(BatteryProtocol::MouseFeature83));
+        assert_eq!(pack.receiver_name("VID_FFFF&PID_FFFF"),None);
+    }
 
     #[test]
     fn validates_receiver_extension_data() {

@@ -37,7 +37,10 @@ pub(crate) fn paint(c:&crate::paint::Card,cx:f32,face:usize,t:f64,dark_ink:bool)
     let lift=if matches!(face,1|3|11|13|22){pulse*0.7}else{pulse*0.24};
     let height=28.0+0.5*pulse;
     let r=c.rect(cx-23.5,15.5-height/2.0+lift,47.0,height);
-    let im=image(face,animate&&phase.rem_euclid(4.8)>4.61,dark_ink);
+    let blink_start=2.0+crate::anim::hash01((t/5.6).floor() as u64)*2.7;
+    let blink_phase=(phase.rem_euclid(5.6)-blink_start)/0.18;
+    let blink=animate && if face==14{phase.rem_euclid(6.0)>0.8}else{(0.0..1.0).contains(&blink_phase)};
+    let im=image(face,blink,dark_ink);
     if let Ok(egui::load::TexturePoll::Ready{texture})=im.fit_to_exact_size(r.size()).load_for_size(c.ui.ctx(),r.size()){
         crate::skin_paint::mark_colored(texture.id);
         c.painter.image(texture.id,r,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);

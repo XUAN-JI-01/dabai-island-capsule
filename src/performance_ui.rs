@@ -759,7 +759,7 @@ impl App {
                     let value = metric(r, i);
                     gauge(c, left + 8., 15., 7., 2.2, value, COLORS[i], false);
                     c.centered_text(left + 8., 15., LETTERS[i], 7.5, W::Bold, COLORS[i], H::Center);
-                    c.centered_text(left + 19., 15., &percent(value), 11., W::Bold, INK, H::Left);
+                    c.resident_value(left + 19., 15., &percent(value), crate::theme::WHITE, H::Left);
                 }
             }
             BarStyle::Cores => {
@@ -808,7 +808,7 @@ impl App {
             let value = metric(&r, i);
             gauge(c, x, cy, 7., 2.2, value, COLORS[i], false);
             c.centered_text(x, cy, LETTERS[i], 7.5, W::Bold, COLORS[i], H::Center);
-            c.centered_text(x, cy + 14., &percent(value), 9., W::Bold, INK, H::Center);
+            c.resident_value(x, cy + 14., &percent(value), crate::theme::WHITE, H::Center);
         };
         // 两行读数：左边彩色标签，右边白色数值，数值放不下时缩小字号。
         let pair = |c: &Card, cy: f32, rates: [Metric; 2]| {

@@ -25,7 +25,7 @@ pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SideItem {
-    Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Jimeng, AgentTitle, Performance(f32),
+    Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Jimeng, Pay, AgentTitle, Performance(f32),
     #[cfg(feature="sdk-js")]
     Pinned(usize),
     /// AI 额度：账号下标（None 为「+N」）与高度。
@@ -35,7 +35,7 @@ pub(crate) enum SideItem {
 impl SideItem {
     pub(crate) fn height(self, clock_seconds: bool) -> f32 {
         match self {
-            Self::AgentTitle=>32.0,
+            Self::Pay=>34.0,Self::AgentTitle=>32.0,
             #[cfg(feature="sdk-js")]
             Self::Pinned(_) => PINNED_HEIGHT,
             Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless=>37.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Jimeng=>crate::quota_ui::SIDE_QUOTA_BALANCE_H, Self::Quota(_, h) => h }
@@ -64,6 +64,7 @@ impl App {
         if self.resident_session_title().is_some(){items.push(SideItem::AgentTitle);}
         items.extend(self.quota_side_items().into_iter().map(|(index, h)| SideItem::Quota(index, h)));
         if self.jimeng_on_bar(){items.push(SideItem::Jimeng);}
+        if self.payroll_pinned(){items.push(SideItem::Pay);}
         if self.notification_bell().is_some() { items.push(SideItem::Bell); }
         #[cfg(feature="sdk-js")]
         items.extend((0..self.pinned_displays.len()).map(SideItem::Pinned));
@@ -75,7 +76,7 @@ impl App {
                     SideItem::Battery => bar::BATTERY,
                     SideItem::Music => bar::MUSIC,
                     SideItem::Focus => bar::FOCUS,
-                    SideItem::AgentTitle => bar::AGENT_TITLE,
+                    SideItem::Pay=>bar::PAYROLL,SideItem::AgentTitle => bar::AGENT_TITLE,
                     SideItem::Wireless => bar::BLUETOOTH,
                     SideItem::Performance(_) => bar::PERFORMANCE,
                     SideItem::Quota(..)|SideItem::Jimeng => bar::QUOTA,
@@ -189,6 +190,7 @@ impl App {
                     c.text(cx, mid + 9.0, &format!("{minutes}′"), size::TINY, W::Semibold, theme::WHITE, H::Center);
                 }
                 SideItem::Performance(h) => self.side_performance(c,cx,mid,h),
+                SideItem::Pay => self.payroll_side(c,cx,mid),
                 SideItem::AgentTitle => if let Some(title)=self.resident_session_title(){
                     let tint=self.tab_color(&crate::dabai::Tab::Agent);
                     crate::desk_ui::icon(c,"bot",cx-6.5,mid-13.0,13.0,tint);
@@ -196,8 +198,7 @@ impl App {
                 },
                 SideItem::Jimeng=>{
                     self.draw_jimeng_pin(c,cx,mid-6.0);
-                    let text=self.dabai.jimeng.balance.map(|n|crate::quota_ui::side_amount(n,"")).unwrap_or_else(||"—".into());
-                    c.text(cx,mid+13.0,&text,9.5,W::Semibold,theme::WHITE,H::Center);
+                    c.resident_value(cx,mid+10.0,&self.jimeng_short(),theme::WHITE,H::Center);
                     if c.hit(0.0,mid-h/2.0,width,h,"side-jimeng").clicked(){self.dabai.jimeng.selected=true;self.show_page(6);}
                 },
                 SideItem::Quota(index, h) => self.draw_quota_side(c, cx, mid, h, index),

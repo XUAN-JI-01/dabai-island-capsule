@@ -25,6 +25,7 @@ pub mod resources;
 pub mod anim;
 pub mod oled_shift;
 pub mod app;
+mod agent_reply;
 pub mod agent_bridge;
 mod capsule_desk;
 #[cfg(windows)]
@@ -33,6 +34,7 @@ mod desk_icons;
 mod desk_ui;
 pub(crate) mod dabai;
 mod dabai_face;
+mod payroll;
 mod activity_indicators;
 mod agent_sources;
 mod jimeng;
