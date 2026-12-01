@@ -627,8 +627,8 @@ impl App {
         if client.adapter().capture!=crate::messenger::Capture::Taskbar || !client.enabled(&self.settings){return;}
         self.mark_messenger(client,unread.pid,unread.window);
         #[cfg(windows)]
-        if client==crate::app::Messenger::Wechat && unread.pid!=0 && self.settings.notification_preview {
-            self.desk.start_wechat(unread);return;
+        if matches!(client,crate::app::Messenger::Wechat|crate::app::Messenger::DingTalk) && unread.pid!=0 && self.settings.notification_preview {
+            self.desk.start_client_preview(unread);return;
         }
         self.desk.add(client.name(),"","",crate::capsule_desk::Target::Windows{
             app_id:String::new(),client:Some(client),unread:Some(unread),chat:String::new()
@@ -643,6 +643,9 @@ impl App {
         self.receive_windows_message(app,id,body,unread,String::new());
     }
     pub fn receive_windows_message(&mut self,app:String,id:String,body:String,unread:Option<crate::app::Unread>,app_id:String){
+        self.receive_toast(app,id,body,unread,app_id,None);
+    }
+    pub fn receive_toast(&mut self,app:String,id:String,body:String,unread:Option<crate::app::Unread>,app_id:String,key:Option<(u32,i64)>){
         let selected=crate::message_source::Source::identify(&app,&id);
         if !self.settings.notifications || id.is_empty() || selected.is_some_and(|s|!s.enabled(&self.settings))
             || (!self.settings.read_notifications && selected.is_none())
@@ -659,7 +662,7 @@ impl App {
         let generic=(sender.is_empty()||sender==source)&&crate::capsule_desk::placeholder(&text);
         if let Some(u)=unread {self.mark_messenger(u.source,u.pid,u.window);}
         let target=crate::capsule_desk::Target::Windows{app_id,client,unread,chat:sender.into()};
-        self.desk.add(source,sender,&text,target,generic,self.settings.notification_preview);
+        self.desk.add_message(source,sender,&text,target,generic,self.settings.notification_preview,false,key);
     }
     pub fn reveal_messenger_notice(&mut self,unread:crate::app::Unread){
         if !unread.source.adapter().dismiss_unread || !self.pending_messengers.contains(&unread){return;}
@@ -793,12 +796,15 @@ impl App {
             return;
         }
         if a.is_hud(){
+            // Align the controls and their hit areas to the current capsule centre.
+            let cy=panel.height()*0.5;
             if a.title=="蓝牙设备" {
+                let nc=nc.shifted(0.0,cy-24.0);
                 let (name,status,battery)=bluetooth_notice_content(&a.body);
                 let badge=if status=="已连接"{Color32::from_rgb(10,132,255)}else if let Some(level)=battery.filter(|_|status!="已断开"){crate::bluetooth_ui::level_color(level)}else{Color32::from_gray(95)};
-                nc.circle(26.0,24.0,14.0,badge);
+                nc.circle(24.0,24.0,10.5,badge);
                 let kind=a.bluetooth.map(|(kind,_)|kind).unwrap_or(crate::bt::DeviceKind::Other);
-                device_icon(&nc,kind,17.0,15.0,18.0);
+                device_icon(&nc,kind,17.0,17.0,14.0);
                 let right=HUD_W-14.0;
                 let name_end=if let Some(level)=battery {
                     let pct=format!("{level}%");
@@ -812,10 +818,13 @@ impl App {
                     x-8.0
                 } else {right};
                 let name=if a.body=="已断开连接"{a.display_title()}else{name};
-                nc.centered_text(49.0,16.0,&nc.fit(name,11.0,W::Semibold,(name_end-49.0).max(20.0)),11.0,W::Semibold,theme::WHITE,H::Left);
-                nc.centered_text(49.0,32.0,&nc.fit(bluetooth_hud_status(status),10.5,W::Regular,right-49.0),10.5,W::Regular,theme::GRAY,H::Left);
+                let status=bluetooth_hud_status(status);
+                let status_w=nc.text_w(status,10.5,W::Regular);
+                nc.centered_text(41.0,24.0,&nc.fit(name,11.0,W::Semibold,(name_end-status_w-46.0).max(8.0)),11.0,W::Semibold,theme::WHITE,H::Left);
+                nc.centered_text(name_end,24.0,status,10.5,W::Regular,theme::GRAY,H::Right);
                 return;
             }
+            let nc=nc.shifted(0.0,cy-19.0);
             match a.title.as_str(){
                 "系统音量"=>{
                     nc.poly(&[(17.0,16.0),(21.0,16.0),(26.0,12.0),(26.0,26.0),(21.0,22.0),(17.0,22.0)],theme::WHITE);
@@ -2309,12 +2318,16 @@ impl App {
                             let supported = crate::native::Window::capture_exclusion_supported();
                             #[cfg(not(windows))]
                             let supported = false;
-                            let mut enabled = self.settings.exclude_from_capture;
-                            ui.add_enabled_ui(supported, |ui| {
+                            #[cfg(all(windows,feature="sdk-material"))]
+                            let forced=self.material_capture_forced;
+                            #[cfg(not(all(windows,feature="sdk-material")))]
+                            let forced=false;
+                            let mut enabled = self.settings.exclude_from_capture||forced;
+                            ui.add_enabled_ui(supported&&!forced, |ui| {
                                 setting_row(ui,crate::tr!("在截图和录屏中隐藏胶囊","Hide island in screenshots and recordings"),
-                                    crate::tr!("关闭后，截图可见胶囊，玻璃透出下方窗口的原色。开启后，液态玻璃可实时折射窗口内容。","When off, captures include the island and underlying windows show through in their own colors. When on, Liquid Glass refracts the desktop in real time."),&mut enabled);
+                                    crate::tr!("岛仔液态玻璃采样下方桌面时会临时从系统捕获中隐藏胶囊。切换主题会恢复这里保存的设置。","Liquid Glass temporarily excludes the island from screen captures while sampling the desktop. Your saved preference is restored when you switch themes."),&mut enabled);
                             });
-                            if enabled != self.settings.exclude_from_capture {
+                            if !forced && enabled != self.settings.exclude_from_capture {
                                 self.capture_exclusion_request=Some(enabled);
                                 self.capture_exclusion_error=None;
                             }
@@ -2336,7 +2349,7 @@ impl App {
                                 if !self.settings.render_compat_reason.is_empty() {settings_hint(ui,&self.settings.render_compat_reason);}
                             });
                             // 待重启的提示不折叠，收起「高级」也能看到。
-                            if self.settings.skin != crate::model::Skin::Liquid && self.settings.render_compat!=self.render_compat_running {
+                            if self.settings.render_compat != self.render_compat_at_startup {
                                 ui.horizontal(|ui|{
                                     ui.label(egui::RichText::new(crate::tr!("兼容渲染重启大白的岛-灵动胶囊后生效", "Restart 大白的岛-灵动胶囊 to apply compatibility rendering.")).size(12.0).color(Color32::from_rgb(230,150,40)));
                                     if ui.button(crate::tr!("立即重启", "Restart Now")).clicked(){self.pending.push(Cmd::RestartApp);}
@@ -2356,6 +2369,10 @@ impl App {
                                 }
                             });
                             settings_hint(ui, &format!("{} · {}", self.settings.skin.label(), self.settings.skin.description()));
+                            #[cfg(all(windows, feature = "sdk-material"))]
+                            if self.settings.skin == Skin::Liquid && self.material_unavailable {
+                                settings_hint(ui, crate::tr!("当前图形环境无法启用桌面折射，正在使用基础透明效果。", "Desktop refraction is unavailable on this graphics setup. Basic transparency is active."));
+                            }
                             #[cfg(feature="sdk-js")]
                             self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Icon,None);
                             ui.separator();
@@ -3055,48 +3072,7 @@ impl App {
                         }
                     }
                     _=>{
-                        settings_card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Image::from_bytes("bytes://dabai/about-mark.png",include_bytes!("../assets/dabai-mark.png").as_slice()).fit_to_exact_size(egui::vec2(48.0,48.0)));
-                                ui.label(egui::RichText::new("大白的岛-灵动胶囊").size(22.0).strong());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new(crate::DISPLAY_VERSION).size(13.0));
-                                });
-                            });
-                            ui.add(egui::Label::new(crate::tr!(
-                                "在桌面边缘查看通知、控制音乐，随手记下待办。",
-                                "See notifications, control music, and keep track of tasks at the edge of your desktop."
-                            )).wrap());
-                            ui.add_space(7.0);
-                            ui.label(crate::tr!("作者   XUAN-JI", "Author   XUAN-JI"));
-                            ui.label(crate::tr!("发布渠道   GitHub 正式版", "Release channel   GitHub stable"));
-                            ui.label(crate::tr!("平台   Windows x64", "Platform   Windows x64"));
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.link(crate::tr!("GitHub 发布页", "GitHub Releases")).clicked() {
-                                    self.pending.push(Cmd::OpenUrl("https://github.com/XUAN-JI-01/dabai-island-capsule/releases".into()));
-                                }
-                                if ui.button(crate::tr!("打开本地数据目录", "Open Data Folder")).clicked() {
-                                    self.pending.push(Cmd::Open(crate::model::config_dir()));
-                                }
-                            });
-                            ui.add_space(6.0);
-                            egui::CollapsingHeader::new(crate::tr!("更新日志", "Changelog (Chinese)")).default_open(true).show(ui,|ui|{
-                                for line in include_str!("../CHANGELOG.md").lines(){
-                                    if let Some(heading)=line.strip_prefix("## "){
-                                        ui.add_space(6.0);ui.strong(heading);
-                                    }else if let Some(item)=line.strip_prefix("- "){
-                                        ui.add(egui::Label::new(item).wrap());
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if let Some(dir)=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_owned())){
-                                ui.horizontal_wrapped(|ui|{for (label,file) in [(crate::tr!("开源许可", "License"),"LICENSE"),(crate::tr!("第三方致谢", "Third-party notices"),"THIRD_PARTY_NOTICES.txt")]{
-                                    let path=dir.join(file);if path.is_file()&&ui.button(label).clicked(){self.pending.push(Cmd::Open(path));}
-                                }});
-                            }
-                        });
+                        self.about_settings(ui);
                     }
                     }
                 });

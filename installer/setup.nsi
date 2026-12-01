@@ -141,6 +141,7 @@ FunctionEnd
   !insertmacro ${action} "\assets" "dabai.ico"
   !insertmacro ${action} "\assets" "dabai-mark.png"
   !insertmacro ${action} "\assets\desk-lucide" "LICENSE"
+  !insertmacro ${action} "\assets\device-icons" "LICENSE.txt"
   !insertmacro ${action} "\integrations\doubao" "README.md"
   !insertmacro ${action} "\integrations\doubao" "island_events.py"
 !macroend
@@ -189,6 +190,7 @@ Section "Uninstall"
   RMDir "$INSTDIR\integrations\doubao"
   RMDir "$INSTDIR\integrations"
   RMDir "$INSTDIR\assets\desk-lucide"
+  RMDir "$INSTDIR\assets\device-icons"
   RMDir "$INSTDIR\assets"
   RMDir "$INSTDIR"
 SectionEnd

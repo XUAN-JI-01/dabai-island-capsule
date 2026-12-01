@@ -8448,7 +8448,7 @@ fn about_shows_capsule_identity_and_local_data() {
         for text in ["大白的岛-灵动胶囊", crate::DISPLAY_VERSION, crate::tr!("打开本地数据目录", "Open Data Folder")] {
             assert!(visible.iter().any(|label| label == text), "missing {text}");
         }
-        assert!(!visible.iter().any(|label| ["支持作者", "咖啡", "coffee", "Support the Developer", "检查更新", "Check for Updates"].iter().any(|old| label.contains(old))));
+        assert!(!visible.iter().any(|label| ["支持作者", "咖啡", "coffee", "打赏作者", "用户交流群", "Support the Developer"].iter().any(|old| label.contains(old))));
         drop(visible);
         h.app.open_appearance();
         for _ in 0..3 { let _ = h.ctx.run(Default::default(), |ctx| h.app.settings_ui(ctx, false)); }

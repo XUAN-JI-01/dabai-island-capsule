@@ -858,9 +858,12 @@ pub struct App {
     #[cfg(all(windows, feature = "sdk-material"))]
     pub material_active_id: Option<String>,
     #[cfg(all(windows, feature = "sdk-material"))]
+    pub material_unavailable: bool,
+    #[cfg(all(windows, feature = "sdk-material"))]
     material_appearance: crate::material::Appearance,
-    /// 本次运行实际使用兼容渲染（Direct3D 12）；设置里的开关与它不同时提示重启。
+    /// Actual GPU backend, including the DirectComposition surface shared across themes.
     pub render_compat_running: bool,
+    pub(crate) render_compat_at_startup: bool,
     pub(crate) todos: model::TodoList,
     pub(crate) water: model::Water,
     pub(crate) shelf: model::Shelf,
@@ -986,12 +989,14 @@ pub struct App {
 
     pub(crate) forced_open_until:f64,
     pub settings_open:bool,
+    pub(crate) about:crate::about::About,
     settings_window:std::sync::Arc<std::sync::Mutex<crate::settings_window::State>>,
     pub displays:Vec<crate::display_layout::Display>,
     pub(crate) browser_at_top:bool,
     browser_minimal_active:bool,
     /// 毛玻璃着色量（平滑过渡，避免背景变化时闪烁）；0 表示尚未初始化。
     glass_tint:f32,
+    liquid_light:bool,
     pub(crate) fluid:crate::fluid::Fluid,
     pub(crate) fluid_origin:Pos2,
     fluid_art:Option<egui::TextureId>,
@@ -1132,6 +1137,7 @@ impl App {
             pinned_horizontal_width: WIN_W,
             opts,
             render_compat_running: settings.render_compat,
+            render_compat_at_startup: settings.render_compat,
             settings,
             capture_exclusion_request: None,
             capture_exclusion_error: None,
@@ -1139,6 +1145,8 @@ impl App {
             material_capture_forced: false,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_active_id: None,
+            #[cfg(all(windows, feature = "sdk-material"))]
+            material_unavailable: false,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_appearance: Default::default(),
             todos: model::TodoList::load(),
@@ -1239,7 +1247,7 @@ impl App {
             music_artwork: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, about:Default::default(), settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, liquid_light:false, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -1290,13 +1298,7 @@ impl App {
 
     #[cfg(all(windows, feature = "sdk-material"))]
     pub fn material_spec(&self) -> Option<crate::material::Builtin> {
-        let mut params = [0.0; 32];
-        // 允许截图时直接透出 DWM 下层窗口，仅绘制无色的镜面高光。
-        params[0] = if self.settings.exclude_from_capture { 0.0 } else { 1.0 };
-        (self.settings.skin == model::Skin::Liquid).then_some(crate::material::Builtin {
-            id: "capsule.liquid", source: include_str!("material/capsule_liquid.wgsl"),
-            options: crate::material::Options{controls:false,damping:0.6,glass_foreground:true,shadow:Some(0.28),params,..Default::default()},
-        })
+        (self.settings.skin==model::Skin::Liquid).then(crate::material::Builtin::liquid)
     }
 
     #[cfg(all(windows, feature = "sdk-material"))]
@@ -2134,7 +2136,7 @@ impl App {
     pub fn is_editing(&self) -> bool {
         #[cfg(feature="sdk-js")]
         if self.plugin_form_focused { return true; }
-        self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
+        (self.desk.view==crate::capsule_desk::View::Agent && self.desk.composer.is_some() && self.desk.sending.is_none()) || self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
     }
 
     pub fn foreground_changed(&mut self,ctx:&egui::Context) {
@@ -2335,7 +2337,7 @@ impl App {
     fn notice_size(&self,a:&Alert)->(f32,f32) {
         if a.keyboard_hud(){return (crate::extras::KEYBOARD_HUD_WIDTH,BAR_H);}
         if matches!(a.source, crate::extras::AlertSource::MailCode(..)) { return (270.0,60.0); }
-        let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.source==crate::extras::AlertSource::Internal && a.title=="蓝牙设备"{(HUD_W,48.0)}else if a.is_hud(){(HUD_W,38.0)}else{(334.0,44.0)};
+        let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.is_hud(){(HUD_W,BAR_H)}else{(334.0,44.0)};
         (width,height)
     }
     pub fn set_pet(&mut self,enabled:bool) {
@@ -2453,6 +2455,7 @@ impl App {
     // ---------------------------------------------------------------
     pub fn frame(&mut self, ui: &mut egui::Ui, win: Rect, env: &Env) -> FrameOut {
         let ctx = ui.ctx().clone();
+        self.about.tick(&ctx,self.settings.dabai.check_releases);
         #[cfg(feature="sdk-js")]
         {
             self.pet.expressions.set_sheets(self.plugins.appearance_pet());
@@ -2482,6 +2485,11 @@ impl App {
         if self.effective_skin().is_glass() {
             let target=if self.effective_skin()==model::Skin::GlassLight {glass::light_tint(env.backdrop,env.glass_blur)}else{glass::glass_tint(env.backdrop,env.glass_blur)};
             self.glass_tint=if self.glass_tint<=0.0 {target}else{anim::approach(self.glass_tint,target,3.0,dt)};
+        }
+        if self.effective_skin()==model::Skin::Liquid {
+            if let Some(background)=env.backdrop {
+                self.liquid_light=glass::rel_luminance(background)>if self.liquid_light {0.17} else {0.22};
+            }
         }
         let p=&self.settings.dabai;
         let activity=self.desk.sessions.iter().any(|s|p.enabled(s.event.agent)&&matches!(s.event.stage,crate::agent_bridge::Stage::Running|crate::agent_bridge::Stage::Waiting|crate::agent_bridge::Stage::Approval));
@@ -2553,7 +2561,7 @@ impl App {
         if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
         let wireless=self.wireless_resident();
         // 放不下整组时不挤压其他常驻项，整组隐藏。
-        let wireless_w=self.wireless_bar_width();
+        let wireless_w=self.wireless_bar_width(&ctx);
         if !wireless.is_empty()&&wireless_w<=self.resident_limit()-layout.width-12.0 {layout.append_bluetooth(wireless_w);}
         #[cfg(feature="sdk-js")]
         {
@@ -2881,13 +2889,15 @@ impl App {
         let lights=crate::activity_indicators::lights(panel,self.screen.map_or(win,|s|s.intersect(win)),dock,minimal_pill,!self.open && pc<0.5,self.settings.dabai.unread_light&&!message_sources.is_empty(),privacy);
         let flare = if minimal_pill || pill { 0.0 } else { lerp(5.0, FLARE, pc) };
         let k = (w / PW).clamp(0.3, 1.1);
-        let thickness = if side { crate::side_dock::SIDE_BAR_W } else { BAR_H };
-        let radius = if minimal_pill { BAR_H_MIN / 2.0 } else if pill { (w.min(h) * 0.5).min(lerp(thickness * 0.5, 26.0 * 2.0 / 3.0, pc)) } else { lerp(12.5, RAD * k.min(1.0) * 2.0 / 3.0, pc) };
+        let radius = if pill {
+            let endcap=body.width().min(body.height())*0.5;
+            lerp(endcap,endcap.min(26.0 * 2.0 / 3.0),pc)
+        } else if minimal_pill { BAR_H_MIN / 2.0 } else { lerp(12.5, RAD * k.min(1.0) * 2.0 / 3.0, pc) };
         let flare_h = lerp(8.0, FLARE_H, pc);
         let thick = glass::thickness(PH);
         let native_liquid = self.effective_skin() == model::Skin::Liquid && !self.glassy();
         let glass_skin = self.effective_skin().is_glass() && !self.glassy() || native_liquid;
-        let native_blur = glass_skin && (self.settings.glass_blur || native_liquid);
+        let native_blur = glass_skin && !native_liquid && self.settings.glass_blur;
         let layer = painter.layer_id();
         let palette = self.island_palette();
         // 换色时跳过的图形范围（岛体底色、阴影、吉祥物）。
@@ -2900,7 +2910,9 @@ impl App {
         let island_shadow=|r:Rect,flare:f32,flare_h:f32,radius:f32,strength:f32| if pill {pill_shadow(&painter,r,radius,strength)} else if dock!=model::Dock::Top {shape::shadow_docked(&painter,r,dock,flare,flare_h,radius,strength)} else {shape::shadow(&painter,r,flare,flare_h,radius,strength)};
         // 拿起时投影加深，像被从屏幕边缘提起来。
         let lifted = self.drag_lift.pos.clamp(0.0, 1.2);
-        island_shadow(body, flare, flare_h, radius, (smoothstep(0.1, 0.9, pc) + lifted * 0.9) * shadow_k);
+        if self.effective_skin()!=model::Skin::Liquid {
+            island_shadow(body, flare, flare_h, radius, (smoothstep(0.1, 0.9, pc) + lifted * 0.9) * shadow_k);
+        }
         if let Some(r)=outside_badge{
             let appear=self.messenger_appear();
             painter.rect_filled(r,r.width()/2.0,paint::alpha(self.island_overlay_fill(),appear));
@@ -3135,6 +3147,7 @@ impl App {
             for (from,to) in keep_colors {if from>at {ranges.push((at,from));} at=at.max(to);}
             if end>at {ranges.push((at,end));}
             crate::skin_paint::recolor_layer(&ctx,layer,&ranges,&palette);
+            if self.effective_skin()==model::Skin::Liquid {crate::skin_paint::protect_glass_text(&ctx,layer,&ranges);}
         }
         // 原生裁剪还需包含悬停提示；只扩大绘制区域，保持桌面点击穿透。
         let mut tooltips=Vec::new();
@@ -3594,6 +3607,7 @@ impl App {
 
     /// 基础皮肤的换色调色板，也用于独立设置窗口的预览。
     pub(crate) fn skin_palette(&self)->Option<crate::skin_paint::Palette> {
+        if self.settings.skin==model::Skin::Liquid && self.liquid_light {return Some(crate::skin_paint::GLASS_LIGHT_READABLE);}
         if self.settings.skin==model::Skin::Classic && !self.settings.settings_theme.dark(self.dabai.colors.dark) {
             let accent=self.dabai.colors.accent(false);
             return Some(crate::skin_paint::Palette{paper:[246,246,248],ink:[24,24,28],accent:Some([accent.r(),accent.g(),accent.b()]),dark_alpha:1.0,lift:1.0,darken:0.72,chip:0.85,glass_chrome:false});
@@ -3618,7 +3632,7 @@ impl App {
             model::Skin::GlassLight=>{let [r,g,b]=glass::LIGHT_GROUND.map(|v|(v*255.0).round() as u8);Color32::from_rgba_unmultiplied(r,g,b,alpha)}
             model::Skin::Cream=>{let [r,g,b]=crate::skin_paint::CREAM.paper;Color32::from_rgb(r,g,b)}
             model::Skin::Classic if !self.settings.settings_theme.dark(self.dabai.colors.dark)=>Color32::from_rgb(246,246,248),
-            model::Skin::Liquid=>Color32::from_rgba_unmultiplied(14,14,14,lerp(146.0,178.0,self.progress().clamp(0.0,1.0)) as u8),
+            model::Skin::Liquid=>Color32::from_gray(if self.liquid_light {247} else {0}).gamma_multiply(lerp(0.055,0.085,self.progress().clamp(0.0,1.0))),
             model::Skin::Classic=>Color32::BLACK,
             model::Skin::Fluid=>self.fluid.compose(0.5,0.5,1.0,1.0,0.0),
         }
@@ -4145,7 +4159,7 @@ impl App {
         let pb=(local_cx+layout.x[bar::BATTERY].unwrap_or(0.0),15.0);
         let pcx=layout.x[bar::CLOCK].map_or(hc,|x|{
             let width=if resident_day.is_some(){layout.widths[bar::CLOCK]}else{
-                paint::clock_width(base,&clock,size::PILL_CLOCK)
+                paint::resident_clock_width(ctx,&clock)
             };
             local_cx+x-width/2.0
         });
@@ -4162,7 +4176,7 @@ impl App {
         let a_pill = (1.0 - smoothstep(0.25, 0.6, m)) * clock_clearance;
         let a_head = smoothstep(0.35, 0.75, m);
         if self.settings.show_clock && a_pill > 0.0 {
-            paint::clock(&base.faded(a_pill),cpos.0,cpos.1,&clock,size::PILL_CLOCK);
+            paint::resident_clock(&base.faded(a_pill),cpos.0,lerp(paint::RESIDENT_CENTER_Y,17.0,m),&clock);
         }
         if a_head > 0.0 {
             paint::clock(&base.faded(a_head),cpos.0,cpos.1-0.5,&clock,size::CLOCK*fit);

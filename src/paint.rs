@@ -120,7 +120,32 @@ impl<'a> Card<'a> {
     }
     /// Single-line numeric readouts share a centerline, font size and weight.
     pub fn resident_value(&self, x:f32, center_y:f32, text:&str, color:Color32, align:H) {
-        self.centered_text(x,center_y,text,theme::size::RESIDENT_VALUE,W::Semibold,color,align);
+        self.tabular_text(x, center_y, text, theme::size::RESIDENT_VALUE, W::Semibold, color, align);
+    }
+    pub(crate) fn tabular_text(&self, x:f32, cy:f32, text:&str, size:f32, weight:W, color:Color32, align:H) {
+        if text.is_empty() {return;}
+        let id=self.font(size,weight);
+        let galley=self.ui.fonts(|fonts| {
+            let widths=std::array::from_fn::<_,10,_>(|n|fonts.glyph_width(&id,(b'0'+n as u8) as char));
+            let widest=widths.into_iter().fold(0.0_f32,f32::max);
+            if widths.iter().all(|w|widest-*w<0.01) {
+                return fonts.layout_no_wrap(text.into(),id,color);
+            }
+            let mut job=egui::text::LayoutJob::default();
+            let format=egui::TextFormat::simple(id,color);
+            let mut carry=0.0;
+            for (i,ch) in text.char_indices() {
+                let pad=if ch.is_ascii_digit(){(widest-widths[ch as usize-'0' as usize])*0.5}else{0.0};
+                job.append(&text[i..i+ch.len_utf8()],carry+pad,format.clone());
+                carry=pad;
+            }
+            fonts.layout_job(job)
+        });
+        let width=galley.size().x;
+        let mut origin=self.pos(x,cy);
+        origin.x-=match align {H::Left=>0.0,H::Center=>width*0.5,H::Right=>width};
+        origin.y-=self.galley("0123456789",size,weight,color).mesh_bounds.center().y;
+        self.painter.galley(origin,galley,color);
     }
     /// 超宽时末尾加省略号。
     pub fn fit(&self, t: &str, size: f32, w: W, max_w: f32) -> String {
@@ -582,6 +607,23 @@ pub(crate) fn chevron_glass(c: &Card, x: f32, y: f32, dir: f32, hover: f32, scal
     c.path(&[(cx - dir * s * 0.75, y - s), (cx + dir * s * 0.45, y), (cx - dir * s * 0.75, y + s)], 1.6, Color32::WHITE);
 }
 
+pub(crate) const RESIDENT_CENTER_Y: f32 = crate::app::BAR_H / 2.0;
+pub(crate) const RESIDENT_RING_SIZE:f32=20.0;
+
+/// Reserve the widest decimal digit in the active font. Different fallbacks and
+/// Windows scale factors can otherwise resize the capsule as a readout updates.
+pub(crate) fn numeric_width(ctx: &egui::Context, text: &str, size: f32, weight: W) -> f32 {
+    let id = font(size, weight);
+    ctx.fonts(|fonts| {
+        let digit = ('0'..='9').map(|ch| fonts.glyph_width(&id, ch)).fold(0.0_f32, f32::max);
+        text.chars().map(|ch| if ch.is_ascii_digit() { digit } else { fonts.glyph_width(&id, ch) }).sum::<f32>()
+    })
+}
+pub(crate) fn resident_width(ctx: &egui::Context, text: &str) -> f32 {
+    numeric_width(ctx, text, theme::size::RESIDENT_VALUE, W::Semibold).ceil()
+}
+pub(crate) const RESIDENT_RING_STROKE:f32=2.0;
+
 /// 电池环：充电绿色 + 闪电；低电量红色；否则灰色并显示百分比弧。
 pub fn battery(c: &Card, cx: f32, cy: f32, pct: Option<u8>, charging: bool, k: f32) {
     let r = 8.2 * k;
@@ -1038,6 +1080,22 @@ fn clock_parts(text: &str) -> (&str, &str, bool) {
 pub fn clock_width(c:&Card,text:&str,size:f32)->f32 {
     let (digits,period,_) = clock_parts(text);
     c.text_w(digits,size,W::Bold) + if period.is_empty() {0.0} else {4.0+c.text_w(period,size*0.72,W::Semibold)}
+}
+pub(crate) fn resident_clock_width(ctx:&egui::Context, text:&str) -> f32 {
+    let (digits,period,_) = clock_parts(text);
+    let size=theme::size::PILL_CLOCK;
+    numeric_width(ctx,digits,size,W::Bold)+if period.is_empty(){0.0}else{4.0+numeric_width(ctx,period,size*0.72,W::Semibold)}
+}
+pub(crate) fn resident_clock(c:&Card, x:f32, cy:f32, text:&str) {
+    let (digits,period,suffix)=clock_parts(text);
+    let size=theme::size::PILL_CLOCK;
+    let mut left=x;
+    if !period.is_empty(){
+        let px=if suffix{x+numeric_width(c.ui.ctx(),digits,size,W::Bold)+4.0}else{x};
+        c.centered_text(px,cy,period,size*0.72,W::Semibold,theme::WHITE,H::Left);
+        if !suffix {left+=numeric_width(c.ui.ctx(),period,size*0.72,W::Semibold)+4.0;}
+    }
+    c.tabular_text(left,cy,digits,size,W::Bold,theme::WHITE,H::Left);
 }
 pub fn clock(c:&Card,x:f32,y:f32,text:&str,size:f32) {
     let (digits,period,suffix)=clock_parts(text);

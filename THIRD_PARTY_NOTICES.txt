@@ -1,4 +1,5 @@
 大白的岛-灵动胶囊
+本项目新增代码、改动与原创图标的版权声明见 LICENSE。作者与维护者为 XUAN-JI。
 图标与表情原稿：XUAN-JI。白底程序图标沿用作者提供的眼睛与连线，表情重新绘制为矢量图。
 
 岛仔 Daozai
@@ -62009,6 +62010,8 @@ Simple Icons 9.21.0
 https://github.com/simple-icons/simple-icons/tree/9.21.0
 https://creativecommons.org/publicdomain/zero/1.0/
 
-液态玻璃材质参考
-光学分层与对比度处理参考 Lyricod-App 的原生材质实现。本项目使用自己的 WGSL 着色器与 Windows 合成路径。
-https://github.com/Indarkdust/Lyricod-App/tree/c6e1c12b7ad606806856c48df08174b7edce9de5
+液态玻璃材质
+本项目内置岛仔插件 cayww.liquid-glass 1.0.2 的原版 material.wgsl。作者为轻九九九（@cayww）。同一文件亦随岛仔 v0.6.72 在 MIT 许可下发布，版权及完整许可见随附 LICENSE。
+插件源文件 https://github.com/Renly1994/xiaotang-daozai-plugins/blob/cd695e0d28b774d0549b852e32383ed99d09fc49/plugins/cayww.liquid-glass/material.wgsl
+宿主发行版本 https://github.com/Renly1994/xiaotang-daozai/tree/v0.6.72/spike/examples/liquid-glass
+源文件 SHA-256 f4bf260308665ad70f77b112fb31d9fa29df887c3139d008d5534a5ac9e9cd81

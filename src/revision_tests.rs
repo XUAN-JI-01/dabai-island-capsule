@@ -249,6 +249,85 @@ fn capsule_desk_hover_selects_the_account_under_the_pointer() {
 }
 
 #[test]
+fn capsule_desk_swipe_and_compose_from_the_conversation(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings.notification_preview=true;h.app.settings.notifications=true;
+    h.app.settings.skin=crate::model::Skin::GlassDark;h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    let id="00112233-4455-4677-8899-aabbccddeeff";
+    for (turn,body) in [("one","第一条演示回复"),("two","第二条演示回复")]{
+        let mut d=event(Agent::Codex,id,Stage::Complete,"").0;
+        d.event.reply=crate::agent_reply::ReplyText::new(body,Some(turn));h.app.desk.receive(d,false);
+    }
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    capture(&mut h,&mut raster,"");
+    let point=h.shapes.iter().find_map(|s|match &s.shape{
+        egui::Shape::Text(t) if t.galley.text()=="第二条演示回复"=>Some(t.visual_bounding_rect().center()),_=>None}).unwrap();
+    let start=point+egui::vec2(70.,0.);
+    h.cursor=Some(start);h.frame(vec![egui::Event::PointerMoved(start)]);
+    let button=|pos,pressed|egui::Event::PointerButton{pos,pressed,button:egui::PointerButton::Primary,modifiers:Default::default()};
+    h.frame(vec![button(start,true)]);h.cursor=Some(point);h.frame(vec![egui::Event::PointerMoved(point)]);h.frame(vec![button(point,false)]);
+    for _ in 0..12{h.frame(vec![]);}
+    h.click_text("删除");h.frame(vec![]);
+    assert_eq!(h.app.desk.replies.len(),1);assert_eq!(h.app.desk.replies[0].text,"第一条演示回复");
+    h.click_text("回复");h.frame(vec![]);
+    let draft=h.app.desk.composer.as_ref().expect("composer opened in-place");
+    assert_eq!((draft.agent,draft.id.as_str()),(Agent::Codex,id));assert!(h.app.is_editing());
+    h.frame(vec![egui::Event::Text("测试草稿".into())]);
+    assert_eq!(h.app.desk.composer.as_ref().unwrap().draft,"测试草稿");assert!(h.app.desk.sending.is_none());
+}
+
+#[test]
+fn capsule_desk_late_body_read_clear_and_distinct_toasts(){
+    for (client,key) in [(crate::messenger::Messenger::Wechat,"微信"),(crate::messenger::Messenger::DingTalk,"钉钉")]{
+        let target=||Target::Windows{app_id:key.into(),client:Some(client),unread:None,chat:String::new()};
+        let mut desk=Desk::default();
+        desk.add_message(key,"","",target(),true,true,false,Some((10,71)));
+        let id=desk.inbox[0].id;desk.mark_read(id);
+        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,true,false,Some((10,71)));
+        assert_eq!(desk.inbox[0].id,id);assert!(!desk.inbox[0].unread);assert_eq!(&*desk.inbox[0].body,"第一行\n第二行");
+        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,true,false,Some((11,72)));
+        assert_eq!(desk.inbox.len(),2);assert!(desk.inbox[0].unread);
+        desk.clear_inbox();
+        desk.add_message(key,"示例联系人","第一行\n第二行",target(),false,true,false,Some((10,71)));
+        assert!(desk.inbox.is_empty() && desk.pending.is_none());
+        desk.add_message(key,"隐藏","私密",target(),false,false,false,Some((12,73)));
+        desk.add_message(key,"隐藏","晚到的正文",target(),false,true,false,Some((12,73)));
+        assert!(desk.inbox[0].body.is_empty() && desk.inbox[0].sender.is_empty());
+    }
+}
+
+#[test]
+fn capsule_desk_reply_history_deletes_locally_and_keeps_provider_identity(){
+    let mut desk=Desk::default();
+    for (agent,turn,text) in [(Agent::Codex,"1","第一条"),(Agent::Codex,"2","第二条"),(Agent::Claude,"3","其他来源")]{
+        let mut delivery=event(agent,"thread-a",Stage::Complete,"").0;
+        delivery.event.reply=crate::agent_reply::ReplyText::new(text,Some(turn));
+        desk.receive(delivery,false);
+    }
+    assert_eq!((desk.sessions.len(),desk.replies.len(),desk.reply_queue.len()),(2,3,2));
+    let id=desk.replies.iter().find(|r|r.text=="第一条").unwrap().id;
+    desk.dismiss_reply(id);
+    let mut replay=event(Agent::Codex,"thread-a",Stage::Complete,"").0;
+    replay.event.reply=crate::agent_reply::ReplyText::new("第一条",Some("1"));desk.receive(replay,false);
+    assert_eq!(desk.replies.len(),2);
+    desk.dismiss_thread(Agent::Codex,"thread-a");
+    assert_eq!(desk.sessions.len(),1);assert!(desk.replies.iter().all(|r|r.agent==Agent::Claude));
+}
+
+#[test]
+fn capsule_desk_each_system_overlay_keeps_resting_capsule_height(){
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings.notifications=true;h.app.settings.pet=false;
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;h.app.settings.minimal=false;
+    for title in ["系统音量","大写锁定","小键盘锁定","键盘输入语言","网络连接","电源已连接","已切换电池供电","蓝牙设备"] {
+        h.app.alert(title,"86%",5,false);
+        for _ in 0..32{h.frame(vec![]);}
+        assert!((h.app.h.target-crate::app::BAR_H).abs()<0.01,"{title}");
+        assert!((h.app.h.pos-crate::app::BAR_H).abs()<0.25,"{title}");
+    }
+}
+
+#[test]
 fn capsule_desk_old_page_order_recovers_one_wireless_page() {
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -371,7 +450,7 @@ fn capsule_desk_source_disabled_dismisses_pending_detail_and_badge() {
     h.app.desk.add("微信","","",target.clone(),true,false);
     h.app.desk.add("微信","设计小组","私密正文",target,false,true);
     assert!(h.app.desk.inbox[0].body.is_empty() && h.app.desk.inbox[0].sender.is_empty());
-    assert_eq!(h.app.desk.inbox[0].headline(true),"收到时已开启内容隐身");
+    assert_eq!(h.app.desk.inbox[0].headline(true),"消息内容已隐藏");
 }
 
 #[test]

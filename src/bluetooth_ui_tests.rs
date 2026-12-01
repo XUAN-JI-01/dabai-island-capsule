@@ -102,7 +102,8 @@ fn wireless_rings_show_unknown_compact_and_paging(){
     }
     let mut d=h.bt[1].clone();d.id="device-6".into();h.bt.push(d);h.frame(vec![]);h.frame(vec![]);
     assert!(texts(&h).iter().any(|s|s=="1 / 2"),"7 台以上每页 4 台");
-    h.click(H::local(348.0,175.0));assert_eq!(h.app.wireless_offset,1);
+    let arrow=h.ctx.read_response(egui::Id::new(("card",true,("wireless-page",true)))).expect("next page");
+    h.click(arrow.interact_rect.center());assert_eq!(h.app.wireless_offset,1);
     h.bt.truncate(2);h.frame(vec![]);assert_eq!(h.app.wireless_offset,0);
 }
 
@@ -379,9 +380,9 @@ fn ring_only_resident_shows_numbers_for_low_or_charging(){
     h.app.settings.bluetooth_resident_style=1;set_level(&mut h.bt[1],15);
     h.frame(vec![]);
     let t=texts(&h);assert!(t.iter().any(|s|s=="15%"),"偏低的设备显示数字");assert!(!t.iter().any(|s|s=="82%"),"电量充足的只显示环");
-    let narrow=h.app.wireless_bar_width();
+    let narrow=h.app.wireless_bar_width(&h.ctx);
     h.app.settings.bluetooth_resident_style=0;h.frame(vec![]);
-    assert!(texts(&h).iter().any(|s|s=="82%"));assert!(h.app.wireless_bar_width()>narrow);
+    assert!(texts(&h).iter().any(|s|s=="82%"));assert!(h.app.wireless_bar_width(&h.ctx)>narrow);
 }
 
 #[test]
@@ -534,16 +535,16 @@ fn wireless_settings_controls_are_in_their_own_page() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
     h.app.wireless_devices=fixture();
-    let output=wireless_settings_capture(&mut h,560.0);
-    let mut raster=crate::preview_raster::Raster::new(690,560);
+    let output=wireless_settings_capture(&mut h,1550.0);
+    let mut raster=crate::preview_raster::Raster::new(690,1550);
     for (tab,name,visible,hidden) in [
         (10,"wireless-page-management",
             vec!["电脑电量","显示电脑自带电池的电量，无电池时自动隐藏",
                 "无线设备电量","收起时显示耳机、鼠标等设备的电量，最多两台。台式机也可用"],
             vec!["常驻样式","常驻设备","电量提醒","安装兼容包…"]),
         (crate::extras::SETTINGS_TAB_WIRELESS,"wireless-settings",
-            vec!["岛上常驻","收起时显示耳机、鼠标等设备的电量，最多两台。台式机也可用","常驻样式","常驻设备","电量提醒"],
-            vec!["蓝牙设备连接","设备兼容","反馈设备适配","本地插件"]),
+            vec!["岛上常驻","收起时显示耳机、鼠标等设备的电量，最多两台。台式机也可用","常驻样式","常驻设备","电量提醒","设备兼容"],
+            vec!["蓝牙设备连接","反馈设备适配","本地插件"]),
         (6,"wireless-notifications",vec!["蓝牙设备连接"],vec!["无线设备电量","电量提醒"]),
     ] {
         h.app.settings_tab=tab;
@@ -562,7 +563,7 @@ fn wireless_settings_controls_are_in_their_own_page() {
             raster.buf.fill([0.10,0.10,0.11,1.0]);
             raster.draw(&h.ctx.tessellate(h.shapes.clone(),1.0),1.0);
             let mut bytes=vec![];raster.to_rgba8(&mut bytes);
-            image::save_buffer(dest.join(format!("{name}.png")),&bytes,690,560,image::ColorType::Rgba8).unwrap();
+            image::save_buffer(dest.join(format!("{name}.png")),&bytes,690,1550,image::ColorType::Rgba8).unwrap();
         }
     }
 }

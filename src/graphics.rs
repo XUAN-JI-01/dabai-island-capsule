@@ -155,20 +155,22 @@ fn run_with_renderer(renderer:&str,options:eframe::NativeOptions,mut launch:impl
         });
     }
     let forced=renderer.eq_ignore_ascii_case("wgpu");
-    #[cfg(all(windows, feature = "sdk-material"))]
-    let current = daozai::model::Settings::load();
-    #[cfg(all(windows, feature = "sdk-material"))]
-    let compat_enabled=current.render_compat || current.skin == daozai::model::Skin::Liquid;
-    #[cfg(not(all(windows, feature = "sdk-material")))]
-    let compat_enabled=!forced && daozai::renderer::compat_requested();
-    let compat_first=forced || compat_enabled;
+    let compat_first = forced || daozai::renderer::compat_requested();
     #[cfg(all(windows, feature = "sdk-material"))]
     let options={
         let mut options=options;
-        let debug=daozai::material::debug_requested();
-        let installed=compat_enabled && !daozai::material::falling_back() && !debug
-            && current.skin == daozai::model::Skin::Liquid;
-        daozai::material::configure_startup(&mut options,compat_first,debug || installed);
+        // The swapchain belongs to the window. Prepare it once so a theme selected
+        // later can sample the desktop without replacing the window or the process.
+        let can_compose = !daozai::material::falling_back();
+        daozai::material::configure_startup(&mut options, true, can_compose);
+        if can_compose && !compat_first && !daozai::renderer::compat_prefers_vulkan() {
+            daozai::renderer::set_compat_active(true);
+            match launch(compatible(options.clone(), eframe::wgpu::Backends::DX12)) {
+                Err(eframe::Error::Wgpu(_)) => daozai::renderer::set_compat_active(false),
+                result => return result,
+            }
+        }
+        daozai::material::configure_startup(&mut options, compat_first, can_compose);
         options
     };
     run_with(compat_first,options,launch)

@@ -124,14 +124,33 @@ impl App {
                 self.desk.source = None;
             }
         }
+        self.desk.collect_sent_reply();
         self.poll_jimeng();
         self.dabai.privacy.enabled(if env.screen_locked{0}else{self.settings.dabai.privacy_mask()},ctx);
         #[cfg(windows)]
-        if self.settings.wechat_notifications && self.settings.notifications && !quiet {
+        if (self.settings.wechat_notifications || self.settings.dingtalk_notifications) && self.settings.notifications && self.settings.notification_preview && !quiet {
+            let settings=&self.settings;
+            self.desk.previews.retain(|_,(u,_,_)|u.source.enabled(settings));
             self.desk.preview_ctx=Some(ctx.clone());
-            self.desk.poll_wechat(self.settings.notification_preview);
+            self.desk.poll_client_previews(true);
             if self.desk.previews.values().any(|(_,at,_)|at.is_some()){ctx.request_repaint_after(std::time::Duration::from_millis(200));}
         }else{self.desk.previews.clear();}
+        #[cfg(all(windows,not(test)))]
+        {
+            let clients=[crate::messenger::Messenger::Wechat,crate::messenger::Messenger::DingTalk];
+            let mask=if quiet || !self.settings.notifications || !self.settings.notification_preview {0} else {clients.iter().filter(|c|c.enabled(&self.settings)).fold(0u8,|m,c|m | 1<<(*c as u8))};
+            if mask==0 {self.desk.banners=None;}
+            else {
+                let watch=self.desk.banners.get_or_insert_with(||crate::conversation::client_banner::Watch::start(ctx.clone()));
+                watch.set_mask(mask);
+                let messages=watch.drain();
+                for (u,name,body) in messages {
+                    if u.source.enabled(&self.settings) {
+                        self.desk.add(u.source.name(),&name,&body,Target::Windows{app_id:String::new(),client:Some(u.source),unread:Some(u),chat:name.clone()},false,true);
+                    }
+                }
+            }
+        }
         #[cfg(all(windows,not(test)))]
         self.desk.poll_local(ctx,&self.settings.dabai,env.screen_locked);
         if !quiet && self.jimeng_on_bar() && self.dabai.jimeng.last.is_none_or(|at|at.elapsed()>=std::time::Duration::from_secs(300)){self.refresh_jimeng(ctx);}
@@ -203,7 +222,7 @@ impl App {
         }
         if msg.unread {c.circle(icon_x+10.0,mid-10.0,2.7,theme::RED_TOP);}
         let text_x=icon_x+21.0;
-        let actions_x=width-123.0;
+        let actions_x=width-152.0;
         let text_w=actions_x-text_x-10.0;
         let title=if self.settings.notification_preview && !msg.sender.is_empty(){format!("{} · {}",msg.source,msg.sender)}else{msg.source.clone()};
         let generic=format!("有新消息 · 请到{}查看",msg.source);
@@ -212,16 +231,18 @@ impl App {
         c.centered_text(text_x,mid+9.0,&c.fit(text,11.5,W::Regular,text_w),11.5,W::Regular,theme::GRAY,H::Left);
         let body=c.hit(6.0,3.0,actions_x-10.0,height-6.0,("peek-read",msg.id)).on_hover_text("在岛上阅读").on_hover_cursor(egui::CursorIcon::PointingHand);
         let button=|x:f32,label:&str,id:&str|{
-            let (r,card)=crate::paint::capsule(c,x,mid-12.0,52.0,24.0,(id,msg.id),theme::BTN,theme::BTN_HOVER);
+            let (r,card)=crate::paint::capsule(c,x,mid-12.0,42.0,24.0,(id,msg.id),theme::BTN,theme::BTN_HOVER);
             r.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,label));
-            card.centered_text(x+26.0,mid,label,11.5,W::Semibold,theme::WHITE,H::Center);
+            card.centered_text(x+21.0,mid,label,11.5,W::Semibold,theme::WHITE,H::Center);
             r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
         };
         let open=button(actions_x,"查看","peek-open");
-        let close=button(actions_x+59.0,"关闭","peek-close");
-        if open || close || body.clicked(){
+        let read=button(actions_x+48.0,"已读","peek-mark-read");
+        let close=button(actions_x+96.0,"关闭","peek-close");
+        if open || read || close || body.clicked(){
             self.dabai.peek=None;self.desk.message_focus=None;self.hover_lock=true;
-            if open{self.activate_message(msg,cmds,c.ui.ctx());}
+            if read{self.desk.mark_read(msg.id);}
+            else if open{self.activate_message(msg,cmds,c.ui.ctx());}
             else if body.clicked(){self.desk.select_message(msg.id);self.desk.mark_read(msg.id);self.reveal_unread();}
         }
     }
@@ -348,42 +369,79 @@ impl App {
         }
         let mut ui=region(c,"desk-agent",38.0,height-8.0);
         if self.desk.approvals.is_empty(){
-            if self.desk.reply_selected.is_some(){
-                self.agent_balances(&mut ui);
+            if let Some(composer)=self.desk.composer.as_mut() {
+                let agent=composer.agent;
+                let thread=composer.id.clone();
+                let target=self.desk.sessions.iter().find(|r|r.event.agent==agent && r.event.session==thread);
+                let direct=crate::island_reply::supported(agent)&&crate::island_reply::uuid(&thread);
+                let busy=self.desk.sending.is_some();
+                let running=target.is_some_and(|r|matches!(r.event.stage,Stage::Running|Stage::Approval));
+                let cwd=target.map(|r|r.event.origin.cwd.clone()).unwrap_or_default();
+                let mut back=false;
+                let mut handoff=false;
+                ui.horizontal(|ui|{
+                    back=ui.add_enabled(!busy,egui::Button::new("‹ 返回")).clicked();
+                    let (badge,_)=ui.allocate_exact_size(egui::Vec2::splat(21.),egui::Sense::hover());
+                    agent_list::source_badge(ui,badge.center(),agent,21.);
+                    ui.label(heading(format!("回复 {}",agent.name())));
+                });
+                if self.settings.notification_preview {
+                    if let Some(target)=target{if !target.event.origin.title.is_empty(){ui.label(small(&target.event.origin.title,theme::GRAY));}}
+                }
+                let editor=egui::TextEdit::multiline(&mut composer.draft).id_salt(("compose",agent.key(),&thread))
+                    .desired_width(f32::INFINITY).desired_rows(3).char_limit(8000).hint_text("输入回复…");
+                let field=ui.add_enabled(!busy,editor);
+                if composer.focus {field.request_focus();composer.focus=false;}
+                let ready=!busy&&!composer.draft.trim().is_empty();
+                let mut send=false;
+                ui.horizontal(|ui|{
+                    if direct{
+                        send=ui.add_enabled(ready && !running,egui::Button::new(if busy{"等待回复…"}else{"发送"})).clicked();
+                    }
+                    handoff=ui.add_enabled(ready,egui::Button::new("复制并打开原对话")).clicked();
+                });
+                if !composer.feedback.is_empty(){wrap(&mut ui,&composer.feedback,11.,AMBER);}
+                else if running {ui.label(small("当前任务运行中，完成后可发送。",theme::GRAY));}
+                let draft=composer.draft.clone();
+                if send {self.desk.sending=Some(crate::island_reply::dispatch(agent,thread.clone(),cwd,draft.clone(),ui.ctx().clone()));}
+                if handoff {ui.ctx().copy_text(draft);composer.feedback="草稿已复制。".into();self.desk.open_thread(agent,&thread,ui.ctx());}
+                if back {self.desk.composer=None;}
+                return;
             }
             if let Some(r)=self.desk.replies.iter().find(|r|Some(r.id)==self.desk.reply_selected && self.settings.dabai.enabled(r.agent)){
+                let agent=r.agent;
+                let session=r.session.clone();
+                let selected=r.id;
                 let visible=self.settings.notification_preview||self.desk.reveal_reply;
-                let mut back=false;let mut older=None;let mut newer=None;let mut jump=None;
-                let mut same=self.desk.replies.iter().filter(|other|other.agent==r.agent&&other.session==r.session);
-                let previous=same.clone().take_while(|other|other.id!=r.id).last().map(|r|r.id);
-                let next=same.find(|other|other.id==r.id).and_then(|_|same.next()).map(|r|r.id);
+                let mut back=false;let mut jump=false;let mut compose=false;let mut remove=None;
+                self.agent_balances(&mut ui);
                 ui.horizontal(|ui|{
                     back=chip(ui,"‹ 会话",false).clicked();
                     let (icon,_)=ui.allocate_exact_size(egui::Vec2::splat(21.),egui::Sense::hover());
-                    agent_list::source_badge(ui,icon.center(),r.agent,21.);
-                    ui.label(heading(r.agent.name()));
+                    agent_list::source_badge(ui,icon.center(),agent,21.);
+                    ui.label(heading(agent.name()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        if chip(ui,"原对话",false).on_hover_text(format!("在 {} 打开这条会话",r.agent.name())).clicked(){jump=Some((r.agent,r.session.clone()));}
-                        if let Some(id)=previous{if chip(ui,"较新",false).clicked(){newer=Some(id);}}
-                        if let Some(id)=next{if chip(ui,"较早",false).clicked(){older=Some(id);}}
+                        compose=chip(ui,"回复",true).clicked();
+                        jump=chip(ui,"原对话",false).clicked();
                     });
                 });
-                ui.add_space(4.0);
-                let subtitle=if visible && !r.workspace.is_empty(){r.workspace.as_str()}else if visible && r.asks{"等你回复"}else{"AI 回复"};
-                ui.label(small(subtitle,ACCENT));
                 if !self.desk.jump_feedback.is_empty(){wrap(&mut ui,&self.desk.jump_feedback,11.,AMBER);}
                 ui.separator();
                 if visible{
-                    ScrollArea::vertical().id_salt(("agent-reply",r.id)).show(&mut ui,|ui|{
-                        ui.add(egui::Label::new(RichText::new(&r.text).size(13.0).color(theme::WHITE)).wrap().selectable(true));
+                    ScrollArea::vertical().id_salt(("agent-history",agent.key(),&session)).show(&mut ui,|ui|{
+                        for reply in self.desk.replies.iter().filter(|other|other.agent==agent && other.session==session
+                            && (self.settings.notification_preview || other.id==selected)){
+                            if agent_list::reply_item(ui,reply){remove=Some(reply.id);}
+                        }
                     });
                 }else{
                     ui.label(heading("收到一条 AI 回复"));
                     if chip(&mut ui,"查看本条回复",false).clicked(){self.desk.reveal_reply=true;}
                 }
                 if back{self.desk.reply_selected=None;self.desk.reveal_reply=false;}
-                if let Some(id)=older.or(newer){self.desk.select_reply(id);}
-                if let Some((agent,id))=jump{self.desk.open_thread(agent,&id,ui.ctx());}
+                if let Some(id)=remove{self.desk.dismiss_reply(id);}
+                if jump{self.desk.open_thread(agent,&session,ui.ctx());}
+                if compose{self.desk.begin_reply(agent,session);}
                 return;
             }
         }
@@ -456,6 +514,8 @@ impl App {
             if !self.desk.jump_feedback.is_empty(){wrap(&mut ui,&self.desk.jump_feedback,11.,AMBER);}
             let mut selected_reply=None;
             let mut jump=None;
+            let mut compose=None;
+            let mut delete=None;
             ScrollArea::vertical().id_salt("desk-sessions").show(&mut ui,|ui|{
                 let mut rows:Vec<_>=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)).collect();
                 if self.settings.dabai.first_seen_sort {rows.sort_by_key(|row|row.first);}else if self.settings.dabai.status_first {rows.sort_by_key(|row|match row.event.stage{Stage::Approval=>0,Stage::Waiting=>1,Stage::Running=>2,Stage::Ready=>3,_=>4});}
@@ -475,10 +535,14 @@ impl App {
                     match agent_list::row(ui,row,latest,count,self.settings.notification_preview){
                         Some(agent_list::Action::Open)=>jump=Some((e.agent,e.session.clone())),
                         Some(agent_list::Action::History(id))=>selected_reply=Some(id),
+                        Some(agent_list::Action::Reply)=>compose=Some((e.agent,e.session.clone())),
+                        Some(agent_list::Action::Delete)=>delete=Some((e.agent,e.session.clone())),
                         None=>{}
                     }
                 }
             });
+            if let Some((agent,id))=delete{self.desk.dismiss_thread(agent,&id);}
+            if let Some((agent,id))=compose{self.desk.begin_reply(agent,id);}
             if let Some(id)=selected_reply{self.desk.jump_feedback.clear();self.desk.select_reply(id);}
             if let Some((agent,id))=jump{self.desk.open_thread(agent,&id,ui.ctx());}
         }
@@ -513,7 +577,7 @@ impl App {
             ui.add_space(3.0);
             ui.add(egui::Label::new(heading(msg.headline(preview))).truncate());
             if preview && msg.generic && !msg.redacted{
-                wrap(&mut ui,"本次提醒没有附带消息预览。点击右上角箭头可前往来源应用。",11.5,theme::GRAY);
+                wrap(&mut ui,&format!("{}只发出了提醒信号。开启该应用的消息预览或通知横幅后，新消息可在此显示详情。",msg.source),11.5,theme::GRAY);
             }else if preview&&!msg.body.is_empty(){
                 let response=ScrollArea::vertical().id_salt(("message-text",msg.id)).max_height((h-137.0).max(26.0)).show(&mut ui,|ui|{
                     ui.add(egui::Label::new(RichText::new(msg.body.as_ref()).size(12.5).color(theme::GRAY)).wrap().sense(egui::Sense::click())).clicked()
@@ -548,6 +612,11 @@ impl App {
         ui.horizontal(|ui|{
             if filter.as_deref()==Some("邮件")&&chip(ui,"打开收件箱",false).clicked(){self.show_page(5);}
             if self.desk.inbox.iter().any(|m|matches(m)&&m.unread) && chip(ui,if filter.is_some(){"此来源已读"}else{"全部已读"},false).clicked(){self.desk.read_filter();}
+            if !self.desk.inbox.is_empty() && chip(ui,"全部清除",false).on_hover_text("清空岛上所有来源的消息").clicked(){
+                self.desk.clear_inbox();
+                self.dabai.peek=None;
+                return;
+            }
         });
         if !has_rows{
             ui.add_space(5.);

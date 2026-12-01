@@ -27,6 +27,7 @@ pub mod oled_shift;
 pub mod app;
 mod agent_reply;
 mod agent_conversation;
+mod island_reply;
 pub mod agent_bridge;
 mod capsule_desk;
 #[cfg(windows)]
@@ -118,6 +119,7 @@ pub mod music_volume;
 pub mod theme;
 pub mod settings_theme;
 mod updates;
+mod about;
 pub const DISPLAY_VERSION: &str = env!("CAPSULE_DISPLAY_VERSION");
 #[cfg(windows)]
 pub use updates::record_install_size;

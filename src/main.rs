@@ -206,6 +206,7 @@ impl Shell {
         if changed {
             self.material_requested_id = id.map(str::to_owned);
             self.material_failed = false;
+            self.app.material_unavailable = false;
         }
         // 通用设置的兼容渲染开关在重启时切换后端，期间沿用当前已加载的材质。
         let Some(spec) = spec else {
@@ -228,14 +229,14 @@ impl Shell {
             }
         }
         let Some((_, state)) = self.native.as_ref().filter(|w| w.material_window().is_some()).zip(state) else {
-            if changed {
-                ctx.request_repaint();
-            }
+            self.material_failed = true;
+            use_native_material(&mut self.app, ctx, "当前图形后端没有支持桌面折射的透明交换链");
             return;
         };
         match Runtime::load(state, spec.source, options) {
             Ok(runtime) => {
                 self.material_source = Some(spec.source.to_owned());
+                self.app.material_unavailable = false;
                 self.app.material_active_id = Some(spec.id.to_owned());
                 self.material = Some(runtime);
             }
@@ -782,9 +783,9 @@ impl eframe::App for Shell {
                 while let Ok(event)=rx.try_recv(){match event {
                     daozai::system::Incoming::Revoked=>{self.app.settings.read_notifications=false;self.notification_scope=daozai::messenger::NotificationFilter::active(&self.app.settings);self.app.settings.save();},
                     daozai::system::Incoming::Status(s)=>self.app.listener_status=s,
-                    daozai::system::Incoming::Message(a,id,b,target,app_id)=>{
+                    daozai::system::Incoming::Message(a,id,b,target,app_id,key)=>{
                         if target.is_some_and(|target|self.messengers.track(target)==Err(OpenError::Exited)){continue;}
-                        self.app.receive_windows_message(a,id,b,target.map(|target|target.unread),app_id);
+                        self.app.receive_toast(a,id,b,target.map(|target|target.unread),app_id,Some(key));
                     }
                 }}
             }
@@ -863,7 +864,11 @@ impl eframe::App for Shell {
         #[cfg(windows)]
         {
             let skin=self.app.effective_skin();
-            let needs_brightness=skin.is_glass() || (skin==daozai::model::Skin::Liquid && !self.app.settings.exclude_from_capture);
+            #[cfg(feature="sdk-material")]
+            let sample_liquid=!env.material_active;
+            #[cfg(not(feature="sdk-material"))]
+            let sample_liquid=true;
+            let needs_brightness=skin.is_glass() || (skin==daozai::model::Skin::Liquid && sample_liquid);
             if needs_brightness && !self.hidden && !env.screen_locked {
                 let sampler=self.backdrop.get_or_insert_with(daozai::backdrop::Sampler::start);
                 let ppp=ctx.pixels_per_point();
@@ -1092,9 +1097,7 @@ impl eframe::App for Shell {
         #[cfg(all(windows, feature = "sdk-material"))]
         if let Some((material, window)) = self.material.as_mut().zip(self.native.as_mut()) {
             // 原生定位、裁剪及样式更新完毕后，再确认截图排除和采样位置。
-            let compositor_luma=(!self.material_debug && self.app.effective_skin()==daozai::model::Skin::Liquid && !self.app.settings.exclude_from_capture)
-                .then(||env.backdrop.map_or(0.30,|[r,g,b]|0.2126*r+0.7152*g+0.0722*b));
-            match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor, self.app.settings.exclude_from_capture, compositor_luma) {
+            match material.finish(ctx, window, &mut out, env.t, env.desktop_cursor) {
                 Ok(delay) => {
                     self.app.material_capture_forced = material.capture_ready();
                     if let Some(delay) = delay { schedule_repaint(ctx, delay); }
@@ -1102,7 +1105,7 @@ impl eframe::App for Shell {
                 Err(error) => {
                     self.material = None;
                     let installed = self.app.material_active_id.take().is_some();
-                                        if installed {
+                    if installed {
                         self.material_source = None;
                         self.material_failed = true;
                     }
@@ -1710,6 +1713,7 @@ fn replace_material_window(fallback: bool, reopen_appearance: bool) -> bool {
 fn use_native_material(app: &mut App, ctx: &egui::Context, reason: &str) {
     daozai::material::Runtime::report_failure(reason);
     app.material_active_id = None;
+    app.material_unavailable = true;
     ctx.request_repaint();
 }
 
@@ -1745,12 +1749,7 @@ fn run() -> eframe::Result<()> {
         let result=eframe::run_native("大白的岛-灵动胶囊",opts,Box::new(|cc|Ok(Box::new(Shell::new(cc)))));
         #[cfg(all(windows, feature = "sdk-material"))]
         if daozai::material::report_run_failure(&result) {
-                        if !daozai::material::debug_requested() {
-                let mut settings = daozai::model::Settings::load();
-                settings.skin = daozai::model::Skin::GlassDark;
-                settings.glass_blur = true;
-                settings.save();
-            }
+            // The native fallback paints the selected liquid theme on the new surface.
             if replace_material_window(true, std::env::args().any(|arg|arg=="--appearance")) { return Ok(()); }
         }
         result

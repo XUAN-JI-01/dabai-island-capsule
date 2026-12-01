@@ -359,44 +359,55 @@ impl App {
         let fx=self.wireless_fx.get(&device.id);
         device.battery.is_some()&&(self.settings.bluetooth_resident_style==0||charging(device,fx)||low(device,fx))
     }
-    fn resident_slot(&self,device:&Device)->f32 {
-        if !self.resident_value(device) {return 18.0;}
-        let digits=device.battery.map_or(1,|b|b.to_string().len()) as f32;
-        let marker=if device.reading.as_ref().is_some_and(|reading|reading.approximate){8.0}else{0.0};
-        18.0+3.0+if charging(device,self.wireless_fx.get(&device.id)){8.0}else{0.0}+digits*5.8+8.0+marker
+    fn resident_slot(&self, ctx:&eframe::egui::Context, device:&Device)->f32 {
+        if !self.resident_value(device){return paint::RESIDENT_RING_SIZE;}
+        let prefix=if device.reading.as_ref().is_some_and(|r|r.approximate){"≈"}else{""};
+        let sample=if device.battery==Some(100){"100%"}else{"00%"};
+        let bolt=if charging(device,self.wireless_fx.get(&device.id)){crate::theme::size::RESIDENT_VALUE*0.62+2.0}else{0.0};
+        paint::RESIDENT_RING_SIZE+3.0+bolt+paint::resident_width(ctx,&format!("{prefix}{sample}"))
     }
-    /// 常驻条上无线设备一组的宽度（含设备之间 8 的间距）。
-    pub(crate) fn wireless_bar_width(&self)->f32 {
+    pub(crate) fn wireless_bar_width(&self,ctx:&eframe::egui::Context)->f32 {
         let devices=self.wireless_resident();
-        devices.iter().map(|d|self.resident_slot(d)).sum::<f32>()+8.0*devices.len().saturating_sub(1) as f32
+        devices.iter().map(|d|self.resident_slot(ctx,d)).sum::<f32>()+bar_layout::GROUP_GAP*devices.len().saturating_sub(1) as f32
+    }
+    fn resident_reading(&self,c:&Card,x:f32,cy:f32,device:&Device,centered:bool){
+        let label=device.battery.map(|b|battery_percent(b,device.reading.as_ref())).unwrap_or_else(||"···".into());
+        let fx=self.wireless_fx.get(&device.id);
+        let size=crate::theme::size::RESIDENT_VALUE;
+        let bolt_width=if charging(device,fx){size*0.62+2.0}else{0.0};
+        let left=if centered{x-(paint::resident_width(c.ui.ctx(),&label)+bolt_width)/2.0}else{x};
+        let ink=color(device,fx);
+        if bolt_width>0.0 {bolt(c,left+size*0.31,cy,size*0.84,ink);}
+        c.resident_value(left+bolt_width,cy,&label,ink,H::Left);
     }
     /// 常驻条：静止的小环 + 数字，不走流光、不呼吸。
     pub(crate) fn draw_wireless_bar(&mut self,c:&Card,cx:f32,layout:&bar_layout::Layout) {
         let Some(x)=layout.x[bar_layout::BLUETOOTH] else{return;};
-        let devices=self.wireless_resident();let total=self.wireless_bar_width().min(layout.widths[bar_layout::BLUETOOTH]+0.5);
+        let devices=self.wireless_resident();let total=self.wireless_bar_width(c.ui.ctx()).min(layout.widths[bar_layout::BLUETOOTH]+0.5);
         let mut left=cx+x-total/2.0;
         for device in &devices {
-            let w=self.resident_slot(device);if left+w>cx+x+total/2.0+0.5 {break;}
-            let spec=RingSpec{r:9.0,w:2.0,icon:10.0,live:false,enter:1.0,hover:false,linked:self.wireless_linked(device)};
+            let w=self.resident_slot(c.ui.ctx(),device);if left+w>cx+x+total/2.0+0.5 {break;}
+            let radius=paint::RESIDENT_RING_SIZE/2.0;
+            let spec=RingSpec{r:radius,w:paint::RESIDENT_RING_STROKE,icon:11.5,live:false,enter:1.0,hover:false,linked:self.wireless_linked(device)};
             let fx=self.wireless_fx.get(&device.id);
-            ring(c,left+9.0,15.0,&spec,device,fx,self.t);
-            if self.resident_value(device) {reading(c,left+21.0+(w-21.0)/2.0,15.5,9.5,device,fx,self.t,false,1.0,true,false);}
+            ring(c,left+radius,paint::RESIDENT_CENTER_Y,&spec,device,fx,self.t);
+            if self.resident_value(device) {self.resident_reading(c,left+paint::RESIDENT_RING_SIZE+3.0,paint::RESIDENT_CENTER_Y,device,false);}
             if c.live {
                 let tip=format!("{} · {}",device.name,battery_label(device));
                 let hit=c.hit(left-2.0,2.0,w+4.0,26.0,("wireless-resident",&device.id));
                 if crate::quota_ui::bar_tooltip(hit,tip).clicked(){self.wireless_focus=Some(device.id.clone());self.show_page(BLUETOOTH_PAGE);}
             }
-            left+=w+8.0;
+            left+=w+bar_layout::GROUP_GAP;
         }
     }
     pub(crate) fn draw_wireless_side(&mut self,c:&Card,cx:f32,y:f32) {
         let Some(device)=self.wireless_resident().into_iter().next() else{return;};
-        let spec=RingSpec{r:11.0,w:2.2,icon:12.0,live:false,enter:1.0,hover:false,linked:self.wireless_linked(&device)};
+        let spec=RingSpec{r:paint::RESIDENT_RING_SIZE/2.0,w:paint::RESIDENT_RING_STROKE,icon:11.5,live:false,enter:1.0,hover:false,linked:self.wireless_linked(&device)};
         let value=self.resident_value(&device);
         let ring_y=if value {y-6.0} else {y};
         let fx=self.wireless_fx.get(&device.id);
         ring(c,cx,ring_y,&spec,&device,fx,self.t);
-        if value {reading(c,cx,y+14.0,8.5,&device,fx,self.t,false,1.0,true,false);}
+        if value {self.resident_reading(c,cx,y+14.0,&device,true);}
         let hit=c.hit(cx-17.0,y-18.0,34.0,37.0,"wireless-side");
         let tip=if device.reading.as_ref().is_some_and(|reading|reading.source==BatterySource::AirPods) {
             format!("{} · {}",device.name,battery_label(&device))

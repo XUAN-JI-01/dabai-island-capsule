@@ -278,8 +278,9 @@ fn deepseek_badge(c:&Card,skin:crate::model::Skin,x:f32,y:f32,size:f32){
 }
 fn quota_rings(c:&Card,x:f32,y:f32,size:f32,colors:[Color32;2],remaining:impl ExactSizeIterator<Item=f32>){
     let dual=remaining.len()>1;
-    let stroke=if dual{if size<35.0{2.2}else{6.5}}else{(size*0.102).clamp(3.0,6.5)};
-    let radius=size/2.0-stroke/2.0-1.0;
+    let compact=size<35.0;
+    let stroke=if compact{crate::paint::RESIDENT_RING_STROKE}else if dual{6.5}else{(size*0.102).clamp(3.0,6.5)};
+    let radius=(size-stroke)/2.0-if compact{0.0}else{1.0};
     let gap=if size<35.0{1.5}else{3.0};
     let start=-std::f32::consts::FRAC_PI_2;
     for (i,value) in remaining.take(2).enumerate(){
@@ -287,7 +288,7 @@ fn quota_rings(c:&Card,x:f32,y:f32,size:f32,colors:[Color32;2],remaining:impl Ex
         let col=colors[i];let dark=crate::paint::mix(col,Color32::BLACK,0.8);
         if value>=100.0||value<=0.0{
             let color=if value>=100.0{col}else{dark};
-            if dual{c.ring_centered(x,y,r,stroke,color);}else{c.ring(x,y,r,stroke,color);}
+            if compact||dual{c.ring_centered(x,y,r,stroke,color);}else{c.ring(x,y,r,stroke,color);}
         }else{
             let end=start+std::f32::consts::TAU*value/100.0;
             c.arc(x,y,r,end,start+std::f32::consts::TAU,stroke,dark);
@@ -308,11 +309,10 @@ fn codex_ring_colors(primary:Color32)->[Color32;2]{
 
 fn codex_rings(c:&Card,x:f32,y:f32,size:f32,windows:&[&quota::Window],colors:[Color32;2]){
     let compact=size<35.0;
-    let stroke=if compact{2.55}else{5.5};
-    let gap=if compact{1.65}else{3.5};
+    let stroke=if compact{crate::paint::RESIDENT_RING_STROKE}else{5.5};
+    let gap=if compact{0.9}else{3.5};
     let radius=(size-stroke)/2.0;
     let start=-std::f32::consts::FRAC_PI_2;
-    if compact{c.circle(x,y,size/2.0+0.7,Color32::from_black_alpha(117));}
     for i in 0..windows.len().clamp(1,2){
         let r=radius-i as f32*(stroke+gap);
         c.ring_centered(x,y,r,stroke,Color32::from_gray(87));
@@ -325,7 +325,9 @@ fn codex_rings(c:&Card,x:f32,y:f32,size:f32,windows:&[&quota::Window],colors:[Co
             for angle in [start,end]{c.circle(x+r*angle.cos(),y+r*angle.sin(),stroke*0.5,colors[i]);}
         }
     }
-    if windows.is_empty(){c.seg((x-size*0.1,y),(x+size*0.1,y),if compact{1.3}else{2.0},theme::GRAY);}
+    if compact {
+        logo(c,Provider::Codex,x,y,if windows.len()>1 {9.5} else {12.0});
+    } else if windows.is_empty(){c.seg((x-size*0.1,y),(x+size*0.1,y),2.0,theme::GRAY);}
 }
 fn ring(c:&Card,a:&Account,snapshot:Option<&Snapshot>,x:f32,y:f32,size:f32,colors:[Color32;2]){
     let windows=snapshot.map(Snapshot::rings).unwrap_or_default();let dual=windows.len()>1;
@@ -589,13 +591,13 @@ impl App {
         let indices=self.quota_bar_indices();
         let mut widths:Vec<_>=indices.iter().enumerate().filter_map(|(position,index)|{
             let account=&self.quota.config.accounts[*index];
-            let extra=if let Some(text)=self.quota.tail_text(&account.id){ctx.fonts(|fonts|fonts.layout_no_wrap(text,theme::font(theme::size::RESIDENT_VALUE,W::Semibold),theme::WHITE).size().x).ceil()+1.0}
+            let extra=if let Some(text)=self.quota.tail_text(&account.id){crate::paint::resident_width(ctx,&text)+1.0}
                 else if account.provider.balance()&&self.quota.balance_loading(&account.id){22.0}
                 else{return None;};
             Some((position,extra))
         }).collect();
         if self.jimeng_on_bar(){
-            let width=ctx.fonts(|f|f.layout_no_wrap(self.jimeng_short(),theme::font(theme::size::RESIDENT_VALUE,W::Semibold),theme::WHITE).size().x).ceil()+1.0;
+            let width=crate::paint::resident_width(ctx,&self.jimeng_short())+1.0;
             widths.push((indices.len(),width));
         }
         widths
@@ -633,7 +635,7 @@ impl App {
             // 有具体点数的额度（如 Kiro）在环右侧跟一段剩余点数，与余额类的排布一致。
             let extra=(layout.widths[crate::bar_layout::quota_slot(position)]-27.0).max(0.0);
             let x=if extra>0.0{x-extra/2.0}else{x};
-            let size=if a.provider==Provider::Codex{21.0}else{17.0};
+            let size=crate::paint::RESIDENT_RING_SIZE;
             ring(c,a,snapshot,x,15.0,size,accent_colors(&self.quota.config,a));
             if extra>0.0{let stale=self.quota.stale.contains_key(&a.id);if let Some(text)=self.quota.tail_text(&a.id){c.resident_value(x+11.0,15.0,&text,if stale{theme::GRAY}else{theme::WHITE},H::Left);}}
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
@@ -1576,7 +1578,7 @@ impl App {
                 summary=crate::tr!("正在更新", "Updating").into();
             }else{summary=crate::tr!("余额暂不可用", "Balance unavailable").into();}
         }else{
-            let size=if a.provider==Provider::Codex{21.0}else{17.0};
+            let size=crate::paint::RESIDENT_RING_SIZE;
             ring(c,&a,snapshot.as_ref(),cx,mid,size,accent_colors(&self.quota.config,&a));
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(cx+10.0,mid+9.0,4.5,Color32::from_gray(225));c.text(cx+10.0,mid+11.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}

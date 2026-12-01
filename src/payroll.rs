@@ -71,12 +71,16 @@ struct Summary {
     active: bool,
     shift_start: i64,
     shift_end: i64,
+    shift_origin: i64,
+    breaks: Vec<ShiftBreak>,
     next_start: i64,
     next_boundary: i64,
     shifts_per_cycle: u8,
     payday: Option<Payday>,
     notice: Option<PayNotice>,
 }
+#[derive(Deserialize)]
+struct ShiftBreak { from:i64, to:i64, paid:bool }
 #[derive(Deserialize)]
 struct Payday {
     countdown: String,
@@ -149,6 +153,20 @@ impl Summary {
             _ => "未设置",
         }
     }
+    fn pin_text(&self,display:u8,now:i64)->String {
+        if display==3 {return self.payday.as_ref().map(|d|d.countdown.clone()).unwrap_or_else(||"发薪日待设".into());}
+        if !self.summary.is_empty(){return "待设置".into();}
+        if display==1 || display==2 && now.div_euclid(8)%2==1 {self.countdown(now)}
+        else {format!("¥{}",money(self.earned_at(now)))}
+    }
+    fn pin_width(&self,ctx:&egui::Context,display:u8)->f32 {
+        let measure=|text:&str|crate::paint::resident_width(ctx,text);
+        let cash=||measure(&format!("¥{}",money(self.daily.max(0.0))));
+        let countdown=||measure("00:00:00").max(measure(&self.countdown(self.seconds)));
+        let label=if display==3 || !self.summary.is_empty(){measure(&self.pin_text(display,self.seconds))}
+            else{match display {1=>countdown(),2=>cash().max(countdown()),_=>cash()}};
+        18.0+label
+    }
     fn countdown(&self, now: i64) -> String {
         let seconds = (if self.active {
             self.shift_end
@@ -180,6 +198,51 @@ pub(crate) struct Cache {
     offset: i32,
     checked: i64,
     valid_until: i64,
+    roll:AmountRoll,
+    pet_until:f64,
+}
+
+#[derive(Default)]
+struct AmountRoll { previous:String, current:String, changed:f64, last_draw:Option<f64> }
+
+impl AmountRoll {
+    fn update(&mut self,amount:String,time:f64,motion:bool)->f32 {
+        let returning=self.last_draw.is_none_or(|last|time-last>1.8||time<last);
+        self.last_draw=Some(time);
+        if amount!=self.current {
+            self.previous=std::mem::replace(&mut self.current,amount);
+            self.changed=time;
+        }
+        if returning || !motion {self.previous.clear();}
+        if self.previous.is_empty(){return 1.0;}
+        let progress=((time-self.changed)/0.24).clamp(0.,1.) as f32;
+        if progress>=1.0{self.previous.clear();}
+        crate::anim::ease_out_cubic(progress)
+    }
+    fn draw(&self,c:&Card,progress:f32) {
+        let cy=75.0;
+        let size=if self.current.len()>11 {22.0}else{27.0};
+        c.centered_text(44.,cy,"¥",17.,W::Semibold,ACCENT,H::Left);
+        let mut x=61.0;
+        let mut fractional=false;
+        for (i,ch) in self.current.char_indices(){
+            let digit=ch.is_ascii_digit();
+            let step=if digit{crate::paint::numeric_width(c.ui.ctx(),"0",size,W::Semibold).ceil()+3.0}else{c.text_w(&ch.to_string(),size,W::Semibold)+1.0};
+            let ink=if fractional{ACCENT}else{theme::WHITE};
+            if ch=='.'{fractional=true;}
+            let old=self.previous.as_bytes().len().checked_sub(self.current.len()-i).and_then(|index|self.previous.as_bytes().get(index)).map(|b|*b as char);
+            let center=x+step/2.0;
+            if digit {c.fill(x+0.5,cy-size*0.61,step-1.0,size*1.22,4.0,Color32::from_white_alpha(12));}
+            if !digit {c.text(center,cy+size*0.33,&ch.to_string(),size,W::Semibold,ink,H::Center);x+=step;continue;}
+            if let Some(old)=old.filter(|old|*old!=ch && old.is_ascii_digit() && digit && progress<1.0) {
+                let clipped=c.clipped(x-0.5,cy-size*0.54,step+1.0,size*1.08);
+                clipped.faded(1.0-progress).centered_text(center,cy-size*progress,&old.to_string(),size,W::Semibold,ink,H::Center);
+                clipped.faded(progress).centered_text(center,cy+size*(1.0-progress),&ch.to_string(),size,W::Semibold,ink,H::Center);
+            } else {c.centered_text(center,cy,&ch.to_string(),size,W::Semibold,ink,H::Center);}
+            x+=step;
+        }
+        if progress<1.0 {c.ui.ctx().request_repaint_after(Duration::from_millis(16));}
+    }
 }
 impl Cache {
     fn refresh(&mut self, p: &Preferences, now: i64, offset: i32) {
@@ -246,36 +309,10 @@ impl App {
         }
     }
     fn payroll_pin_text(&self) -> String {
-        let now = Local::now().timestamp();
-        let s = &self.payroll.value;
-        if self.settings.dabai.payroll.display == 3 {
-            return s
-                .payday
-                .as_ref()
-                .map(|d| d.countdown.clone())
-                .unwrap_or_else(|| "发薪日待设".into());
-        }
-        if !s.summary.is_empty() {
-            return "待设置".into();
-        }
-        match self.settings.dabai.payroll.display {
-            1 => s.countdown(now),
-            2 if now.div_euclid(8) % 2 == 1 => s.countdown(now),
-            _ => format!("¥{}", money(s.earned_at(now))),
-        }
+        self.payroll.value.pin_text(self.settings.dabai.payroll.display,Local::now().timestamp())
     }
     pub(crate) fn payroll_pin_width(&self, ctx: &egui::Context) -> f32 {
-        ctx.fonts(|f| {
-            f.layout_no_wrap(
-                self.payroll_pin_text(),
-                theme::font(theme::size::RESIDENT_VALUE, W::Semibold),
-                theme::WHITE,
-            )
-            .size()
-            .x
-            .ceil()
-                + 19.0
-        })
+        self.payroll.value.pin_width(ctx,self.settings.dabai.payroll.display)
     }
     pub(crate) fn payroll_bar(&mut self, c: &Card, x: f32, width: f32) {
         let left = x - width / 2.0;
@@ -364,43 +401,42 @@ impl App {
             return;
         }
         let now = Local::now().timestamp();
-        let amount = format!("¥ {}", money(s.earned_at(now)));
-        c.centered_text(
-            44.0,
-            54.0,
-            "今日已赚",
-            11.0,
-            W::Regular,
-            theme::GRAY,
-            H::Left,
-        );
-        c.centered_text(
-            44.0,
-            82.0,
-            &amount,
-            if amount.len() > 12 { 22.0 } else { 28.0 },
-            W::Semibold,
-            ACCENT,
-            H::Left,
-        );
-        c.centered_text(
-            373.0,
-            54.0,
-            s.state_name(),
-            11.0,
-            W::Semibold,
-            ACCENT,
-            H::Right,
-        );
-        let progress = if s.shift_end > s.shift_start && s.phase != "day-off" {
-            ((now - s.shift_start) as f32 / (s.shift_end - s.shift_start) as f32).clamp(0., 1.)
-        } else {
-            0.
-        };
-        c.fill(44.0, 108.0, 329.0, 4.0, 2.0, theme::TRACK);
-        if progress > 0.0 {
-            c.fill(44.0, 108.0, 329.0 * progress, 4.0, 2.0, ACCENT);
+        let rolling=self.payroll.roll.update(money(s.earned_at(now)),self.t,crate::bar_layout::animations_enabled());
+        c.centered_text(44.0,48.0,"今日已赚",11.0,W::Regular,theme::GRAY,H::Left);
+        self.payroll.roll.draw(c,rolling);
+        let working=s.phase=="working";
+        let rest=s.phase.ends_with("break");
+        let status_ink=if rest{Color32::from_rgb(242,183,112)}else{ACCENT};
+        let status=s.state_name();
+        let status_width=c.text_w(status,11.,W::Semibold);
+        c.circle(367.-status_width,48.,2.4,status_ink);
+        c.centered_text(373.,48.,status,11.,W::Semibold,status_ink,H::Right);
+        if s.active {c.centered_text(373.,75.,&format!("时薪 ¥{}",money(s.rate*3600.)),11.,W::Regular,theme::GRAY,H::Right);}
+        let span=(s.shift_end-s.shift_start).max(1) as f32;
+        let progress=if s.phase=="day-off"{0.0}else{((now-s.shift_start) as f32/span).clamp(0.,1.)};
+        let (left,rail,y)=(44.,290.,109.);
+        c.fill(left,y,rail,6.,3.,theme::TRACK);
+        if progress>0.{c.fill(left,y,rail*progress,6.,3.,ACCENT);}
+        for pause in &s.breaks{
+            let start=((s.shift_origin+pause.from-s.shift_start) as f32/span).clamp(0.,1.);
+            let end=((s.shift_origin+pause.to-s.shift_start) as f32/span).clamp(0.,1.);
+            let x=left+start*rail;
+            let width=(end-start)*rail;
+            if width<=0.{continue;}
+            let tint=if pause.paid{Color32::from_rgb(102,155,140)}else{Color32::from_rgb(164,119,75)};
+            c.fill(x,y,width,6.,1.,tint);
+            let clipped=c.clipped(x,y,width,6.);
+            let mut mark=x-2.;while mark<x+width {clipped.seg((mark,y+6.),(mark+4.,y),1.,Color32::from_white_alpha(85));mark+=6.;}
         }
+        c.centered_text(373.,y+3.,&format!("{:.0}%",progress*100.),11.,W::Semibold,status_ink,H::Right);
+        let marker=(left+progress*rail).clamp(left+9.,left+rail-9.);
+        let hit=c.hit(marker-13.,y-11.,26.,25.,"payroll-dabai").on_hover_text(format!("{} · 班次已过 {:.0}%",status,progress*100.));
+        if hit.clicked(){self.payroll.pet_until=self.t+1.3;c.ui.ctx().request_repaint_after(Duration::from_millis(1320));}
+        let face=if self.t<self.payroll.pet_until {3}else if working {12}else if rest {14}else if s.phase=="done"{22}else{0};
+        c.fill(marker-14.,y-8.,28.,20.,9.,status_ink);
+        c.fill(marker-13.,y-7.,26.,18.,8.,Color32::from_rgb(23,41,35));
+        let avatar=c.shifted(0.,y+2.-15.5);
+        crate::dabai_face::paint(&avatar.scaled(marker,15.5,0.67),marker,face,self.t,false);
         c.centered_text(
             44.0,
             130.0,
@@ -539,6 +575,46 @@ impl App {
 mod tests {
     use super::*;
     fn time(s: &str) -> i64 { chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() }
+    #[test]
+    fn capsule_desk_rotating_payroll_keeps_every_slot_fixed() {
+        use crate::bar_layout::{Layout,PAYROLL,BLUETOOTH,CLOCK,DEFAULT_ORDER,GROUP_GAP};
+        let start=time("2026-11-23T13:41:00Z");
+        let settings=Preferences{monthly:7300.,..Default::default()};
+        let ctx=egui::Context::default();
+        theme::load_fonts(&ctx);
+        let _=ctx.run(Default::default(),|ctx|{
+            let mut origin=None;
+            let mut saw=[false;2];
+            for at in start..start+35 {
+                let state=settings.calculate(at,0).unwrap();
+                let label=state.pin_text(2,at);
+                saw[usize::from(label.contains(':'))]=true;
+                let mut layout=Layout::new(false,3,false,false,false,true,false);
+                layout.balance_tail(1,crate::paint::resident_width(ctx,"3.3k"));
+                layout.balance_tail(2,crate::paint::resident_width(ctx,"1.1k"));
+                layout.append_slot(PAYROLL,state.pin_width(ctx,2));
+                layout.append_slot(BLUETOOTH,51.0);
+                let mut order=DEFAULT_ORDER.to_vec();order.retain(|s|*s!=CLOCK);order.push(CLOCK);
+                layout.reorder(&order);
+                assert!(crate::paint::resident_width(ctx,&label)+18.0<=layout.widths[PAYROLL]+0.01);
+                let mut bounds:Vec<_>=layout.x.iter().zip(&layout.widths).filter_map(|(x,w)|x.map(|x|(x-w/2.,x+w/2.))).collect();
+                bounds.sort_by(|a,b|a.0.total_cmp(&b.0));
+                assert!(bounds.windows(2).all(|r|(r[1].0-r[0].1-GROUP_GAP).abs()<0.05));
+                assert_eq!(origin.get_or_insert((layout.width,layout.x.clone())),&(layout.width,layout.x));
+            }
+            assert_eq!(saw,[true,true]);
+        });
+    }
+    #[test]
+    fn capsule_desk_payroll_roll_starts_on_changes_and_snaps_after_reentry(){
+        let mut reel=AmountRoll::default();
+        assert_eq!(reel.update("99.99".into(),0.,true),1.);
+        assert_eq!(reel.update("100.00".into(),1.,true),0.);
+        assert!(reel.update("100.00".into(),1.12,true)>0.5);
+        assert_eq!(reel.update("100.00".into(),1.3,true),1.);
+        assert_eq!(reel.update("101.00".into(),8.,true),1.);
+        assert_eq!(reel.update("101.01".into(),8.1,false),1.);
+    }
     #[test]
     fn payroll_working_breaks_and_clock_boundaries() {
         let mut p=Preferences{monthly:21000.,..Default::default()};

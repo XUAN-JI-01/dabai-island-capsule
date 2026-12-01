@@ -1,8 +1,8 @@
 # 大白的岛-灵动胶囊
 
-**V2.1（正式版）** · XUAN-JI · Windows x64
+**V2.1.1（正式版）** · XUAN-JI · Windows x64
 
-**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v2.1.0/Dabai-Island-v2.1.0-windows-x64-Setup.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v2.1.0)
+**[下载 Windows 版（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v2.1.1/Dabai-Island-v2.1.1-windows-x64-Setup.exe)** · [查看全部下载](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v2.1.1)
 
 鼠标停在歌词上即可控制音乐，移到时间上可打开专注，停在某个额度上能查看该账户。点击消息圆点直达未读，也可以把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
@@ -14,14 +14,14 @@
 
 双击 Windows x64 安装程序，按向导完成安装。从桌面或开始菜单即可打开胶囊。安装程序包含 Codex 适配器和使用说明。卸载入口位于 Windows「设置 → 应用 → 已安装的应用」。
 
-习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v2.1.0/Dabai-Island-v2.1.0-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v2.1.1/Dabai-Island-v2.1.1-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
 
 ## 岛上有哪些功能
 
 | 功能 | 使用方式 |
 | --- | --- |
-| AI 会话 | Codex、Claude Code、WorkBuddy 的本地会话有新回复时，胶囊自动展开。点会话行打开来源软件的对应会话，点右侧回复数可在岛内回看正文。内容隐身时点「查看本条回复」临时显示。Claude 和 Codex 的单次审批仍需接入工具钩子。 |
-| 消息与邮箱 | 开启的应用会出现在消息栏，图标旁显示未读数。微信、QQ、企业微信、飞书、钉钉、邮箱、Teams、Slack、Telegram、WhatsApp 和 Discord 可分别开关。通知设置内可以配置邮箱账户和内容隐身。 |
+| AI 会话 | Codex、Claude Code、WorkBuddy 的本地会话有新回复时，胶囊自动展开。点会话行打开来源软件的对应会话，点右侧回复数可在岛内回看正文。内容隐身时点「查看本条回复」临时显示。点回复可向已接入的 Codex 或 Claude Code 原会话发送消息。左滑可移除一条回复或整段会话。Claude 和 Codex 的单次审批仍需接入工具钩子。 |
+| 消息与邮箱 | 开启的应用会出现在消息栏，图标旁显示未读数。微信、QQ、企业微信、飞书、钉钉、邮箱、Teams、Slack、Telegram、WhatsApp 和 Discord 可分别开关。提醒横幅可一键标为已读，消息列表可全部清除。在通知设置中可以配置邮箱账户和内容隐身。 |
 | 额度与即梦 | 收起时以圆环查看 Codex 额度，积分读数保留一位小数。展开可查看各周期、重置时间或完整积分。在「设置 → AI 额度」管理账户和连接即梦。 |
 | 日程与文件 | 查看月历和当日安排，添加日程。拖入文件送进中转站，剪贴板历史可按需开启。 |
 | 实时工资 | 在「设置 → 实时工资」填写月薪与班次，查看当天已赚、上下班倒计时和发薪日，也可以把其中一项放到常驻栏。 |
@@ -35,6 +35,8 @@
 
 ![AI 会话与额度、消息正文与隐身、日历、实时工资、天气和日出日落](docs/images/v21-capsule.png)
 
+![新版实时工资卡，大白标记当前班次进度，工资按位滚动](docs/images/v211-payroll.png)
+
 | 想做什么 | 在哪里操作 |
 | --- | --- |
 | 找到刚刚回复的 AI | 展开 AI 页，按软件图标和会话标题辨认。点回复数在岛内阅读，点会话行交给来源客户端打开。命令行会话在可用的终端恢复。 |
@@ -44,13 +46,13 @@
 
 ![Windows 设置侧栏、系统强调色与常驻顺序](docs/images/v21-settings.png)
 
+![关于页中的版本、更新入口和更新日志](docs/images/v211-about.png)
+
 ## 外观与资源开销
 
-经典使用纯色，磨砂玻璃使用 Windows 背景模糊，液态玻璃额外绘制光学边缘与弹性动效。在「设置 → 外观」切换会立即生效。使用 Direct3D 12 材质路径时，开启截图隐藏可在本机采样桌面实现折射。其他渲染路径使用系统模糊、中性透光层与边缘高光。
+经典使用纯色，磨砂玻璃使用 Windows 背景模糊，液态玻璃额外绘制光学边缘与弹性动效。在「设置 → 外观」切换会立即生效。液态玻璃内置岛仔插件 cayww.liquid-glass 1.0.2，由 Direct3D 12 对胶囊下方的桌面进行折射。运行时胶囊会暂时从系统截图和录屏中隐藏，切换主题后恢复原设置。
 
-下图从上到下分别是纯黑、蓝色和明暗条纹测试窗口。胶囊由 Windows 实时合成，正文字色与其下方的透光层一起切换。
-
-![同一胶囊覆盖三种背景的 Windows 实拍](docs/images/v21-liquid.png)
+材质与参数来源见[岛仔液态玻璃插件](https://github.com/Renly1994/xiaotang-daozai-plugins/tree/cd695e0d28b774d0549b852e32383ed99d09fc49/plugins/cayww.liquid-glass)。
 
 ## 从源码构建
 

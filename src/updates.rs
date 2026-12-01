@@ -2,7 +2,7 @@
 use eframe::egui;
 use std::{io::{Read, Write}, path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
-const REPOSITORY: &str = "https://github.com/XUAN-JI-01/dabai-island-capsule";
+pub(crate) const REPOSITORY: &str = "https://github.com/XUAN-JI-01/dabai-island-capsule";
 const GITEE_REPO: &str = "https://gitee.com/xiaotangtoken/xiaotang-daozai";
 const GITEE_MANIFEST: &str = "https://gitee.com/xiaotangtoken/xiaotang-daozai/raw/main/updates/latest.json";
 const GITEE_RELEASES: &str = "https://gitee.com/xiaotangtoken/xiaotang-daozai/releases";
@@ -413,9 +413,12 @@ fn check_sources(
     }
 }
 
+pub(crate) fn stable_version() -> Result<Option<String>,String> {
+    check_github().map(|release|release.map(|r|r.version))
+}
 fn check_github() -> Result<Option<Release>, String> {
     let response = http_agent_builder()?.timeout(Duration::from_secs(5)).build()
-        .get(API).set("User-Agent", concat!("Daozai/", env!("CARGO_PKG_VERSION")))
+        .get(API).set("User-Agent", concat!("Dabai-Island/", env!("CARGO_PKG_VERSION")))
         .set("Accept", "application/vnd.github+json").call().map_err(check_error)?;
     release_info(&metadata(response)?, env!("CARGO_PKG_VERSION"))
 }

@@ -608,7 +608,7 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
 pub enum Incoming {
     Revoked,
     Status(String),
-    Message(String, String, String, Option<crate::messenger::Target>, String),
+    Message(String, String, String, Option<crate::messenger::Target>, String,(u32,i64)),
 }
 #[path="toast_source.rs"]
 mod toast_source;
@@ -628,14 +628,20 @@ fn notification_identity(n:&UserNotification,number:u32,created:i64,known:Option
 }
 fn notification_body(n: &UserNotification) -> Result<String> {
     let visual=n.Notification()?.Visual()?;
-    let binding=visual.GetBinding(&HSTRING::from("ToastGeneric")).or_else(|_|visual.Bindings()?.GetAt(0))?;
-    let texts=binding.GetTextElements()?;
-    let mut parts=Vec::new();
-    for i in 0..texts.Size()?.min(8){
-        let text=texts.GetAt(i)?.Text()?.to_string();
-        if !text.trim().is_empty(){parts.push(text);}
+    let bindings=visual.Bindings()?;
+    let mut best=Vec::new();
+    for b in 0..bindings.Size()?.min(8) {
+        let Ok(texts)=bindings.GetAt(b).and_then(|binding|binding.GetTextElements()) else {continue};
+        let mut parts=Vec::new();
+        for i in 0..texts.Size()?.min(24) {
+            if let Ok(value)=texts.GetAt(i).and_then(|node|node.Text()) {
+                let value=value.to_string();
+                if !value.trim().is_empty(){parts.push(value);}
+            }
+        }
+        if parts.len()>best.len(){best=parts;}
     }
-    Ok(parts.join("\n"))
+    Ok(best.join("\n"))
 }
 /// 停止信号独立于消息队列，断开后结束等待，不再读取通知。
 pub struct Notifications {
@@ -729,6 +735,7 @@ impl NotificationBaseline {
         if old.created!=version.created{return true;}
         // 未读取、读取失败后的首次成功只建立指纹，避免通道切换和恢复读取时重放旧通知。
         matches!((old.body,version.body),(ToastBody::Read(before),ToastBody::Read(after)) if before!=after)
+            || (version.created>self.started && matches!((old.body,version.body),(ToastBody::Unavailable,ToastBody::Read(_))))
     }
     fn finish(&mut self,mut current:HashMap<u32,ToastVersion>,complete:bool){
         if !complete{if let Some(previous)=&self.previous{for (&id,&old) in previous{current.entry(id).or_insert(old);}}}
@@ -854,14 +861,14 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                                 if target.is_none(){crate::messenger::windows::trace(format!("通知 {id}·创建 {created} 未能绑定 {} 账号",client.name()));}
                                 target
                             });
-                        if !body.trim().is_empty(){let app_id=n.AppInfo().and_then(|a|a.AppUserModelId()).map(|v|v.to_string()).unwrap_or_default(); messages.push((created,app,id,body,target,app_id));}
+                        if !body.trim().is_empty(){let app_id=n.AppInfo().and_then(|a|a.AppUserModelId()).map(|v|v.to_string()).unwrap_or_default(); messages.push((created,app,id,body,target,app_id,number));}
                     }
                 }
                 baseline.finish(current,complete);
                 accounts.retain(|client,id,created|baseline.previous.as_ref().and_then(|items|items.get(&id)).is_some_and(|item|item.created==created && item.client==Some(client)));
                 messages.sort_by_key(|item|item.0);
-                for (_,app,id,body,target,app_id) in messages {
-                    if !send(Incoming::Message(app,id,body,target,app_id)){return Ok(());}
+                for (created,app,id,body,target,app_id,number) in messages {
+                    if !send(Incoming::Message(app,id,body,target,app_id,(number,created))){return Ok(());}
                 }
                 let status=match filter{crate::messenger::NotificationFilter::Only(client)=>crate::tr!("仅监听 {} · {channels}", "Listening to {} only · {channels}";client.name()),crate::messenger::NotificationFilter::Selected=>"正在接收已开启应用的 Windows 通知".to_owned(),crate::messenger::NotificationFilter::All=>crate::tr!("正在监听 Windows 通知 · 当前可见 {count} 条\n{channels}", "Listening to Windows notifications · Visible: {count}\n{channels}";)};
                 if status!=last_status {
@@ -995,7 +1002,7 @@ mod tests {
             assert_eq!(message.is_some(),expected,"历史与连接期间的新通知必须区分");
             baseline.previous=Some(HashMap::from([(1,version)]));
             let (version,message)=baseline.observe(1,created,client,true,Ok("恢复后的正文".into()));
-            assert!(message.is_none(),"正文恢复不能重弹同一条通知");
+            assert_eq!(message.is_some(),expected,"只补发本次监听期间的新通知正文，历史继续静默");
             baseline.previous=Some(HashMap::from([(1,version)]));
             assert!(baseline.observe(1,created,client,true,Ok("下一条消息".into())).1.is_some());
         }

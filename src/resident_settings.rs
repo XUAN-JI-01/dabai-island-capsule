@@ -35,7 +35,7 @@ impl crate::app::App {
         let performance_width=if performance_enabled {performance_width}else{20.0};
         let mut layout=Layout::new(true,count.max(1),true,true,false,true,true);
         layout.add_performance(performance_width);
-        let wireless_width=self.wireless_bar_width();
+        let wireless_width=self.wireless_bar_width(ui.ctx());
         layout.append_bluetooth(if wireless_width>0.0 {wireless_width}else{24.0});
         #[cfg(feature="sdk-js")]
         layout.append_pinned(
@@ -74,8 +74,22 @@ impl crate::app::App {
             let (stage,_)=ui.allocate_exact_size(Vec2::new(strip_width,100.0),egui::Sense::hover());
             let visible=stage.intersect(ui.clip_rect());
             let liquid=self.effective_skin()==crate::model::Skin::Liquid;
-            let surface=if liquid {Color32::from_gray(28)}else{Color32::from_rgb(19,25,36)};
-            ui.painter().rect_filled(stage,10.0,surface);
+            ui.painter().rect_filled(stage,10.0,Color32::from_rgb(19,25,36));
+            if liquid {
+                // A stationary desktop swatch continues behind the translucent ordering preview.
+                let painter=ui.painter_at(stage.shrink(1.0));
+                let from=stage.left()+12.0;
+                let to=stage.right()-12.0;
+                let mut mesh=egui::Mesh::default();
+                for (t,color) in [(0.0,Color32::from_rgb(30,43,59)),(0.44,Color32::from_rgb(76,109,129)),(0.73,Color32::from_rgb(54,76,85)),(1.0,Color32::from_rgb(33,41,54))] {
+                    let x=from+(to-from)*t;
+                    let i=mesh.vertices.len() as u32;
+                    mesh.colored_vertex(egui::pos2(x,stage.top()+2.),color);
+                    mesh.colored_vertex(egui::pos2(x,stage.bottom()-2.),color);
+                    if i>=2 {mesh.add_triangle(i-2,i-1,i);mesh.add_triangle(i,i-1,i+1);}
+                }
+                painter.add(egui::Shape::mesh(mesh));
+            }
             let scale=((stage.width()-28.0)/layout.width).min(1.0);
             let origin=Pos2::new(stage.center().x-layout.width*scale/2.0,stage.top());
             // 预览跟随当前的皮肤与形状。
@@ -157,7 +171,7 @@ impl crate::app::App {
                         if let Some(day)=&day {
                             day.draw_group(&c,x,clock);
                         }else{
-                            paint::clock(&c,x-paint::clock_width(&c,&clock_text,theme::size::PILL_CLOCK)/2.0,21.0,&clock_text,theme::size::PILL_CLOCK);
+                            paint::resident_clock(&c,x-paint::resident_clock_width(ui.ctx(),&clock_text)/2.0,paint::RESIDENT_CENTER_Y,&clock_text);
                         }
                     },
                     WEATHER=>if let Some(snapshot)=weather_snapshot.as_ref(){self.paint_pill_weather(&c,x,&layout,snapshot);}else{crate::weather_ui::icon(&c,x,15.0,16.0,crate::weather::Kind::Partly);},
@@ -166,11 +180,11 @@ impl crate::app::App {
                     FOCUS=>crate::focus_bar::draw(&c,x,15.0,self.t,&self.pomo,self.phase_secs(self.pomo.phase),false),
                     BLUETOOTH if wireless_width>0.0=>self.draw_wireless_bar(&c,cx,&layout),
                     BLUETOOTH=>{
-                        c.ring(x,15.0,9.0,2.0,theme::GRAY);
+                        c.ring_centered(x,15.0,(paint::RESIDENT_RING_SIZE-paint::RESIDENT_RING_STROKE)/2.0,paint::RESIDENT_RING_STROKE,theme::GRAY);
                         paint::page_shortcut_icon(&c,crate::app::BLUETOOTH_PAGE,x,15.0,theme::WHITE);
                     },
                     QUOTA if count>0=>self.draw_quota_bar(&c,cx,&layout),
-                    QUOTA=>{c.ring(x,15.0,10.0,2.0,theme::GRAY);c.text(x,18.0,"AI",7.0,W::Bold,theme::WHITE,H::Center);},
+                    QUOTA=>{c.ring_centered(x,15.0,(paint::RESIDENT_RING_SIZE-paint::RESIDENT_RING_STROKE)/2.0,paint::RESIDENT_RING_STROKE,theme::GRAY);c.text(x,18.0,"AI",7.0,W::Bold,theme::WHITE,H::Center);},
                     #[cfg(feature="sdk-js")]
                     _=>if let Some((_,name,display))=plugin {
                         if let Some(display)=display {

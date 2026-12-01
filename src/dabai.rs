@@ -7,6 +7,7 @@ use std::time::Duration;
 #[serde(default)]
 pub(crate) struct Preferences {
     pub payroll:crate::payroll::Preferences,
+    pub check_releases:bool,
     pub message_sources:Vec<String>,pub inbox_qq:Option<bool>,pub inbox_mail:bool,
     pub workbuddy:bool,pub kimi:bool,pub doubao:bool,pub jimeng_enabled:bool,pub jimeng_cli:String,
     pub agent:bool, pub claude:bool, pub codex:bool, pub quota:bool, pub status_first:bool,
@@ -20,7 +21,7 @@ pub(crate) struct Preferences {
     pub popup_wait:bool, pub popup_done:bool,pub reply_popup:bool, pub agent_sound:bool, pub island_approval:bool,
 }
 impl Default for Preferences {
-    fn default()->Self {Self{payroll:Default::default(),message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
+    fn default()->Self {Self{payroll:Default::default(),check_releases:false,message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
         keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new(),
         jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,

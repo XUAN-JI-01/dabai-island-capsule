@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 license = "MIT"
 description = "大白的岛-灵动胶囊 · Windows 桌面助手"
@@ -126,7 +126,7 @@ windows = { version = "0.58", features = [
   "Media_Control",
   "Foundation",
   "Foundation_Collections",
-  "Storage_Streams",
+  "Storage_Streams", "Graphics_Imaging", "Media_Ocr", "Globalization", "Win32_Storage_Xps",
   "Win32_Media_Audio_Endpoints",
   "Win32_Media_Audio",
   "Win32_System_WinRT",

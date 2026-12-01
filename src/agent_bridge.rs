@@ -33,8 +33,12 @@ fn plain(text:&str, max:usize)->String {
 fn parse(agent:Agent, v:&Value)->Option<Event>{
     let get=|key:&str|v.get(key).and_then(Value::as_str).unwrap_or("");
     if agent==Agent::Doubao{return crate::agent_sources::ark_event(v);}
-    let session=(if agent==Agent::Codex {["thread_id","threadId","session_id","sessionId"]}else{["session_id","sessionId","thread_id","threadId"]})
-        .into_iter().map(get).find(|s|!s.is_empty())?;
+    let identifiers:&[&str]=match agent {
+        Agent::Codex=>&["thread_id","threadId","conversation_id","session_id","sessionId"],
+        Agent::WorkBuddy=>&["conversation_id","conversationId","chat_id","thread_id","session_id","sessionId"],
+        _=>&["session_id","sessionId","thread_id","threadId"],
+    };
+    let session=identifiers.iter().map(|key|get(key)).find(|s|!s.is_empty())?;
     if session.is_empty() || session.len()>180 || plain(session,180)!=session {return None;}
     let tool=get("tool_name");
     let name=get("hook_event_name");

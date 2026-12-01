@@ -206,7 +206,7 @@ fn capsule_desk_message_banner_privacy_read_and_close() {
     capture(&mut h,&mut raster,"peek.png");
     assert!(h.app.dabai.peek.is_some()&&!h.app.open);
     let labels:Vec<_>=h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect();
-    assert!(labels.contains(&"有新消息 · 请到微信查看") && labels.contains(&"查看") && labels.contains(&"关闭"));
+    assert!(labels.contains(&"有新消息 · 请到微信查看") && labels.contains(&"查看") && labels.contains(&"已读") && labels.contains(&"关闭"));
     assert!(!labels.iter().any(|x|x.contains("联系人")||x.contains("这段话")||x.contains("定位原会话")));
     assert_eq!((h.app.w.target,h.app.h.target),crate::desk_ui::MESSAGE_BANNER);
     h.click_text("关闭");h.frame(vec![]);
@@ -275,7 +275,7 @@ fn capsule_desk_dabai_settings_window_pages() {
     });
     let mut raster=crate::preview_raster::Raster::new(720,620);
     for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","会话来源"]),
-        (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","作者   XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
+        (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
         (14,crate::settings_theme::SettingsTheme::Dark,vec!["贴边隐藏","永不自动贴边","闲置时贴边","仅点击唤出"]),
         (6,crate::settings_theme::SettingsTheme::Dark,vec!["消息内容隐身","提醒总开关"]),
         (20,crate::settings_theme::SettingsTheme::Dark,vec!["实时工资","月薪"]),
