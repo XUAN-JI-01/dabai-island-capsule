@@ -24,6 +24,7 @@ impl Stage {
 pub(crate) struct Event {
     pub agent: Agent, pub session: String, pub workspace: String, pub stage: Stage,
     pub activity: String, pub details: String,
+    #[serde(default)] pub origin: crate::agent_conversation::Origin,
     #[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<crate::agent_reply::ReplyText>,
 }
 fn plain(text:&str, max:usize)->String {
@@ -32,7 +33,8 @@ fn plain(text:&str, max:usize)->String {
 fn parse(agent:Agent, v:&Value)->Option<Event>{
     let get=|key:&str|v.get(key).and_then(Value::as_str).unwrap_or("");
     if agent==Agent::Doubao{return crate::agent_sources::ark_event(v);}
-    let session=get("session_id");
+    let session=(if agent==Agent::Codex {["thread_id","threadId","session_id","sessionId"]}else{["session_id","sessionId","thread_id","threadId"]})
+        .into_iter().map(get).find(|s|!s.is_empty())?;
     if session.is_empty() || session.len()>180 || plain(session,180)!=session {return None;}
     let tool=get("tool_name");
     let name=get("hook_event_name");
@@ -58,7 +60,11 @@ fn parse(agent:Agent, v:&Value)->Option<Event>{
         "Notification"=>plain(get("message"),150), _=>plain(tool,100),
     };
     let workspace=plain(get("cwd").trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(""),100);
-    Some(Event{agent,session:session.into(),workspace,stage,activity,details,reply:crate::agent_reply::from_hook(v)})
+    let mut origin=crate::agent_conversation::Origin::new(get("cwd"),get("originator"));
+    if origin.host.is_empty(){origin.host=plain(get("entrypoint"),64);}
+    origin.set_title(get("session_title"),2);
+    if name=="UserPromptSubmit"{origin.set_prompt(get("prompt"));}
+    Some(Event{agent,session:session.into(),workspace,stage,activity,details,origin,reply:crate::agent_reply::from_hook(v)})
 }
 pub(crate) struct Delivery {
     pub event: Event, pub reply: Option<mpsc::SyncSender<u8>>, pub expires: Instant,

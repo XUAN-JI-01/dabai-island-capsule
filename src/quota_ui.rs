@@ -174,7 +174,7 @@ fn logo_texture(ctx:&egui::Context,provider:Provider,pixels:u32)->Option<egui::T
     if (!provider.balance()||provider.relay())&&!keeps_brand_color(provider){crate::skin_paint::mark_monochrome(texture.id());}else{crate::skin_paint::mark_colored(texture.id());}
     ctx.data_mut(|data|data.insert_temp(key,texture.clone()));Some(texture)
 }
-fn relay_logo_texture(ctx:&egui::Context,provider:Provider,icon:RelayIcon,pixels:u32)->Option<egui::TextureHandle>{
+pub(crate) fn relay_logo_texture(ctx:&egui::Context,provider:Provider,icon:RelayIcon,pixels:u32)->Option<egui::TextureHandle>{
     let bytes:&[u8]=match icon{
         RelayIcon::Key=>return logo_texture(ctx,provider,pixels),
         RelayIcon::Layers=>include_bytes!("../assets/ai-icons/relay-layers.svg"),
@@ -190,6 +190,29 @@ fn relay_logo_texture(ctx:&egui::Context,provider:Provider,icon:RelayIcon,pixels
     let texture=ctx.load_texture(format!("relay-logo-{}-{pixels}",icon.key()),image,egui::TextureOptions::LINEAR);
     crate::skin_paint::mark_colored(texture.id());
     ctx.data_mut(|data|data.insert_temp(key,texture.clone()));
+    Some(texture)
+}
+
+/// The supplied app icon has an opaque square background. Mask the original pixels once
+/// on upload so its circular silhouette is identical on the resident bar and Agent page.
+fn jimeng_image()->Option<egui::ColorImage>{
+    let mut image=image::load_from_memory(include_bytes!("../assets/ai-icons/jimeng.png")).ok()?.to_rgba8();
+    let (w,h)=image.dimensions();
+    let radius=w.min(h) as f32/2.;
+    for (x,y,pixel) in image.enumerate_pixels_mut(){
+        let dx=x as f32+0.5-w as f32/2.;
+        let dy=y as f32+0.5-h as f32/2.;
+        let coverage=(radius+0.5-dx.hypot(dy)).clamp(0.,1.);
+        pixel[3]=(pixel[3] as f32*coverage).round() as u8;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([w as usize,h as usize],image.as_raw()))
+}
+pub(crate) fn jimeng_texture(ctx:&egui::Context)->Option<egui::TextureHandle>{
+    let key=egui::Id::new("jimeng-circular-logo");
+    if let Some(texture)=ctx.data(|d|d.get_temp(key)){return Some(texture);}
+    let texture=ctx.load_texture("jimeng-circular-logo",jimeng_image()?,egui::TextureOptions::LINEAR);
+    crate::skin_paint::mark_colored(texture.id());
+    ctx.data_mut(|d|d.insert_temp(key,texture.clone()));
     Some(texture)
 }
 
@@ -553,10 +576,8 @@ impl App {
         let center=c.pos(x,y);
         let origin=egui::pos2((center.x*scale-pixels/2.0).round()/scale,(center.y*scale-pixels/2.0).round()/scale);
         let rect=egui::Rect::from_min_size(origin,egui::Vec2::splat(pixels/scale));
-        let image=egui::Image::from_bytes("bytes://brands/jimeng.png",include_bytes!("../assets/ai-icons/jimeng.png").as_slice());
-        if let Ok(egui::load::TexturePoll::Ready{texture})=image.fit_to_exact_size(rect.size()).load_for_size(ctx,rect.size()){
-            crate::skin_paint::mark_colored(texture.id);
-            c.painter.image(texture.id,rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
+        if let Some(texture)=jimeng_texture(ctx){
+            c.painter.image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
         }
     }
     pub(crate) fn quota_bar_indices(&self)->Vec<usize>{

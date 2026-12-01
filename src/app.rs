@@ -101,7 +101,15 @@ pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11
 // ---------- 动效参数 ----------
 /// 悬停意图缓冲：光标停留这么久才真正展开（期间药丸轻微胀大作为反馈），防误触。
 const HOVER_INTENT: f64 = 0.20;
-const MINIMAL_HOVER_INTENT: f64 = 0.40;
+/// A brush against the screen edge should not uncover the resident capsule.
+const STRIP_CONTACT: f64 = 0.12;
+
+#[derive(Clone, Copy)]
+enum StripWake {
+    Contact(f64),
+    Restoring,
+    Resident,
+}
 /// 移开后等待多久开始收起；这段时间内回来不会收。
 const LEAVE_DELAY: f64 = 0.12;
 const PAGE_EDGE_OVERLAP: f32 = 8.0;
@@ -888,6 +896,7 @@ pub struct App {
     pub(crate) center_guide: f32,
     pub(crate) center_lock_a: f32,
     /// 光标停在日期时间拖动区的起始时间：停留越久把手提示越明显，划过不打扰。
+    strip_wake: Option<StripWake>,
     grip_hover_since: Option<f64>,
 
     // 切页
@@ -1155,6 +1164,7 @@ impl App {
             center_lock_at: -10.0,
             center_guide: 0.0,
             center_lock_a: 0.0,
+            strip_wake: None,
             grip_hover_since: None,
             page: initial_page,
             page_from: initial_page,
@@ -1411,7 +1421,7 @@ impl App {
                     if self.settings.notifications && first_new {
                         let mut text=if item.summary.is_empty(){item.subject.clone()}else{format!("{}\n{}",item.subject,item.summary)};
                         if let Some(code)=&item.code{text=crate::mail_privacy::mask(&text,code);}
-                        self.desk.add("邮件",&item.from,&text,crate::capsule_desk::Target::Mail(item.account.clone(),item.uid),false,self.settings.notification_preview);
+                        if self.settings.dabai.inbox_mail{self.desk.add("邮件",&item.from,&text,crate::capsule_desk::Target::Mail(item.account.clone(),item.uid),false,self.settings.notification_preview);}
                         self.mail.bell_at=Some(self.t);
                     }
                 }
@@ -1864,7 +1874,7 @@ impl App {
         self.notice=None;
         self.go(page,1.0);
         self.open=true; self.forced_open_until=self.t+4.0;
-        self.w.tune(OPEN_W.0,OPEN_W.1);self.h.tune(OPEN_H.0,OPEN_H.1);
+        self.tune_morph(true);
         self.w.target=PW;self.h.target=self.expanded_height();
     }
     pub(crate) fn window_layout(&self)->std::sync::MutexGuard<'_,crate::settings_window::State>{
@@ -2273,7 +2283,53 @@ impl App {
         width
     }
 
-    pub(crate) fn effective_minimal(&self)->bool {self.dabai.peek.is_none() && (self.settings.minimal || self.browser_minimal_active || self.dabai.hidden)}
+    pub(crate) fn effective_minimal(&self) -> bool {
+        self.dabai.peek.is_none()
+            && !matches!(self.strip_wake, Some(StripWake::Restoring | StripWake::Resident))
+            && (self.settings.minimal || self.browser_minimal_active || self.dabai.hidden)
+    }
+
+    /// Gate pointer-driven expansion until the resident capsule is visible and
+    /// the pointer has begun a fresh dwell on it. No preference is modified.
+    fn wait_for_resident(&mut self, ctx: &egui::Context, inside: bool, click: bool, t: f64) -> bool {
+        if self.open { return false; }
+        if !inside || self.hover_lock || self.notice.is_some() || self.dabai.peek.is_some()
+            || self.position_drag.is_some() || self.drag_hot || self.notification_bell().is_some()
+            || self.island_lyrics_active() && !self.side() {
+            self.strip_wake = None;
+            return false;
+        }
+        if self.effective_minimal() {
+            if self.dabai.hidden && self.settings.dabai.click_only && !click {
+                self.strip_wake = None;
+                return true;
+            }
+            let since = match self.strip_wake {
+                Some(StripWake::Contact(at)) => at,
+                _ => t,
+            };
+            if !click && t - since < STRIP_CONTACT {
+                self.strip_wake = Some(StripWake::Contact(since));
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(STRIP_CONTACT - (t - since)));
+                return true;
+            }
+            self.strip_wake = Some(StripWake::Restoring);
+            self.dabai.hidden = false;
+            self.dabai.last_touch = Some(t);
+            self.hover_since = None;
+        }
+        if matches!(self.strip_wake, Some(StripWake::Restoring)) {
+            let (w, h) = self.base_size();
+            if (self.w.pos - w).abs() > (w * 0.025).max(1.0)
+                || (self.h.pos - h).abs() > (h * 0.025).max(1.0) {
+                ctx.request_repaint();
+                return true;
+            }
+            self.strip_wake = Some(StripWake::Resident);
+            self.hover_since = None;
+        }
+        false
+    }
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn notice_size(&self,a:&Alert)->(f32,f32) {
@@ -2771,10 +2827,12 @@ impl App {
         let grip_press=self.dabai.hidden&&inside&&ctx.input(|i|i.pointer.primary_pressed());
         let capsule_click=!self.open && inside && !over_pet && self.notice.is_none() && self.dabai.peek.is_none()
             && self.position_drag.is_none() && ctx.input(|i|i.pointer.button_clicked(egui::PointerButton::Primary));
-        let explicit_open=grip_press || capsule_click;
+        let waking = self.wait_for_resident(&ctx, inside && can_keep_hover, grip_press || capsule_click, env.t);
+        let explicit_open = capsule_click && self.strip_wake.is_none();
         if explicit_open {self.hover_lock=false;self.hover_since=Some(env.t-3.0);}
-        let want=explicit_open||(want&&(!self.dabai.hidden||!self.settings.dabai.click_only||self.drag_hot));
+        let want = explicit_open || want && (!waking || self.drag_hot || self.hold_open || plugin_drop_hovered || plugin_notice_detail);
         self.morph(want, inside, env.t, dt, over_pet);
+        if was_open && !self.open { self.strip_wake = None; }
         if self.open {self.dabai.hidden=false;self.dabai.last_touch=Some(env.t);}
         // 长条收窄后仍认原来的悬停位置，实际点击和滚轮继续按展开面板命中。
         if can_keep_hover && !was_open && self.open && hover_wants_open && !self.drag_hot {
@@ -2827,7 +2885,9 @@ impl App {
         let radius = if minimal_pill { BAR_H_MIN / 2.0 } else if pill { (w.min(h) * 0.5).min(lerp(thickness * 0.5, 26.0 * 2.0 / 3.0, pc)) } else { lerp(12.5, RAD * k.min(1.0) * 2.0 / 3.0, pc) };
         let flare_h = lerp(8.0, FLARE_H, pc);
         let thick = glass::thickness(PH);
-        let glass_skin = self.effective_skin().is_glass() && !self.glassy();
+        let native_liquid = self.effective_skin() == model::Skin::Liquid && !self.glassy();
+        let glass_skin = self.effective_skin().is_glass() && !self.glassy() || native_liquid;
+        let native_blur = glass_skin && (self.settings.glass_blur || native_liquid);
         let layer = painter.layer_id();
         let palette = self.island_palette();
         // 换色时跳过的图形范围（岛体底色、阴影、吉祥物）。
@@ -3105,7 +3165,7 @@ impl App {
         // 常驻条两端的动画留白不能盖住相邻窗口按钮。
         let resident_clip=(!side && !self.open && !minimal_strip && pc<=0.1 && lifted<0.001 && self.drag_stretch.pos.abs()<=0.001 && !self.drag_hot
             && self.w.settled(PW) && self.h.settled(self.expanded_height()) && center_guide.is_none() && self.shelf_menu_rect.is_none()).then(&outlines);
-        let glass_region=(glass_skin && self.settings.glass_blur || env.opaque_surface)
+        let glass_region=(native_blur || env.opaque_surface)
             .then(||resident_clip.clone().unwrap_or_else(outlines));
         self.update_position_drag(&ctx,env,dt);
         let water_view_transition = self.open && self.page == WATER_PAGE && self.subpage.is_none() && !self.sit_mode
@@ -3113,6 +3173,12 @@ impl App {
             && (self.water_view_t.target != self.water_view as f32 || !self.water_view_t.settled(1.0));
         let scrolling=previous_scroll.zip(self.content_scroll).is_some_and(|((old_id,old_y),(id,y))| old_id==id && old_y!=y);
         let resizing=!self.w.settled(PW) || !self.h.settled(self.expanded_height());
+        let waiting_on_resident = !self.open && matches!(self.strip_wake, Some(StripWake::Resident));
+        if let Some(since) = self.hover_since.filter(|_| waiting_on_resident) {
+            let remaining = since + f64::from(self.settings.dabai.dwell.clamp(0.1, 2.0)) - env.t;
+            if remaining > 0.0 { ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining)); }
+        }
+        let hover_animating = self.hover_since.is_some() && !self.open && !waiting_on_resident;
         let shelf_scrolling=self.open && self.page==3 && self.shelf_tab==0 && !self.shelf.items.is_empty()
             && (self.shelf_scroll.target!=self.shelf_first as f32 || !self.shelf_scroll.settled(1.0)
                 || self.shelf_x.values().any(|s|!s.settled(68.0)));
@@ -3124,7 +3190,7 @@ impl App {
             || self.center_guide>0.002 || self.center_lock_a>0.002 || self.t-self.center_lock_at<CENTER_SWEEP
             || self.page_e() < 0.7
             || self.dots.iter().any(|d| !d.settled(16.0))
-            || self.hover_since.is_some() && !self.open
+            || hover_animating
             || self.leave_since.is_some()
             || (self.drag_a > 0.001 && self.drag_a < 0.999)
             || self.drag_hot
@@ -3192,7 +3258,7 @@ impl App {
             || !self.notice_width.settled(1.0) || !self.resident.settled()
             || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
             || self.position_drag.is_some() || self.drag_glide.is_some() || self.drag_hot
-            || self.hover_since.is_some() && !self.open || self.leave_since.is_some() || page_transition;
+            || hover_animating || self.leave_since.is_some() || page_transition;
         let editing = self.is_editing();
         #[cfg(feature="sdk-js")]
         let editing = editing || self.plugin_keyboard.is_some() && self.open;
@@ -3205,7 +3271,7 @@ impl App {
             geometry_transitioning,
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
             glass: glass_region,
-            blur: glass_skin && self.settings.glass_blur,
+            blur: native_blur,
             #[cfg(all(windows, feature = "sdk-material"))]
             material_layer,
             resident_clip,
@@ -3462,7 +3528,7 @@ impl App {
     pub(crate) fn reveal_unread(&mut self){
         self.notice=None;
         self.open=true; self.forced_open_until=self.t+4.0;
-        self.w.tune(OPEN_W.0,OPEN_W.1);self.h.tune(OPEN_H.0,OPEN_H.1);
+        self.tune_morph(true);
         self.w.target=PW;self.h.target=self.expanded_height();
     }
     fn notice_rect(&self,panel:Rect)->Option<Rect>{
@@ -3532,7 +3598,7 @@ impl App {
             let accent=self.dabai.colors.accent(false);
             return Some(crate::skin_paint::Palette{paper:[246,246,248],ink:[24,24,28],accent:Some([accent.r(),accent.g(),accent.b()]),dark_alpha:1.0,lift:1.0,darken:0.72,chip:0.85,glass_chrome:false});
         }
-        match self.settings.skin {model::Skin::Cream=>Some(crate::skin_paint::CREAM),model::Skin::GlassLight=>Some(crate::skin_paint::GLASS_LIGHT),model::Skin::GlassDark=>Some(crate::skin_paint::GLASS_DARK),model::Skin::Classic|model::Skin::Liquid|model::Skin::Fluid=>None}
+        match self.settings.skin {model::Skin::Cream=>Some(crate::skin_paint::CREAM),model::Skin::GlassLight=>Some(crate::skin_paint::GLASS_LIGHT),model::Skin::GlassDark=>Some(crate::skin_paint::GLASS_DARK),model::Skin::Liquid=>Some(crate::skin_paint::GLASS_DARK),model::Skin::Classic|model::Skin::Fluid=>None}
     }
 
     /// 设置页预览用的岛体底色：没有真实模糊，毛玻璃按较实的玻璃表现。
@@ -3552,7 +3618,7 @@ impl App {
             model::Skin::GlassLight=>{let [r,g,b]=glass::LIGHT_GROUND.map(|v|(v*255.0).round() as u8);Color32::from_rgba_unmultiplied(r,g,b,alpha)}
             model::Skin::Cream=>{let [r,g,b]=crate::skin_paint::CREAM.paper;Color32::from_rgb(r,g,b)}
             model::Skin::Classic if !self.settings.settings_theme.dark(self.dabai.colors.dark)=>Color32::from_rgb(246,246,248),
-            model::Skin::Liquid=>Color32::from_black_alpha(33),
+            model::Skin::Liquid=>Color32::from_rgba_unmultiplied(14,14,14,lerp(146.0,178.0,self.progress().clamp(0.0,1.0)) as u8),
             model::Skin::Classic=>Color32::BLACK,
             model::Skin::Fluid=>self.fluid.compose(0.5,0.5,1.0,1.0,0.0),
         }
@@ -3560,6 +3626,7 @@ impl App {
 
     /// 毛玻璃边缘高光：浅色玻璃更亮，像苹果的玻璃边缘。
     fn glass_rim(&self)->Color32 {
+        if self.effective_skin()==model::Skin::Liquid{return Color32::from_white_alpha(108);}
         if self.effective_skin()==model::Skin::GlassDark{return Color32::from_rgba_unmultiplied(232,238,244,61);}
         let strength=if self.effective_skin()==model::Skin::GlassLight {0.55} else {glass::rim_alpha()*0.7};
         Color32::from_white_alpha((255.0*strength).round() as u8)
@@ -3568,6 +3635,8 @@ impl App {
     /// 绘制岛体（或通知胶囊）的本体：经典皮肤为纯黑；毛玻璃为着色底 + 顶部柔光 + 边缘高光。
     fn paint_body(&self,painter:&egui::Painter,rect:Rect,flare:f32,flare_h:f32,radius:f32,feather:f32){
         let skin=self.effective_skin();
+        let lens = skin == model::Skin::Liquid;
+        let glass = lens || skin.is_glass();
         if skin==model::Skin::Fluid {
             let pill=self.settings.island_shape==model::IslandShape::Pill;
             let (map,frame)=shape::EdgeMap::of(rect,if pill {model::Dock::Top}else{self.dock()});
@@ -3592,7 +3661,7 @@ impl App {
         if self.settings.island_shape==model::IslandShape::Pill {
             let radius=radius.min(rect.height().min(rect.width())*0.5);
             painter.rect_filled(rect,radius,self.glass_fill());
-            if skin.is_glass() && rect.height()>=10.0 {
+            if glass && rect.height()>=10.0 {
                 if skin==model::Skin::GlassDark {
                     // A clipped static highlight follows the rounded corners with the native blur.
                     let mid=rect.center().y;
@@ -3602,7 +3671,7 @@ impl App {
                     rows.splice(0..0,top);
                     let mut mesh=egui::Mesh::default();
                     for (y,left,right) in rows {
-                        let alpha=(13.0*(1.0-(y-rect.top())/rect.height())).round() as u8;
+                        let alpha=((if lens {31.0} else {13.0})*(1.0-(y-rect.top())/rect.height())).round() as u8;
                         let index=mesh.vertices.len() as u32;
                         mesh.colored_vertex(Pos2::new(left,y),Color32::from_white_alpha(alpha));
                         mesh.colored_vertex(Pos2::new(right,y),Color32::from_white_alpha(alpha/2));
@@ -3617,9 +3686,9 @@ impl App {
         let dock=self.dock();
         if dock!=model::Dock::Top {
             shape::fill_docked(painter,rect,dock,flare,flare_h,radius,self.glass_fill(),feather);
-            if !skin.is_glass() {return;}
-            if skin.is_glass() {
-                let sheen=Color32::from_white_alpha(if skin==model::Skin::GlassDark{13}else{15});
+            if !glass {return;}
+            if glass {
+                let sheen=Color32::from_white_alpha(if lens {31} else if skin==model::Skin::GlassDark{13}else{15});
                 shape::fill_gradient_docked(painter,rect,dock,flare,flare_h,radius,sheen,Color32::TRANSPARENT,(rect.width()*0.6).min(64.0),feather);
             }
             if rect.height()>=20.0 && rect.width()>=10.0 {
@@ -3631,10 +3700,10 @@ impl App {
             return;
         }
         shape::fill(painter,rect,flare,flare_h,radius,self.glass_fill(),feather);
-        if !skin.is_glass() {return;}
+        if !glass {return;}
         // 玻璃厚度带来的上亮下暗：顶部白光在前 60% 高度（最多 64 点）内淡出；浅色玻璃更亮。
-        if skin.is_glass() {
-            let sheen=Color32::from_white_alpha(if skin==model::Skin::GlassDark{13}else{15});
+        if glass {
+            let sheen=Color32::from_white_alpha(if lens {31} else if skin==model::Skin::GlassDark{13}else{15});
             shape::fill_gradient(painter,rect,flare,flare_h,radius,sheen,Color32::TRANSPARENT,(rect.height()*0.6).min(64.0),feather);
         }
         if rect.height()>=10.0 && rect.width()>=20.0 {
@@ -3894,6 +3963,18 @@ impl App {
         self.drag_lift.vel=self.drag_lift.vel.max(4.0);
     }
 
+    fn tune_morph(&mut self, opening: bool) {
+        let liquid = self.effective_skin() == model::Skin::Liquid && bar::animations_enabled();
+        let (width, height) = match (liquid, opening) {
+            (true, true) => ((395.0, 0.64), (340.0, 0.67)),
+            (true, false) => ((520.0, 0.79), (520.0, 0.80)),
+            (false, true) => (OPEN_W, OPEN_H),
+            (false, false) => (CLOSE, CLOSE),
+        };
+        self.w.tune(width.0, width.1);
+        self.h.tune(height.0, height.1);
+    }
+
     /// 悬停状态机：意图缓冲 → 弹簧展开 → 离开延迟 → 临界阻尼收起；全程可打断。
     fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32, over_pet:bool) {
         let (bw, bh) = self.base_size();
@@ -3905,22 +3986,22 @@ impl App {
             self.leave_since=None;
             self.forced_open_until=0.0;
             self.music_volume_open=false;
-            self.w.tune(CLOSE.0, CLOSE.1);
-            self.h.tune(CLOSE.0, CLOSE.1);
+            self.tune_morph(false);
             self.w.target=bw;
             self.h.target=bh;
         } else if want {
             self.leave_since = None;
             let since = *self.hover_since.get_or_insert(t);
-            let intent=if self.dabai.hidden{self.settings.dabai.dwell.clamp(0.1,2.0) as f64}else if self.effective_minimal() {MINIMAL_HOVER_INTENT}else if over_pet{0.75}else{HOVER_INTENT};
+            let intent = if matches!(self.strip_wake, Some(StripWake::Resident)) {
+                self.settings.dabai.dwell.clamp(0.1, 2.0) as f64
+            } else if over_pet { 0.75 } else { HOVER_INTENT };
             if !self.open && (self.drag_hot || t - since >= intent) {
                 if !self.drag_hot {
                     self.open_context_page();
                     self.desk.overflow=false;self.desk.feedback.clear();
                 }
                 self.open = true;
-                self.w.tune(OPEN_W.0, OPEN_W.1);
-                self.h.tune(OPEN_H.0, OPEN_H.1);
+                self.tune_morph(true);
                 self.w.target = PW;
                 self.h.target = self.expanded_height();
                 if self.drag_hot {
@@ -3928,6 +4009,9 @@ impl App {
                     self.w.vel = self.w.vel.max(600.0);
                     self.h.vel = self.h.vel.max(260.0);
                 }
+            } else if !self.open && matches!(self.strip_wake, Some(StripWake::Resident)) {
+                self.w.target = bw;
+                self.h.target = bh;
             } else if !self.open {
                 self.w.tune(SWELL_K.0, SWELL_K.1);
                 self.h.tune(SWELL_K.0, SWELL_K.1);
@@ -3944,16 +4028,14 @@ impl App {
                     self.open = false;
                     self.music_volume_open=false;
                     self.leave_since = None;
-                    self.w.tune(CLOSE.0, CLOSE.1);
-                    self.h.tune(CLOSE.0, CLOSE.1);
+                    self.tune_morph(false);
                     self.w.target = bw;
                     self.h.target = bh;
                     self.cancel_edit();
                     self.confirm_clear = None;
                 }
             } else {
-                self.w.tune(CLOSE.0, CLOSE.1);
-                self.h.tune(CLOSE.0, CLOSE.1);
+                self.tune_morph(false);
                 self.w.target = bw;
                 self.h.target = bh;
             }

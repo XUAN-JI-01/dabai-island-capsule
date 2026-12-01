@@ -63,6 +63,7 @@ struct Shell {
     input_keys:Option<daozai::input::Shortcuts>,
     #[cfg(windows)]
     incoming: Option<daozai::system::Notifications>,
+    #[cfg(windows)] notification_scope:Option<daozai::messenger::NotificationFilter>,
     #[cfg(windows)]
     messengers:messenger::Runtime,
     #[cfg(windows)]
@@ -212,7 +213,7 @@ impl Shell {
                 self.app.material_active_id = None;
                 self.material_source = None;
                 Self::restore_capture_preference(&mut self.app, self.native.as_mut());
-                request_material_restart(&mut self.app, ctx, false);
+                ctx.request_repaint();
             }
             return;
         };
@@ -228,7 +229,7 @@ impl Shell {
         }
         let Some((_, state)) = self.native.as_ref().filter(|w| w.material_window().is_some()).zip(state) else {
             if changed {
-                request_material_restart(&mut self.app, ctx, false);
+                ctx.request_repaint();
             }
             return;
         };
@@ -244,7 +245,7 @@ impl Shell {
                 self.material_source = None;
                 self.material_failed = true;
                 Self::restore_capture_preference(&mut self.app, self.native.as_mut());
-                disable_material(&mut self.app, ctx, error, true);
+                use_native_material(&mut self.app, ctx, &error);
             }
         }
     }
@@ -297,7 +298,8 @@ impl Shell {
         })};
         diagnostics::startup("初始化通知监听");
         #[cfg(windows)]
-        let incoming=if app.settings.read_notifications {match daozai::system::connect_with_settings(cc.egui_ctx.clone(),&app.settings){Ok(rx)=>Some(rx),Err(e)=>{app.listener_status=daozai::tr!("Windows 无法读取通知：{}", "Could not read Windows notifications: {}";e.code());None}}}else{None};
+        let notification_scope=daozai::messenger::NotificationFilter::active(&app.settings);
+        #[cfg(windows)] let incoming=if notification_scope.is_some() {match daozai::system::connect_with_settings(cc.egui_ctx.clone(),&app.settings){Ok(rx)=>Some(rx),Err(e)=>{app.listener_status=daozai::tr!("Windows 无法读取通知：{}", "Could not read Windows notifications: {}";e.code());None}}}else{None};
         // 音频、网络与输入法查询由后台完成，避免首帧等待系统服务。
         diagnostics::startup("创建后台采样与窗口");
         let initial_input=None;
@@ -322,22 +324,7 @@ impl Shell {
         };
         #[cfg(all(windows, feature = "sdk-material"))]
         if let Some(error) = daozai::material::take_startup_failure() {
-                        if !material_debug {
-                persist_material_failure(&mut app);
-            }
-            app.alert("材质加载失败", error, 0, false);
-        } else if daozai::material::falling_back() {
-            app.say(daozai::tr!("材质加载失败，已恢复普通绘制", "Material failed to load. Standard rendering restored."));
-        } else {
-                        if !material_debug
-                && app.material_spec().is_some()
-                && native.as_ref().and_then(daozai::native::Window::material_window).is_none()
-            {
-                let error = daozai::tr!("无法使用 Direct3D 12 透明交换链，已恢复普通绘制", "Direct3D 12 transparency is unavailable. Standard rendering restored.");
-                daozai::material::Runtime::report_failure(error);
-                persist_material_failure(&mut app);
-                app.alert("材质加载失败", error, 0, false);
-            }
+            use_native_material(&mut app, &cc.egui_ctx, &error);
         }
         #[cfg(all(windows, feature = "sdk-material"))]
         let material = native.as_ref()
@@ -347,7 +334,7 @@ impl Shell {
                 match daozai::material::Runtime::debug(state) {
                     Ok(runtime) => Some(runtime),
                     Err(error) => {
-                        disable_material(&mut app, &cc.egui_ctx, error, false);
+                        use_native_material(&mut app, &cc.egui_ctx, &error);
                         None
                     }
                 }
@@ -394,6 +381,7 @@ impl Shell {
             input_state:daozai::input::Monitor::new(initial_input),
             #[cfg(windows)] input_keys:daozai::input::Shortcuts::start(),
             #[cfg(windows)] incoming,
+            #[cfg(windows)] notification_scope,
             #[cfg(windows)] messengers:Default::default(),
             #[cfg(windows)] unread_at:PollClock::default(),
             #[cfg(windows)] opening_messenger:None,
@@ -778,10 +766,21 @@ impl eframe::App for Shell {
                     if let Some(unread)=self.messengers.register_taskbar(unread,target){self.app.receive_messenger_reminder(unread);}
                 }
             }}
+            let scope=daozai::messenger::NotificationFilter::active(&self.app.settings);
+            if scope!=self.notification_scope{
+                self.notification_scope=scope;
+                self.incoming=None;
+                if scope.is_some(){
+                    match daozai::system::connect_with_settings(ctx.clone(),&self.app.settings){
+                        Ok(rx)=>self.incoming=Some(rx),
+                        Err(_)=>self.app.listener_status="Windows 暂未提供通知正文，可在系统通知权限中允许访问。".into()
+                    }
+                }
+            }
             if let Some(rx)=&self.incoming {
                 rx.taskbar_settings(&self.app.settings);
                 while let Ok(event)=rx.try_recv(){match event {
-                    daozai::system::Incoming::Revoked=>{self.app.settings.read_notifications=false;self.app.settings.save();},
+                    daozai::system::Incoming::Revoked=>{self.app.settings.read_notifications=false;self.notification_scope=daozai::messenger::NotificationFilter::active(&self.app.settings);self.app.settings.save();},
                     daozai::system::Incoming::Status(s)=>self.app.listener_status=s,
                     daozai::system::Incoming::Message(a,id,b,target,app_id)=>{
                         if target.is_some_and(|target|self.messengers.track(target)==Err(OpenError::Exited)){continue;}
@@ -1108,7 +1107,7 @@ impl eframe::App for Shell {
                         self.material_failed = true;
                     }
                     Self::restore_capture_preference(&mut self.app, self.native.as_mut());
-                    disable_material(&mut self.app, ctx, error, installed);
+                    use_native_material(&mut self.app, ctx, &error);
                 }
             }
         }
@@ -1227,7 +1226,7 @@ impl eframe::App for Shell {
                     }
                 },
                 cmd @ (Cmd::RequestNotifications|Cmd::RequestQqNotifications)=>{
-                    #[cfg(windows)] {self.app.settings.qq_only=matches!(cmd,Cmd::RequestQqNotifications);self.app.settings.read_notifications=true;self.app.settings.save();self.incoming=None;match daozai::system::connect_with_settings(ctx.clone(),&self.app.settings){Ok(rx)=>{self.incoming=Some(rx);self.app.listener_status=daozai::tr!("正在请求 Windows 通知权限…", "Requesting access to Windows notifications…").into();},Err(e)=>self.app.listener_status=daozai::tr!("Windows 未允许读取通知：{}。需要相应的系统权限或应用身份。", "Windows denied access to notifications: {}. Check permissions and app identity.";e.code())}}
+                    #[cfg(windows)] {self.app.settings.qq_only=matches!(cmd,Cmd::RequestQqNotifications);self.app.settings.read_notifications=true;self.app.settings.save();self.notification_scope=daozai::messenger::NotificationFilter::active(&self.app.settings);self.incoming=None;match daozai::system::connect_with_settings(ctx.clone(),&self.app.settings){Ok(rx)=>{self.incoming=Some(rx);self.app.listener_status=daozai::tr!("正在请求 Windows 通知权限…", "Requesting access to Windows notifications…").into();},Err(e)=>self.app.listener_status=daozai::tr!("Windows 未允许读取通知：{}。需要相应的系统权限或应用身份。", "Windows denied access to notifications: {}. Check permissions and app identity.";e.code())}}
                 },
                 // 模块关闭时设置项已置灰；万一仍有命令到达，只提示，不为它临时启动服务。
                 Cmd::MailSync=>if let Some(mail)=&self.mail {
@@ -1708,34 +1707,10 @@ fn replace_material_window(fallback: bool, reopen_appearance: bool) -> bool {
 }
 
 #[cfg(all(windows, feature = "sdk-material"))]
-fn request_material_restart(app: &mut App, ctx: &egui::Context, fallback: bool) -> bool {
-    if replace_material_window(fallback, app.settings_open) {
-        app.save_window_before_exit();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        true
-    } else {
-        app.say(daozai::tr!("无法重新启动大白的岛-灵动胶囊，请从托盘退出后手动打开", "Could not restart 大白的岛-灵动胶囊. Quit from the tray and reopen it."));
-        ctx.request_repaint();
-        false
-    }
-}
-
-#[cfg(all(windows, feature = "sdk-material"))]
-fn persist_material_failure(app: &mut App) {
-    if let Err(error) = app.deactivate_material() {
-        daozai::material::Runtime::report_failure(&format!("无法保存材质停用状态：{error}"));
-    }
-}
-
-#[cfg(all(windows, feature = "sdk-material"))]
-fn disable_material(app: &mut App, ctx: &egui::Context, error: String, _installed: bool) {
-    daozai::material::Runtime::report_failure(&error);
-        if _installed {
-        persist_material_failure(app);
-    }
-    if !request_material_restart(app, ctx, true) {
-        app.alert("材质加载失败", error, 0, false);
-    }
+fn use_native_material(app: &mut App, ctx: &egui::Context, reason: &str) {
+    daozai::material::Runtime::report_failure(reason);
+    app.material_active_id = None;
+    ctx.request_repaint();
 }
 
 fn run() -> eframe::Result<()> {

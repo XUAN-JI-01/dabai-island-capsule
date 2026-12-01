@@ -26,12 +26,14 @@ pub mod anim;
 pub mod oled_shift;
 pub mod app;
 mod agent_reply;
+mod agent_conversation;
 pub mod agent_bridge;
 mod capsule_desk;
 #[cfg(windows)]
 mod local_sessions;
 mod desk_icons;
 mod desk_ui;
+mod message_source;
 pub(crate) mod dabai;
 mod dabai_face;
 mod payroll;

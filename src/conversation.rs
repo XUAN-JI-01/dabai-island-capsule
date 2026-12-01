@@ -195,18 +195,40 @@ pub(crate) fn wechat_previews(unread:Unread)->Option<Previews>{unsafe{
     let paths=messenger::windows::client_paths(unread.source);
     let mut s=Search{client:unread.source,paths,pid:unread.pid,windows:Vec::new()};
     let _=EnumWindows(Some(collect),LPARAM(&mut s as *mut Search as isize));
+    let _=EnumWindows(Some(collect_main),LPARAM(&mut s as *mut Search as isize));
+    s.windows.sort_by_key(|w|w.0 as usize);s.windows.dedup();
     let uia:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER).ok()?;
     let filter=uia.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_ListItemControlTypeId.0)).ok()?;
+    let data=uia.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_DataItemControlTypeId.0)).ok()?;
+    let session_class=uia.CreatePropertyCondition(UIA_ClassNamePropertyId,&VARIANT::from("mmui::ChatSessionItemView")).ok()?;
+    let items=uia.CreateOrCondition(&filter,&data).ok()?;
+    let filter=uia.CreateOrCondition(&items,&session_class).ok()?;
+    let text_type=uia.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_TextControlTypeId.0)).ok()?;
     let mut rows=Vec::new();
     for hwnd in s.windows{
         let Ok(list)=uia.ElementFromHandle(hwnd).and_then(|root|root.FindAll(TreeScope_Descendants,&filter))else{continue};
         for i in 0..list.Length().unwrap_or(0).min(140){
             let Ok(el)=list.GetElement(i)else{continue};
             let Ok(key)=el.CurrentAutomationId()else{continue};let key=key.to_string();
-            if !key.starts_with("session_item_"){continue;}
+            let session_item=key.starts_with("session_item_");
+            if !session_item && !el.CurrentClassName().is_ok_and(|c|c.to_string()=="mmui::ChatSessionItemView"){continue;}
             let Ok(label)=el.CurrentName()else{continue};
-            if let Some((name,body,quiet,mention,fresh))=parse_unread_label(&label.to_string()){
-                rows.push((name,body,quiet,mention,fresh,key));
+            let mut label=label.to_string();
+            let mut parsed=parse_unread_label(&label);
+            if parsed.is_none(){
+                if let Ok(children)=el.FindAll(TreeScope_Descendants,&text_type){
+                    for n in 0..children.Length().unwrap_or(0).min(12){
+                        if let Ok(value)=children.GetElement(n).and_then(|c|c.CurrentName()){
+                            let value=value.to_string();
+                            if !value.trim().is_empty()&&value.len()<=8192&&!label.lines().any(|s|s==value){label.push('\n');label.push_str(&value);}
+                        }
+                    }
+                    parsed=parse_unread_label(&label);
+                }
+            }
+            if let Some((name,body,quiet,mention,fresh))=parsed{
+                let key=if session_item{key}else{format!("name:{name}")};
+                if !rows.iter().any(|r:&(String,String,bool,bool,bool,String)|r.5==key){rows.push((name,body,quiet,mention,fresh,key));}
             }
         }
     }
@@ -217,12 +239,16 @@ fn parse_unread_label(label:&str)->Option<(String,String,bool,bool,bool)> {
     let name=lines.next()?;
     let mut quiet=matches!(name,"折叠的聊天"|"折叠的群聊"|"Folded Chats");
     let mut mentioned=false;let mut unread=false;let mut fresh=false;
-    let now=chrono::Local::now().format("%H:%M").to_string();let mut body="";
+    let now=chrono::Local::now();
+    let recent=[now.format("%H:%M").to_string(),(now-chrono::Duration::minutes(1)).format("%H:%M").to_string()];
+    let mut body="";
     for line in lines{
         if matches!(line,"消息免打扰"|"免打扰"|"静音"|"Muted"|"Do Not Disturb"){quiet=true;continue;}
         if matches!(line,"已置顶"|"置顶聊天"|"Pinned"){continue;}
-        if matches!(line,"刚刚"|"Just now")||line==now{fresh=true;continue;}
+        if matches!(line,"刚刚"|"Just now")||recent.iter().any(|time|time==line){fresh=true;continue;}
         if chrono::NaiveTime::parse_from_str(line,"%H:%M").is_ok(){continue;}
+        if line.parse::<u16>().is_ok_and(|v|v>0) && !body.is_empty(){unread=true;continue;}
+        if matches!(line,"昨天"|"前天"|"Yesterday"|"已读"|"Read"){continue;}
         if line.starts_with('[') {
             if let Some((count,s))=line[1..].split_once(']'){
                 if count.trim_end_matches('条').trim().parse::<u32>().is_ok_and(|n|n>0){unread=true;if !s.trim().is_empty(){body=s.trim();}continue;}
@@ -233,7 +259,7 @@ fn parse_unread_label(label:&str)->Option<(String,String,bool,bool,bool)> {
         if line.starts_with("[有人@我]")||line.starts_with("[@我]")||line.starts_with("[Mentioned you]"){mentioned=true;unread=true;}
         body=line;
     }
-    (unread&&!body.is_empty()).then(||(name.into(),body.into(),quiet&&!mentioned,mentioned,fresh))
+    ((unread||fresh)&&!body.is_empty()&&!crate::capsule_desk::placeholder(body)).then(||(name.into(),body.into(),quiet&&!mentioned,mentioned,fresh))
 }
 #[cfg(test)]
 mod tests {

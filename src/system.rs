@@ -622,18 +622,18 @@ fn notification_identity(n:&UserNotification,number:u32,created:i64,known:Option
     if let Some(client)=client{return (client.name().into(),client.adapter().notification_id.into());}
     let name=info.and_then(|app|app.DisplayInfo().ok()).and_then(|display|display.DisplayName().ok())
         .map(|name|name.to_string()).filter(|name|!name.trim().is_empty()).unwrap_or_else(||"Windows 通知".into());
+    if let Some(source)=crate::message_source::Source::identify(&name,&id){return (source.name().into(),source.name().into());}
     let id=if id.is_empty(){name.clone()}else{id};
     (name,id)
 }
 fn notification_body(n: &UserNotification) -> Result<String> {
-    let binding = n
-        .Notification()?
-        .Visual()?
-        .GetBinding(&HSTRING::from("ToastGeneric"))?;
-    let texts = binding.GetTextElements()?;
-    let mut parts = vec![];
-    for i in 0..texts.Size()?.min(8) {
-        parts.push(texts.GetAt(i)?.Text()?.to_string());
+    let visual=n.Notification()?.Visual()?;
+    let binding=visual.GetBinding(&HSTRING::from("ToastGeneric")).or_else(|_|visual.Bindings()?.GetAt(0))?;
+    let texts=binding.GetTextElements()?;
+    let mut parts=Vec::new();
+    for i in 0..texts.Size()?.min(8){
+        let text=texts.GetAt(i)?.Text()?.to_string();
+        if !text.trim().is_empty(){parts.push(text);}
     }
     Ok(parts.join("\n"))
 }
@@ -641,7 +641,7 @@ fn notification_body(n: &UserNotification) -> Result<String> {
 pub struct Notifications {
     incoming: Receiver<Incoming>,
     stop: Arc<NotificationEvent>,
-    taskbar_mask:Arc<std::sync::atomic::AtomicU8>,
+    taskbar_mask:Arc<std::sync::atomic::AtomicU16>,
 }
 impl Notifications {
     pub fn try_recv(&self)->std::result::Result<Incoming,mpsc::TryRecvError>{self.incoming.try_recv()}
@@ -765,15 +765,15 @@ fn channel_status(client:crate::messenger::Messenger)->String{
 
 /// 必须由窗口线程发起权限请求，后台仅读取新增或更新的通知。
 pub fn connect(ctx:eframe::egui::Context,filter:crate::messenger::NotificationFilter) -> Result<Notifications> {
-    connect_inner(ctx,filter,u8::MAX)
+    connect_inner(ctx,filter,u16::MAX)
 }
-fn enabled_message_clients(settings:&crate::model::Settings)->u8{
-    crate::messenger::Messenger::ALL.into_iter().filter(|c|c.enabled(settings)).fold(0,|mask,c|mask|(1<<(c as u8)))
+fn enabled_message_clients(settings:&crate::model::Settings)->u16{
+    crate::message_source::Source::all().filter(|c|c.enabled(settings)).fold(0,|mask,c|mask|c.bit())
 }
 pub fn connect_with_settings(ctx:eframe::egui::Context,settings:&crate::model::Settings)->Result<Notifications>{
     connect_inner(ctx,crate::messenger::NotificationFilter::for_settings(settings),enabled_message_clients(settings))
 }
-fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::NotificationFilter,mask:u8)->Result<Notifications>{
+fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::NotificationFilter,mask:u16)->Result<Notifications>{
     let baseline=NotificationBaseline::default();
     let listener = UserNotificationListener::Current()?;
     let request = listener.RequestAccessAsync()?;
@@ -781,7 +781,7 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
     let stop = Arc::new(NotificationEvent::new(true)?);
     let stopped = stop.clone();
     let change = Arc::new(NotificationEvent::new(false)?);
-    let taskbar_mask=Arc::new(std::sync::atomic::AtomicU8::new(mask));let worker_mask=taskbar_mask.clone();
+    let taskbar_mask=Arc::new(std::sync::atomic::AtomicU16::new(mask));let worker_mask=taskbar_mask.clone();
     std::thread::Builder::new().name("daozai-notifications".into()).spawn(move || {
         let send=|event|{
             let result=tx.send(event);
@@ -841,8 +841,9 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                     let (app,id)=notification_identity(&n,number,created,known);
                     // Keep the original Windows identity for explicit activation.
                     let client=crate::messenger::Messenger::from_notification_id(&id).or_else(||crate::messenger::taskbar_client(&app,&id));
-                    if !filter.allows(&id)||client.is_some_and(|c|worker_mask.load(std::sync::atomic::Ordering::Relaxed)&(1<<(c as u8))==0){current.insert(number,ToastVersion::new(created,client,None));continue;}
-                    let tracked=client.is_some();
+                    let source=crate::message_source::Source::identify(&app,&id);
+                    if !filter.allows(&id)||source.is_some_and(|c|c.bit()!=0 && worker_mask.load(std::sync::atomic::Ordering::Relaxed)&c.bit()==0){current.insert(number,ToastVersion::new(created,client,None));continue;}
+                    let tracked=source.is_some();
                     // 已适配客户端同时检查正文变化；其他应用的启动历史不需要读取正文。
                     let body=if tracked || baseline.previous.is_some() || created>baseline.started{notification_body(&n)}else{Ok(String::new())};
                     let (version,body)=baseline.observe(number,created,client,tracked,body);
@@ -862,7 +863,7 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                 for (_,app,id,body,target,app_id) in messages {
                     if !send(Incoming::Message(app,id,body,target,app_id)){return Ok(());}
                 }
-                let status=match filter{crate::messenger::NotificationFilter::Only(client)=>crate::tr!("仅监听 {} · {channels}", "Listening to {} only · {channels}";client.name()),crate::messenger::NotificationFilter::All=>crate::tr!("正在监听 Windows 通知 · 当前可见 {count} 条\n{channels}", "Listening to Windows notifications · Visible: {count}\n{channels}";)};
+                let status=match filter{crate::messenger::NotificationFilter::Only(client)=>crate::tr!("仅监听 {} · {channels}", "Listening to {} only · {channels}";client.name()),crate::messenger::NotificationFilter::Selected=>"正在接收已开启应用的 Windows 通知".to_owned(),crate::messenger::NotificationFilter::All=>crate::tr!("正在监听 Windows 通知 · 当前可见 {count} 条\n{channels}", "Listening to Windows notifications · Visible: {count}\n{channels}";)};
                 if status!=last_status {
                     if !send(Incoming::Status(status.clone())){return Ok(());}
                     last_status=status;
@@ -1027,7 +1028,7 @@ mod tests {
     fn notifications_disconnect_signals_stop_without_waiting_for_new_messages(){
         let (_tx,incoming)=mpsc::sync_channel(32);
         let stopped=Arc::new(NotificationEvent::new(true).unwrap());
-        let notifications=Notifications{incoming,stop:stopped.clone(),taskbar_mask:Arc::new(std::sync::atomic::AtomicU8::new(0))};
+        let notifications=Notifications{incoming,stop:stopped.clone(),taskbar_mask:Arc::new(std::sync::atomic::AtomicU16::new(0))};
         let (sender,receiver)=mpsc::channel();let (sampled,samples)=mpsc::channel();
         std::thread::spawn(move || {
             let change=NotificationEvent::new(false).unwrap();

@@ -58,3 +58,30 @@ pub(crate) fn accent(ctx:&egui::Context)->Color32{windows_colors(ctx).accent(ctx
 pub fn color(ctx:&egui::Context,dark:Color32,light:Color32)->Color32 {
     if ctx.style().visuals.dark_mode {dark}else{light}
 }
+
+/// Fixed navigation backdrop. The single mesh has no timer or blur pass.
+pub(crate) fn paint_sidebar(ui: &egui::Ui) {
+    let bounds = ui.max_rect().expand2(egui::vec2(10.0, 12.0));
+    let (base, tint) = if ui.visuals().dark_mode {
+        ([29.0,29.0,32.0], [28.0,43.0,69.0])
+    } else {
+        ([238.0,240.0,244.0], [215.0,230.0,249.0])
+    };
+    let mut mesh = egui::Mesh::default();
+    const N: u32 = 6;
+    for row in 0..=N {
+        for col in 0..=N {
+            let x = col as f32 / N as f32;
+            let y = row as f32 / N as f32;
+            let glow = (-1.15 * (x - 0.10).powi(2) - 1.70 * (y - 0.24).powi(2)).exp();
+            let c = |i:usize| (base[i] + (tint[i] - base[i]) * glow) as u8;
+            mesh.colored_vertex(bounds.lerp_inside(egui::vec2(x,y)), Color32::from_rgb(c(0),c(1),c(2)));
+            if row > 0 && col > 0 {
+                let d = row * (N + 1) + col;
+                mesh.add_triangle(d - N - 2, d - N - 1, d);
+                mesh.add_triangle(d - N - 2, d, d - 1);
+            }
+        }
+    }
+    ui.painter().with_clip_rect(bounds).add(egui::Shape::mesh(mesh));
+}

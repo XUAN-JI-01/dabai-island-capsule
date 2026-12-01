@@ -31,12 +31,15 @@ fn material(input: MaterialIn) -> vec4<f32> {
     let reflection = lip * (0.12 + light * 0.50 + counter * 0.22) + soft_edge * light * 0.07;
     let shadow_lip = exp(-pow((depth / scale - 2.5) / 1.35, 2.0));
 
-    // DWM supplies the actual window behind the capsule. A neutral shadow and
-    // a white specular rim preserve its hue, including on a pure black surface.
+    // DWM composites a premultiplied neutral face over the actual window.
+    // Pair its luminance with the ink decision; keep the optical rim clear.
     if param(0u) > 0.5 {
-        let shade = mix(0.075, 0.13, frame.shape.y) + bevel * 0.07 + shadow_lip * 0.13;
-        let alpha = reflection + (1.0 - reflection) * shade;
-        return vec4<f32>(vec3<f32>(reflection) * coverage, alpha * coverage);
+        let paper = select(0.0, 0.97, frame.motion.y > 0.5);
+        let face = mix(0.56, 0.68, frame.shape.y) * (1.0 - bevel * 0.30);
+        let base = paper * (1.0 - shadow_lip * 0.15);
+        let alpha = face + reflection * (1.0 - face);
+        let rgb = base * face * (1.0 - reflection) + reflection;
+        return vec4<f32>(vec3<f32>(rgb) * coverage, alpha * coverage);
     }
     let lens_px = p - normal * bevel * bevel * shoulder * 0.83 * breathing;
 
@@ -64,8 +67,8 @@ fn material(input: MaterialIn) -> vec4<f32> {
     let light_surface=select(0.0,1.0,frame.motion.y>0.5);
     // Follow the same polarity as native text. Only the part of the sampled
     // desktop that would swallow the foreground needs a contrast correction.
-    let light_target=max(luminance,0.55+detail*0.10);
-    let dark_target=min(luminance,0.39-detail*0.085);
+    let light_target=max(luminance,0.64+detail*0.10);
+    let dark_target=min(luminance,0.32-detail*0.075);
     let paper=color+(vec3<f32>(1.0)-color)*((light_target-luminance)/max(1.0-luminance,0.001));
     let shade=color*(dark_target/max(luminance,0.001));
     color=mix(shade,paper,light_surface);

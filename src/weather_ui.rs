@@ -988,7 +988,8 @@ impl App {
             if offline { crate::tr!("，当前显示的是缓存", " · showing cached data") } else { "" }
         ));
 
-        let response=c.hit(36.0,34.0,347.0,WEATHER_H-48.0,"weather-view").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let (x,y,w,h,id)=if self.weather.solar_open{(34.,37.,76.,19.,"weather-back")}else{(300.,77.,84.,34.,"weather-sun-tile")};
+        let response=c.hit(x,y,w,h,id).on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.clicked(){
             self.weather.solar_open=!self.weather.solar_open;
             self.weather.solar_at=env.t;
@@ -1001,10 +1002,11 @@ impl App {
         let (mut seen,last)=ctx.data(|d|d.get_temp::<(f64,f64)>(seen_id)).unwrap_or((env.t,env.t));
         if env.t-last>0.5 {seen=env.t;}
         ctx.data_mut(|d|d.insert_temp(seen_id,(seen,env.t)));
-        let ambient=c.live && (response.hovered() || env.t-seen<AMBIENT_SECS);
+        let in_forecast=c.ui.ctx().pointer_hover_pos().is_some_and(|p|c.rect(36.,34.,347.,WEATHER_H-48.).contains(p));
+        let ambient=c.live && (in_forecast || env.t-seen<AMBIENT_SECS);
         let t=ambient_clock(&ctx,egui::Id::new(("weather-ambient",c.live)),ambient,env.t);
         // 日照入口卡的悬停与按下：只在指针落在卡片范围内时生效。
-        let on_entry=response.hover_pos().map(|p|c.to_local(p)).is_some_and(|p|(300.0..384.0).contains(&p.x)&&(77.0..111.0).contains(&p.y)) && !self.weather.solar_open;
+        let on_entry=response.hovered() && !self.weather.solar_open;
         let lift=ctx.animate_bool_with_time(egui::Id::new(("weather-entry-lift",c.live)),on_entry,0.25);
         let press=ctx.animate_bool_with_time(egui::Id::new(("weather-entry-press",c.live)),on_entry&&response.is_pointer_button_down_on(),0.08);
         let mix=ctx.animate_bool_with_time(egui::Id::new(("weather-view-blend",c.live)),self.weather.solar_open,0.24);

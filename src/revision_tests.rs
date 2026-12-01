@@ -6,6 +6,8 @@ fn capsule_desk_release_source_circles_and_privacy_grip() {
     h.app.settings.skin=crate::model::Skin::GlassDark;
     h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;
     h.app.settings.notifications=true;
+    h.app.settings.wechat_notifications=true;
+    h.app.settings.dabai.inbox_qq=Some(true);
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
     let win=Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H));
     for (client,name) in [(crate::messenger::Messenger::Wechat,"微信"),(crate::messenger::Messenger::Qq,"QQ"),(crate::messenger::Messenger::Wechat,"微信")] {
@@ -289,7 +291,10 @@ fn capsule_desk_new_reply_opens_readable_card_and_respects_privacy() {
     assert!(h.app.desk.reply_queue.is_empty());
     h.click_text("‹ 会话");h.frame(vec![]);
     assert!(h.app.desk.reply_selected.is_none());
-    h.click_text("大白的岛");h.frame(vec![]);
+    h.click_text("大白的岛 · review");h.frame(vec![]);
+    assert_eq!(h.app.desk.test_jump.take(),Some((Agent::Codex,"example-review".into())));
+    assert!(h.app.desk.reply_selected.is_none());
+    h.click_text("1 条回复");h.frame(vec![]);
     assert!(painted(&h,"新增日程在右侧"));
     h.app.choose_tab(&Tab::Page(1));
     h.app.settings.notification_preview=false;
@@ -303,4 +308,128 @@ fn capsule_desk_new_reply_opens_readable_card_and_respects_privacy() {
     send(&mut h,"保存在会话里的第三条回复。","third");
     h.frame(vec![]);assert!(h.app.desk.reply_selected.is_none());
     assert!(h.app.desk.replies[0].text.contains("第三条"));
+}
+
+#[test]
+fn capsule_desk_strip_wakes_to_resident_then_waits_for_new_hover() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for mode in ["manual", "timed", "browser", "click"] {
+        let mut h = H::new();
+        h.app.settings.pet = false;
+        h.app.settings.minimal = mode == "manual";
+        h.app.settings.dabai.auto_edge = mode != "manual";
+        h.app.settings.browser_minimal = mode == "browser";
+        h.app.settings.dabai.click_only = mode == "click";
+        h.app.settings.dabai.edge_delay = 5;
+        h.app.settings.dabai.dwell = 0.65;
+        h.browser_at_top = Some(mode == "browser");
+        let away = Pos2::new(1.0,WIN_H-2.0);
+        h.hover(away, 6.2);
+        assert!(h.app.effective_minimal(), "{mode}: strip");
+        let center = h.hit.center();
+        if mode == "click" {
+            h.hover(center, 1.2);
+            assert!(h.app.effective_minimal(), "click-only strip ignored hover");
+            h.click(center);
+        }
+        h.hover(center, 0.46);
+        assert!(!h.app.open && !h.app.effective_minimal(), "{mode}: resident must be visible first");
+        assert!((h.app.h.pos-crate::app::BAR_H).abs()<2.0, "{mode}: actual resident geometry {}",h.app.h.pos);
+        h.hover(away, 0.8);
+        assert!(!h.app.open, "{mode}: pointer departure cancels the card");
+        h.hover(away, 6.2);
+        let center=h.hit.center();
+        if mode == "click" { h.click(center); }
+        h.hover(center, 0.52);
+        assert!(!h.app.open, "{mode}: dwell starts after the resident materializes");
+        h.hover(center, 1.1);
+        assert!(h.app.open, "{mode}: continued hover reaches the card");
+    }
+}
+
+#[test]
+fn capsule_desk_source_disabled_dismisses_pending_detail_and_badge() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.notifications=true;
+    h.app.settings.wechat_notifications=true;
+    h.frame(vec![]);
+    let target=Target::Windows{client:Some(crate::messenger::Messenger::Wechat),unread:None,app_id:String::new(),chat:String::new()};
+    h.app.desk.add("微信","","",target.clone(),true,true);
+    let id=h.app.desk.inbox[0].id;
+    h.app.desk.pending=None;
+    h.app.desk.select_message(id);
+    h.app.desk.add("微信","设计小组","原型已更新",target.clone(),false,true);
+    assert_eq!(h.app.desk.inbox.len(),1);
+    assert_eq!(h.app.desk.inbox[0].id,id);
+    assert_eq!(h.app.desk.inbox[0].body.as_ref(),"原型已更新");
+    assert!(h.app.desk.pending.is_none());
+    h.app.settings.wechat_notifications=false;
+    h.frame(vec![]);
+    assert!(h.app.desk.selected.is_none() && h.app.desk.unread_sources().is_empty());
+    h.app.desk.inbox.clear();
+    h.app.desk.add("微信","","",target.clone(),true,false);
+    h.app.desk.add("微信","设计小组","私密正文",target,false,true);
+    assert!(h.app.desk.inbox[0].body.is_empty() && h.app.desk.inbox[0].sender.is_empty());
+    assert_eq!(h.app.desk.inbox[0].headline(true),"收到时已开启内容隐身");
+}
+
+#[test]
+fn capsule_desk_strip_wakes_at_each_docked_edge() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    use crate::model::Dock;
+    for dock in [Dock::Bottom, Dock::Left, Dock::Right] {
+        let mut h=H::new();
+        h.app.settings.dock=dock;
+        h.app.settings.minimal=true;
+        h.app.settings.pet=false;
+        for _ in 0..90 {h.frame(vec![]);}
+        let point=h.hit.center();
+        h.hover(point,0.55);
+        assert!(!h.app.open && !h.app.effective_minimal(),"{dock:?}: expected resident capsule");
+        h.hover(point,1.25);
+        assert!(h.app.open,"{dock:?}: card after fresh hover");
+    }
+}
+
+#[test]
+fn capsule_desk_native_wake_and_weather_gallery() {
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(dir)=std::env::var_os("CAPSULE_DESK_SHOTS") else {return};
+    let mut h=H::new();
+    h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.minimal=true;
+    h.app.settings.pet=false;
+    h.app.settings.dabai.dwell=0.65;
+    h.app.dabai.last_tab=Some(crate::dabai::Tab::Agent);
+    h.app.desk.receive(event(Agent::Codex,"demo-review",Stage::Running,"正在检查日历布局").0,true);
+    h.app.desk.activity_alert=None;
+    h.preview_textures=Some(Default::default());
+    let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
+    h.hover(Pos2::new(1.,WIN_H-2.),2.0);
+    let center=h.hit.center();
+    for frame in 0..=100 {
+        if frame>=7 {h.cursor=Some(center);}
+        h.frame(vec![]);
+        raster.update_textures(&std::mem::take(h.preview_textures.as_mut().unwrap()));
+        if frame%3!=0 {continue;}
+        raster.buf.fill([0.;4]);
+        raster.draw(&h.ctx.tessellate(h.shapes.clone(),1.0),1.0);
+        let rgba=transparent_rgba(&raster);
+        image::save_buffer(std::path::Path::new(&dir).join(format!("wake-{frame:03}.png")), &rgba,WIN_W as u32,WIN_H as u32,image::ColorType::Rgba8).unwrap();
+    }
+    assert!(h.app.open);
+    h.app.settings.minimal=false;
+    let days=["今天","明天","周三","周四","周五","周六","周日"].into_iter().enumerate()
+        .map(|(i,label)|crate::weather::Day{label:label.into(),date:format!("2026-12-{:02}",i+1),high:[19.,20.,18.,16.,15.,17.,18.][i],low:[12.,13.,11.,10.,9.,10.,11.][i],code:[2,1,3,61,3,2,1][i],rain:[5,5,15,70,20,5,5][i]}).collect();
+    let day_start=chrono::DateTime::parse_from_rfc3339("2026-11-30T00:00:00+08:00").unwrap().timestamp();
+    let sun=crate::weather::SunTimes{day_start,day_end:day_start+86400,sunrise:day_start+6*3600+52*60,sunset:day_start+18*3600+11*60,timezone:"Asia/Shanghai".into()};
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.,day:true,code:2,feels:Some(18.),humidity:Some(57),wind:Some(12.),high:Some(19.),low:Some(12.),days,sunrise:Some("06:52".into()),sunset:Some("18:11".into()),sun_times:Some(sun),at:day_start+17*3600+42*60,..Default::default()});
+    h.app.show_page(8);
+    capture(&mut h,&mut raster,"weather-overview.png");
+    let tile=h.ctx.read_response(egui::Id::new(("card",true,"weather-sun-tile"))).unwrap().interact_rect.center();
+    h.click(tile);
+    assert!(h.app.weather.solar_open);
+    capture(&mut h,&mut raster,"weather-solar.png");
 }

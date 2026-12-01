@@ -5,7 +5,7 @@ use std::{sync::{atomic::AtomicBool,mpsc,Arc},time::Instant};
 
 fn event(agent:Agent,session:&str,stage:Stage,activity:&str)->(Delivery,mpsc::Receiver<u8>){
     let (tx,rx)=mpsc::sync_channel(1);
-    (Delivery{event:Event{agent,session:session.into(),workspace:"大白的岛".into(),stage,activity:activity.into(),
+    (Delivery{event:Event{agent,session:session.into(),workspace:"大白的岛".into(),origin:Default::default(),stage,activity:activity.into(),
         reply:None,details:if stage==Stage::Approval{"{\n  \"command\": \"cargo check --offline\"\n}".into()}else{String::new()}},
         reply:(stage==Stage::Approval).then_some(tx),expires:Instant::now()+crate::agent_bridge::WAIT,alive:Arc::new(AtomicBool::new(true))},rx)
 }
@@ -111,6 +111,12 @@ fn capsule_desk_one_click_connections_show_actual_first_session(){
     assert!(h.app.desk.connections.as_ref().unwrap().contains(&(Agent::Codex,Connection::Unreadable)));
     assert_eq!(std::fs::read(&file).unwrap(),b"invalid-json");
 }
+fn transparent_rgba(raster:&crate::preview_raster::Raster)->Vec<u8>{
+    raster.buf.iter().flat_map(|p|{
+        let [r,g,b,a]=p.map(|v|(v.clamp(0.0,1.0)*255.0).round() as u8);
+        egui::Color32::from_rgba_premultiplied(r,g,b,a).to_srgba_unmultiplied()
+    }).collect()
+}
 fn capture(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str){
     capture_at(h,raster,filename,Some(Pos2::new(WIN_W/2.0,12.0)));
 }
@@ -134,10 +140,7 @@ fn capture_at(h:&mut H, raster:&mut crate::preview_raster::Raster, filename:&str
         let atlas=h.ctx.fonts(|fonts|fonts.image());
         raster.update_textures(&egui::TexturesDelta{set:vec![(egui::TextureId::Managed(0),egui::epaint::ImageDelta::full(atlas,egui::TextureOptions::LINEAR))],free:vec![]});
         raster.buf.fill([0.;4]);raster.draw(&h.ctx.tessellate(h.shapes.clone(),1.0),1.0);
-        let rgba=raster.buf.iter().flat_map(|p|{
-            let [r,g,b,a]=p.map(|v|(v.clamp(0.0,1.0)*255.0).round() as u8);
-            egui::Color32::from_rgba_premultiplied(r,g,b,a).to_srgba_unmultiplied()
-        }).collect();
+        let rgba=transparent_rgba(raster);
         let im=image::RgbaImage::from_raw(width as u32,height as u32,rgba).unwrap();
         let rect=if h.app.dabai.peek.is_some()&&!h.app.open{
             let (w,h)=crate::desk_ui::MESSAGE_BANNER;
@@ -161,9 +164,15 @@ fn capsule_desk_native_hover_preemption_and_actions(){
             crate::quota::Window{remaining,label:label.into(),seconds:Some(seconds),reset:None,amount:None}).collect();
         h.app.quota.rows.insert(id,Ok(crate::quota::Snapshot{windows,..Default::default()}));
     }
-    h.app.desk.receive(event(Agent::Claude,"cc-8e40b12",Stage::Running,"正在检查新版导航的布局").0,false);
-    h.app.desk.receive(event(Agent::Codex,"cx-72ac934",Stage::Waiting,"需要你确认测试范围").0,false);
-    h.app.desk.receive(event(Agent::Codex,"cx-ac64d31",Stage::Complete,"已完成图标资源整理").0,false);
+    for (agent,id,stage,title,activity) in [
+        (Agent::Claude,"cc-8e40b12",Stage::Running,"导航布局","正在检查新版导航的布局"),
+        (Agent::Codex,"cx-72ac934",Stage::Waiting,"设置页回归","需要你确认测试范围"),
+        (Agent::Codex,"cx-ac64d31",Stage::Complete,"整理应用图标","已完成图标资源整理"),
+    ] {
+        let mut delivery=event(agent,id,stage,activity).0;
+        delivery.event.origin.set_title(title,2);
+        h.app.desk.receive(delivery,false);
+    }
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
     h.app.choose_tab(&crate::dabai::Tab::Agent);h.app.reveal_unread();
     capture(&mut h,&mut raster,"agent.png");assert_eq!(h.app.desk.view,View::Agent);assert!(h.app.progress()>0.95);
@@ -187,6 +196,7 @@ fn capsule_desk_native_hover_preemption_and_actions(){
 fn capsule_desk_message_banner_privacy_read_and_close() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    h.app.settings.wechat_notifications=true;
     h.app.settings.notification_preview=false;
     h.app.settings.skin=crate::model::Skin::GlassDark;
     h.app.settings.settings_theme=crate::settings_theme::SettingsTheme::Dark;

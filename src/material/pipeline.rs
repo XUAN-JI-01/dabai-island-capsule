@@ -636,13 +636,32 @@ mod tests {
                 let cb = glass.callback(capture,transparent,&plate,Dock::Top).unwrap();
                 let film = render_pixels(&state,capture,cb);
                 let alpha = |x:usize,y:usize| film[(y*w as usize+x)*4+3];
-                assert!((15..=42).contains(&alpha(320,105)), "desktop must show through the center");
-                assert!(alpha(320,39)>alpha(320,105)+45 && alpha(0,0)==0, "glass rim must stay visible");
+                let center=alpha(320,105);
+                assert!((145..=190).contains(&center), "expanded glass must transmit 25–43% of the desktop: {center}");
+                let face=film[(105*w as usize+320)*4];
+                let rim_difference=(38..49).map(|y|{
+                    let i=(y*w as usize+320)*4;
+                    if film[i+3]<40 {0} else {film[i].abs_diff(face).max(film[i+3].abs_diff(center))}
+                }).max().unwrap();
+                assert!(rim_difference>=12 && alpha(0,0)==0, "{name}: visible rim variation {rim_difference}, outside alpha {}",alpha(0,0));
                 for pixel in film.chunks_exact(4){
                     assert!(pixel[0].abs_diff(pixel[1])<=1 && pixel[0].abs_diff(pixel[2])<=1,
                         "visible lens must be neutral even with a colored texture bound: {name} {pixel:?}");
                 }
-                assert_eq!(film[4*(105*w as usize+320)],0,"clear area must add no reflected color");
+                if !light { assert_eq!(film[4*(105*w as usize+320)],0,"dark glass must preserve pure black"); }
+                let mut lowest=f32::MAX;
+                let luma=|rgb:[f32;3]|{
+                    let c=rgb.map(|v|{let s=(v/255.0).clamp(0.,1.);if s<=0.04045{s/12.92}else{((s+0.055)/1.055).powf(2.4)}});
+                    0.2126*c[0]+0.7152*c[1]+0.0722*c[2]
+                };
+                let ink=luma([if light {22.0} else {244.0};3]);
+                for y in (68..147).step_by(3){for x in (168..474).step_by(3){
+                    let i=((y*w+x)*4) as usize;
+                    let through=1.0-film[i+3] as f32/255.0;
+                    let bg=luma(std::array::from_fn(|j|film[i+j] as f32+plate.bgra[i+2-j] as f32*through));
+                    lowest=lowest.min((bg.max(ink)+0.05)/(bg.min(ink)+0.05));
+                }}
+                assert!(lowest>=4.5,"{name}: composited foreground contrast {lowest:.2}");
                 if index==4 || index==5 {
                     for pixel in pixels.chunks_exact(4) {
                         assert!(pixel[0].abs_diff(pixel[1])<=1 && pixel[0].abs_diff(pixel[2])<=1,

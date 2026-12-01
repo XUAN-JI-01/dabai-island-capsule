@@ -99,7 +99,11 @@ impl Transcripts {
             self.positions
                 .insert(path.clone(), (from + end as u64, size, modified));
             let mut batch = Vec::new();
+            let mut origin=crate::agent_conversation::Origin::default();
             for line in bytes[skip..end].split(|&c| c == b'\n') {
+                if origin.title.is_empty()&&line.windows(6).any(|s|s==b"\"user\""){
+                    if let Ok(text)=std::str::from_utf8(line){origin.set_transcript_prompt(text);}
+                }
                 if !line.windows(9).any(|s| s == b"assistant") {
                     continue;
                 }
@@ -121,6 +125,8 @@ impl Transcripts {
                     continue;
                 }
                 let mut item = event(agent, id, r["cwd"].as_str().unwrap_or(""), Stage::Complete);
+                item.origin.merge(&origin);
+                if let Some(host)=r["entrypoint"].as_str(){item.origin.host=host.chars().take(64).collect();}
                 item.reply = Some(reply);
                 batch.push(Observation {
                     event: item,
@@ -128,11 +134,9 @@ impl Transcripts {
                     notify: notify && now.abs_diff(at) < 120_000,
                 });
             }
-            // One reply per thread on initial restore, all subsequent replies in file order.
+            // Restore recent turns silently; do not replay old popups on startup.
             if !notify {
-                if let Some(last) = batch.pop() {
-                    out.push(last);
-                }
+                let skip=batch.len().saturating_sub(12);out.extend(batch.into_iter().skip(skip));
             } else {
                 out.extend(batch);
             }

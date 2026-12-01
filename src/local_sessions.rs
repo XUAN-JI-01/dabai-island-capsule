@@ -40,22 +40,22 @@ extern "C" {
     ) -> c_int;
 }
 
-fn metadata(path: &Path, sql: &CStr) -> Vec<[String; 4]> {
+fn metadata<const N:usize>(path: &Path, sql: &CStr) -> Option<Vec<[String; N]>> {
     let mut rows = Vec::new();
     if !path.is_file() {
-        return rows;
+        return Some(rows);
     }
     let Ok(name) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return rows;
+        return Some(rows);
     };
-    unsafe extern "C" fn row(
+    unsafe extern "C" fn row<const N:usize>(
         data: *mut c_void,
         n: c_int,
         values: *mut *mut c_char,
         _: *mut *mut c_char,
     ) -> c_int {
-        if n == 4 && !values.is_null() {
-            let values = unsafe { std::slice::from_raw_parts(values, 4) };
+        if n == N as c_int && !values.is_null() {
+            let values = unsafe { std::slice::from_raw_parts(values, N) };
             let strings = std::array::from_fn(|i| {
                 if values[i].is_null() {
                     String::new()
@@ -65,29 +65,26 @@ fn metadata(path: &Path, sql: &CStr) -> Vec<[String; 4]> {
                         .into_owned()
                 }
             });
-            unsafe { &mut *data.cast::<Vec<[String; 4]>>() }.push(strings);
+            unsafe { &mut *data.cast::<Vec<[String; N]>>() }.push(strings);
         }
         0
     }
-    unsafe {
+    let ok = unsafe {
         let mut db = ptr::null_mut();
         let opened = sqlite3_open_v2(name.as_ptr(), &mut db, 1, ptr::null()) == 0;
-        if opened
-            && sqlite3_exec(
+        let ok = opened && sqlite3_exec(
                 db,
                 sql.as_ptr(),
-                Some(row),
-                (&mut rows as *mut Vec<[String; 4]>).cast(),
+                Some(row::<N>),
+                (&mut rows as *mut Vec<[String; N]>).cast(),
                 ptr::null_mut(),
-            ) != 0
-        {
-            rows.clear();
-        }
+            ) == 0;
         if !db.is_null() {
             sqlite3_close(db);
         }
-    }
-    rows
+        ok
+    };
+    ok.then_some(rows)
 }
 
 fn workspace(cwd: &str) -> String {
@@ -106,6 +103,7 @@ fn event(agent: Agent, id: &str, cwd: &str, stage: Stage) -> Event {
         agent,
         session: id.into(),
         workspace: workspace(cwd),
+        origin: crate::agent_conversation::Origin::new(cwd,""),
         stage,
         activity: stage.label().into(),
         details: String::new(),
@@ -169,9 +167,14 @@ fn rollout_stage(line: &[u8]) -> Option<(i64, Stage)> {
     ))
 }
 
-fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 4]> {
+fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 6]> {
     let sql=c"SELECT id,cwd,rollout_path,updated_at FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400 ORDER BY updated_at DESC LIMIT 24";
-    let mut rows = metadata(&root.join("state_5.sqlite"), sql);
+    let db=root.join("state_5.sqlite");
+    let current=c"SELECT id,cwd,rollout_path,updated_at,coalesce(nullif(name,''),title,''),coalesce(originator,'') FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400 ORDER BY updated_at DESC LIMIT 24";
+    let older=c"SELECT id,cwd,rollout_path,updated_at,title,'' FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400 ORDER BY updated_at DESC LIMIT 24";
+    let mut rows=metadata::<6>(&db,current).or_else(|| metadata::<6>(&db,older))
+        .unwrap_or_else(|| metadata::<4>(&db,sql).unwrap_or_default().into_iter()
+            .map(|[id,cwd,file,at]| [id,cwd,file,at,String::new(),String::new()]).collect());
     // Some CLI installations have rollouts without a state database. A newly created
     // thread may also start writing its first events before the index is committed.
     let Some(day) = chrono::DateTime::from_timestamp_millis(now) else {
@@ -221,7 +224,7 @@ fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 4]> {
                     id.into(),
                     String::new(),
                     file.to_string_lossy().into_owned(),
-                    (at / 1000).to_string(),
+                    (at / 1000).to_string(),String::new(),String::new(),
                 ]);
             }
         }
@@ -251,8 +254,13 @@ impl Scan {
         if let Some(root) = buddy {
             self.buddy_files.read(root,Agent::WorkBuddy,now,notify,&mut activity);
             let sql=c"SELECT id,cwd,status,updated_at FROM sessions WHERE deleted_at IS NULL AND updated_at >= (strftime('%s','now')-86400)*1000 ORDER BY updated_at DESC LIMIT 32";
-            let rows = metadata(&root.join("workbuddy.db"), sql);
-            for [id, cwd, status, date] in rows {
+            let db=root.join("workbuddy.db");
+            let titled=c"SELECT id,cwd,status,updated_at,coalesce(nullif(custom_title,''),title,'') FROM sessions WHERE deleted_at IS NULL AND updated_at >= (strftime('%s','now')-86400)*1000 ORDER BY updated_at DESC LIMIT 32";
+            let rows=metadata::<5>(&db,titled).unwrap_or_else(|| {
+                metadata::<4>(&db,sql).unwrap_or_default().into_iter()
+                    .map(|[id,cwd,status,at]|[id,cwd,status,at,String::new()]).collect()
+            });
+            for [id, cwd, status, date, title] in rows {
                 let (Some(stage), Ok(at)) = (workbuddy_stage(&status), date.parse::<i64>()) else {
                     continue;
                 };
@@ -263,7 +271,7 @@ impl Scan {
                     continue;
                 }
                 activity.push(Observation {
-                    event: event(Agent::WorkBuddy, &id, &cwd, stage),
+                    event: {let mut e=event(Agent::WorkBuddy,&id,&cwd,stage);e.origin.set_title(&title,3);e},
                     at,
                     notify: notify && now.abs_diff(at) < 15_000,
                 });
@@ -276,7 +284,7 @@ impl Scan {
             let rows = codex_sessions(root, now);
             if let Ok(allowed) = root.join("sessions").canonicalize() {
                 let mut keep = Vec::new();
-                for [id, cwd, file, _] in rows {
+                for [id, cwd, file, _, title, host] in rows {
                     if id.is_empty() || id.len() > 180 {
                         continue;
                     }
@@ -302,6 +310,12 @@ impl Scan {
                     let Ok(mut handle) = File::open(&path) else {
                         continue;
                     };
+                    let mut origin=crate::agent_conversation::Origin::new(&cwd,&host);
+                    origin.set_title(&title,3);
+                    if origin.host.is_empty()||origin.cwd.is_empty()||origin.title.is_empty(){
+                        crate::agent_conversation::rollout_origin(&mut origin,&mut handle);
+                    }
+                    let make_event=|stage|{let mut e=event(Agent::Codex,&id,&origin.cwd,stage);e.origin=origin.clone();e};
                     const LIMIT: u64 = 192 * 1024;
                     let saved = prev
                         .filter(|(_, size, _)| *size < len)
@@ -333,17 +347,17 @@ impl Scan {
                         let Some(reply)=crate::agent_reply::from_record(Agent::Codex,&record) else{continue};
                         let Some(at)=crate::agent_reply::timestamp(&record) else{continue};
                         if now.saturating_sub(at)>=86_400_000{continue;}
-                        let mut e=event(Agent::Codex,&id,&cwd,Stage::Complete);e.reply=Some(reply);
+                        let mut e=make_event(Stage::Complete);e.reply=Some(reply);
                         replies.push(Observation{event:e,at,notify:notify && now.abs_diff(at)<120_000});
                     }
-                    if notify{activity.extend(replies);}else if let Some(last)=replies.pop(){activity.push(last);}
+                    let skip=if notify{0}else{replies.len().saturating_sub(12)};activity.extend(replies.into_iter().skip(skip));
                     if let Some((at, stage)) = bytes[skip..end]
                         .rsplit(|b| *b == b'\n')
                         .find_map(rollout_stage)
                     {
                         if now.saturating_sub(at) < 86_400_000 {
                             activity.push(Observation {
-                                event: event(Agent::Codex, &id, &cwd, stage),
+                                event: make_event(stage),
                                 at,
                                 notify: notify && now.abs_diff(at) < 15_000,
                             });

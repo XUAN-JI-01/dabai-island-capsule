@@ -143,31 +143,35 @@ fn gemini_closed_dialogs_discard_completed_logins_without_saving(){
 #[test]
 fn weather_content_tap_switches_both_ways_with_a_short_transition(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    for (x,y) in [(100.0,75.0),(270.0,82.0),(314.0,178.0)] {
-        let mut h=H::new();h.app.settings.pet=false;
-        h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.0,sunrise:Some("06:52".into()),sunset:Some("17:21".into()),..Default::default()});
-        h.app.show_page(8);let p=H::local(x,y);h.hover(p,1.0);h.click(p);
-        assert!(h.app.weather.solar_open,"天气内容区 ({x},{y}) 应可以轻点切换");
-        h.hover(p,0.05);
-        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains("返回天气")&&t.fallback_color.a()>0&&t.fallback_color.a()<255)),"切换时应有短暂淡入动效");
-        h.hover(p,0.3);h.click(p);assert!(!h.app.weather.solar_open,"日照内容区也可以轻点返回");
-        h.hover(p,0.3);
-        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="19°"&&t.fallback_color.a()==255)),"动效完成后应恢复清晰的天气概览");
+    let mut h=H::new();h.app.settings.pet=false;
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.,sunrise:Some("06:52".into()),sunset:Some("17:21".into()),..Default::default()});
+    h.app.show_page(8);h.hover(H::local(250.,60.),1.);
+    let tile=h.ctx.read_response(egui::Id::new(("card",true,"weather-sun-tile"))).unwrap().interact_rect.center();
+    for (x,y) in [(-222.,-18.),(-91.,-39.),(0.,-39.),(-91.,0.),(-131.,61.),(-44.,85.)]{
+        h.click(tile+egui::vec2(x,y));assert!(!h.app.weather.solar_open,"only the sunrise tile opens details ({x}, {y})");
     }
+    h.click(tile);assert!(h.app.weather.solar_open);
+    h.hover(tile,0.3);h.click(H::local(195.,140.));assert!(h.app.weather.solar_open);
+    let back=h.ctx.read_response(egui::Id::new(("card",true,"weather-back"))).unwrap().interact_rect.center();
+    h.click(back);assert!(!h.app.weather.solar_open);
 }
 
 #[test]
 fn weather_content_tap_keeps_other_controls_independent(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    for (x,y,target) in [(375.0,crate::app::WEATHER_H-7.0,8),(394.0,18.0,8),(367.0,18.0,0),(398.0,68.0,crate::app::BLUETOOTH_PAGE),(20.0,68.0,7)] {
+    for key in ["weather-source","weather-place","nav-r","nav-l"] {
         let mut h=H::new();h.app.settings.pet=false;
         h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"歌曲".into(),artist:"歌手".into(),playing:true,..Default::default()};
         h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.0,..Default::default()});
-        h.app.show_page(8);h.hover(H::local(250.0,65.0),1.0);h.click(H::local(x,y));
-        assert!(!h.app.weather.solar_open,"操作 ({x},{y}) 不应触发日照切换");
-        assert_eq!(h.app.page(),target,"操作 ({x},{y}) 的页面跳转应保持不变");
-        if y>200.0 {assert!(h.cmds.contains(&crate::app::Cmd::OpenUrl("https://open-meteo.com/".into())));}
-        if x==394.0 {assert!(h.app.settings_open);}
+        h.app.show_page(8);h.hover(H::local(250.0,65.0),1.0);
+        let button=h.ctx.read_response(egui::Id::new(("card",true,key))).expect(key);
+        h.click(button.interact_rect.center());
+        assert!(!h.app.weather.solar_open,"{key} intercepted by solar details");
+        match key {
+            "weather-source"=>assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::OpenUrl(_)))),
+            "weather-place"=>assert!(h.app.weather.picker_open),
+            _=>assert_ne!(h.app.page(),8),
+        }
     }
 }
 
@@ -3072,11 +3076,12 @@ fn minimal_hover_does_not_catch_tabs_during_collapse() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
     h.app.settings.minimal=true;
-    h.hover(Pos2::new(WIN_W/2.0,2.0),1.0);
+    h.hover(Pos2::new(WIN_W/2.0,2.0),1.55);
     assert!(h.app.open);
-    h.cursor=Some(Pos2::new(WIN_W/2.0,PH+30.0));
+    let away=Pos2::new(1.0,WIN_H-2.0);
+    h.cursor=Some(away);
     for _ in 0..30 {
-        h.frame(vec![]);
+        h.frame(vec![egui::Event::PointerMoved(away)]);
         if !h.app.open {break;}
     }
     assert!(!h.app.open);

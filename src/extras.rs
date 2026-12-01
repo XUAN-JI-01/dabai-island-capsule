@@ -627,7 +627,7 @@ impl App {
         if client.adapter().capture!=crate::messenger::Capture::Taskbar || !client.enabled(&self.settings){return;}
         self.mark_messenger(client,unread.pid,unread.window);
         #[cfg(windows)]
-        if client==crate::app::Messenger::Wechat && unread.pid!=0 {
+        if client==crate::app::Messenger::Wechat && unread.pid!=0 && self.settings.notification_preview {
             self.desk.start_wechat(unread);return;
         }
         self.desk.add(client.name(),"","",crate::capsule_desk::Target::Windows{
@@ -643,17 +643,20 @@ impl App {
         self.receive_windows_message(app,id,body,unread,String::new());
     }
     pub fn receive_windows_message(&mut self,app:String,id:String,body:String,unread:Option<crate::app::Unread>,app_id:String){
-        if !self.settings.read_notifications || !self.settings.notifications || id.is_empty() || !crate::messenger::NotificationFilter::for_settings(&self.settings).allows(&id){return;}
+        let selected=crate::message_source::Source::identify(&app,&id);
+        if !self.settings.notifications || id.is_empty() || selected.is_some_and(|s|!s.enabled(&self.settings))
+            || (!self.settings.read_notifications && selected.is_none())
+            || !crate::messenger::NotificationFilter::for_settings(&self.settings).allows(&id){return;}
         if app.contains("大白的岛-灵动胶囊") || id=="WorkIsland.Daozai" || self.history.iter().any(|a|format!("{} · {}",a.title,a.body)==body.replace('\n'," · ")){return;}
         if !self.notification_apps.observe(&id,&app){return;}
         let client=crate::app::Messenger::from_notification_id(&id).or_else(||crate::messenger::taskbar_client(&app,&id));
         if client.is_some_and(|client|!client.enabled(&self.settings)){return;}
-        let source=client.map(|c|c.name()).unwrap_or(&app);
+        let source=selected.map(|s|s.name()).or_else(||client.map(|c|c.name())).unwrap_or(&app);
         let (sender,text)=body.split_once('\n').or_else(||body.split_once(" · ")).unwrap_or(("",&body));
         let sender=sender.trim();
         let text=text.trim();
         let text=crate::otp::extract("",text,&[]).map(|code|crate::mail_privacy::mask(text,&code.text)).unwrap_or_else(||text.to_owned());
-        let generic=sender.is_empty()&&matches!(text.as_str(),"有新消息"|"收到新通知"|"收到一条新消息");
+        let generic=(sender.is_empty()||sender==source)&&crate::capsule_desk::placeholder(&text);
         if let Some(u)=unread {self.mark_messenger(u.source,u.pid,u.window);}
         let target=crate::capsule_desk::Target::Windows{app_id,client,unread,chat:sender.into()};
         self.desk.add(source,sender,&text,target,generic,self.settings.notification_preview);
@@ -1558,7 +1561,9 @@ pub(crate) fn settings_apply_style(ui:&mut egui::Ui){
             w.bg_stroke=egui::Stroke::NONE;
         }
     }
-    ui.visuals_mut().selection.bg_fill=settings_color(ctx,Color32::from_rgb(45,105,165),Color32::from_rgb(209,226,248));
+    let accent = crate::settings_theme::accent(ctx);
+    ui.visuals_mut().selection.bg_fill = accent.gamma_multiply(0.35);
+    ui.visuals_mut().selection.stroke.color = accent;
 }
 /// 设置页弹窗的外框：卡片底色、大圆角、细描边和阴影。
 pub(crate) fn settings_modal_frame(ctx:&egui::Context)->egui::Frame{
@@ -1774,7 +1779,7 @@ fn settings_sidebar_row(
         settings_plugin_icon(ui, icon_bg, id, #[cfg(feature="sdk-js")] navigation_icon);
     }
     else if wireless { paint_wireless_settings_icon(ui, icon_bg, icon); }
-    else { egui::Image::new(icon).tint(ui.visuals().text_color()).paint_at(ui,icon_bg.shrink(3.0)); }
+    else { egui::Image::new(icon).paint_at(ui,icon_bg.shrink(1.0)); }
     let color = if selected {
         settings_color(&ctx, Color32::WHITE, Color32::from_rgb(30,34,41))
     } else {
@@ -1858,9 +1863,33 @@ impl App {
         &mut self, ui: &mut egui::Ui, (name, start, end): (&str, usize, usize),
         row_h: f32, row_gap: f32,
     ) {
-        let key=match start{0=>"settings-2",1=>"music-2",2=>"timer",4=>"list-checks",6=>"bell",7=>"mail",8=>"calendar-days",9=>"info",10=>"panels-top-left",11=>"gauge",12=>"cloud-sun",13=>"palette",14=>"map-pin",15=>"activity",16=>"bluetooth",17=>"blocks",19=>"bot",20=>"coins",_=>"settings"};
-        let (icon_name,bytes)=crate::desk_icons::svg(key);
-        let icon=egui::ImageSource::Bytes{uri:format!("bytes://dabai/sidebar-{icon_name}.svg").into(),bytes:bytes.into()};
+        macro_rules! fluent {
+            ($name:literal) => { egui::ImageSource::Bytes {
+                uri: concat!("bytes://settings-fluent/", $name, ".svg").into(),
+                bytes: include_bytes!(concat!("../assets/settings-fluent/", $name, ".svg")).as_slice().into(),
+            } };
+        }
+        let icon = match start {
+            0 => fluent!("system"),
+            1 => fluent!("music"),
+            2 => fluent!("focus"),
+            4 => fluent!("tasks"),
+            6 => fluent!("messages"),
+            7 => fluent!("mail"),
+            8 => fluent!("calendar"),
+            9 => fluent!("about"),
+            10 => fluent!("pages"),
+            11 => fluent!("quota"),
+            12 => fluent!("weather"),
+            13 => fluent!("appearance"),
+            14 => fluent!("location"),
+            15 => fluent!("performance"),
+            16 => fluent!("wireless"),
+            17 => fluent!("pages"),
+            19 => fluent!("agent"),
+            20 => fluent!("payroll"),
+            _ => fluent!("system"),
+        };
         let selected = (start..=end).contains(&self.settings_tab);
         if settings_sidebar_row(
             ui, name, icon, row_h, selected, false, None,
@@ -1982,6 +2011,7 @@ impl App {
                 self.settings_plugin = None;
             }
             egui::SidePanel::left("settings-sidebar").resizable(false).exact_width(180.0).frame(egui::Frame::new().fill(settings_color(ctx,Color32::from_rgb(29,29,32),Color32::from_rgb(237,239,243))).stroke(egui::Stroke::NONE).inner_margin(egui::Margin::symmetric(10,12))).show(ctx,|ui|{
+                crate::settings_theme::paint_sidebar(ui);
                 ui.add_space(2.0);
                 let groups = settings_groups();
                 let builtin_rows=groups.iter().filter(|&&(_,start,end,_)|self.settings_group_visible(start,end)).count();
@@ -1989,7 +2019,8 @@ impl App {
                 let plugin_rows=plugin_pages.iter().filter(|(id,_)|!self.plugins.status_page_settings_hidden(id)).count();
                 #[cfg(not(feature="sdk-js"))]
                 let plugin_rows=0;
-                let per=(ui.available_height()-80.0)/(builtin_rows+plugin_rows) as f32;
+                // Space occupied by the group captions and the pinned About row.
+                let per=(ui.available_height()-106.0)/(builtin_rows+plugin_rows) as f32;
                 let row_h=(per-6.0).clamp(20.0,32.0);
                 let row_gap=(per-3.0-row_h).clamp(0.0,3.0);
                 let (main, bottom) = groups.split_at(groups.len()-SETTINGS_BOTTOM_ROWS);
@@ -2182,6 +2213,8 @@ impl App {
                     }
                     SETTINGS_TAB_PAGES=>{
                         ui.label(egui::RichText::new(crate::tr!("选择需要的页面和状态组件。", "Choose which pages and status items to show.")).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
+                        settings_card(ui, |ui| self.resident_order_settings(ui));
+                        ui.add_space(8.0);
                         settings_label(ui,crate::tr!("功能页面", "Feature Pages"));
                         settings_card(ui,|ui|{
                             self.toolbar_settings(ui);
@@ -2193,8 +2226,6 @@ impl App {
                         // 岛上显示：收起时的常驻内容在这里统一排序和开关；岛上歌词属于音乐的显示方式，在音乐页设置。
                         settings_label(ui,crate::tr!("岛上显示", "Island Display"));
                         settings_card(ui,|ui|{
-                            self.resident_order_settings(ui);
-                            ui.separator();
                             setting_row(ui,crate::tr!("时间", "Time"),crate::tr!("关闭后仍可在展开顶栏查看", "Time stays visible in the expanded header"),&mut self.settings.show_clock);
                             ui.separator();
                             setting_row(ui,crate::tr!("电脑电量", "Computer Battery"),
@@ -2318,42 +2349,13 @@ impl App {
                         settings_card(ui,|ui|{
                             use crate::model::{self as model,Skin};
                             let options: Vec<_> = Skin::ALL.iter().map(|&skin| (skin, skin.label())).collect();
-                            let previous = self.settings.skin;
-                            let mut choice = previous;
-                            let confirmation = egui::Id::new("capsule-liquid-consent");
                             settings_control_row_right(ui, crate::tr!("主题", "Theme"), |ui| {
-                                settings_segmented(ui, &mut choice, &options, 78.0);
-                            });
-                            if choice != previous {
-                                if choice == Skin::Liquid {
-                                    ui.data_mut(|data| data.insert_temp(confirmation, true));
-                                } else {
-                                    self.settings.skin = choice;
-                                    self.settings.glass_blur = choice == Skin::GlassDark;
+                                if settings_segmented(ui, &mut self.settings.skin, &options, 78.0) {
+                                    self.settings.glass_blur = self.settings.skin == Skin::GlassDark;
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 }
-                            }
+                            });
                             settings_hint(ui, &format!("{} · {}", self.settings.skin.label(), self.settings.skin.description()));
-                            if ui.data(|data| data.get_temp::<bool>(confirmation).unwrap_or(false)) {
-                                let mut dismiss = false;
-                                let modal = egui::Modal::new(confirmation.with("dialog"))
-                                    .frame(settings_modal_frame(ctx)).show(ctx, |ui| {
-                                        ui.set_width(320.0);
-                                        dismiss = settings_modal_title(ui, crate::tr!("启用液态玻璃？", "Enable Liquid Glass?"));
-                                        settings_hint(ui, crate::tr!(
-                                            "胶囊会自动重新打开。允许截图时，桌面窗口会透过玻璃；开启截图隐藏时，会使用本机桌面画面绘制折射。",
-                                            "The capsule reopens automatically. With captures enabled, windows show through the glass. With capture exclusion enabled, the capsule refracts the live desktop."
-                                        ));
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            dismiss |= ui.button(crate::tr!("取消", "Cancel")).clicked();
-                                            if ui.button(crate::tr!("启用液态玻璃", "Enable Liquid Glass")).clicked() {
-                                                self.settings.skin = Skin::Liquid;
-                                                dismiss = true;
-                                            }
-                                        });
-                                    });
-                                if dismiss || modal.should_close() { ui.data_mut(|data| data.remove::<bool>(confirmation)); }
-                            }
                             #[cfg(feature="sdk-js")]
                             self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Icon,None);
                             ui.separator();
@@ -2595,7 +2597,7 @@ impl App {
                         let mut open_connect=false;
                         settings_card(ui,|ui|{
                             ui.add_enabled_ui(master,|ui|{
-                                setting_row(ui,crate::tr!("微信", "WeChat"),crate::tr!("从任务栏接收提醒，微信提供预览时可显示正文", "Receive taskbar alerts and show previews when WeChat provides them"),&mut self.settings.wechat_notifications);
+                                setting_row(ui,crate::tr!("微信", "WeChat"),crate::tr!("显示微信入口。收到系统通知或微信会话预览时显示正文。", "Show WeChat and use its notification or conversation preview."),&mut self.settings.wechat_notifications);
                                 if self.settings.wechat_notifications {
                                     use crate::model::{WechatWakeMethod,WechatWakeShortcut};
                                     ui.horizontal(|ui|{ui.add_space(22.0);ui.vertical(|ui|{
@@ -2625,10 +2627,18 @@ impl App {
                                 }
                                 if master && !self.messenger_status(crate::app::Messenger::Wechat).is_empty(){settings_hint(ui,&self.messenger_status(crate::app::Messenger::Wechat));}
                                 ui.separator();
+                                let qq=crate::message_source::Source::Client(crate::messenger::Messenger::Qq);
+                                let mut enabled=qq.enabled(&self.settings);
+                                let before=enabled;setting_row(ui,"QQ","",&mut enabled);
+                                if enabled!=before{qq.set(&mut self.settings,enabled);}
                                 setting_row(ui,crate::tr!("企业微信", "WeCom"),"",&mut self.settings.wecom_notifications);
                                 setting_row(ui,crate::tr!("飞书", "Feishu"),"",&mut self.settings.feishu_notifications);
                                 setting_row(ui,crate::tr!("钉钉", "DingTalk"),"",&mut self.settings.dingtalk_notifications);
                                 settings_hint(ui,crate::tr!("企业微信、飞书、钉钉需在客户端开启任务栏闪动；点击提醒打开对应窗口。", "Enable taskbar flashing in WeCom, Feishu, or DingTalk. Click an alert to open its window."));
+                                for source in crate::message_source::Source::all().filter(|s|matches!(s,crate::message_source::Source::Windows(_)|crate::message_source::Source::Mail)){
+                                    let mut on=if source==crate::message_source::Source::Mail{self.settings.dabai.inbox_mail}else{source.enabled(&self.settings)};
+                                    let before=on;setting_row(ui,source.label(),"",&mut on);if on!=before{source.set(&mut self.settings,on);}
+                                }
                                 for client in crate::messenger::Messenger::OFFICE {
                                     if client.enabled(&self.settings) && !self.messenger_status(client).is_empty(){settings_hint(ui,&self.messenger_status(client));}
                                 }
@@ -2636,7 +2646,7 @@ impl App {
                                 ui.horizontal(|ui|{
                                     ui.vertical(|ui|{
                                         ui.spacing_mut().item_spacing.y=2.0;
-                                        ui.label(egui::RichText::new(crate::tr!("QQ 与其他应用", "QQ and Other Apps")).size(13.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
+                                        ui.label(egui::RichText::new(crate::tr!("Windows 通知权限", "Windows Notification Access")).size(13.0).color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
                                         ui.label(egui::RichText::new(&self.listener_status).size(11.5).color(settings_color(ctx,Color32::from_gray(175),Color32::from_gray(90))));
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{

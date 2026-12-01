@@ -7,6 +7,7 @@ use std::time::Duration;
 #[serde(default)]
 pub(crate) struct Preferences {
     pub payroll:crate::payroll::Preferences,
+    pub message_sources:Vec<String>,pub inbox_qq:Option<bool>,pub inbox_mail:bool,
     pub workbuddy:bool,pub kimi:bool,pub doubao:bool,pub jimeng_enabled:bool,pub jimeng_cli:String,
     pub agent:bool, pub claude:bool, pub codex:bool, pub quota:bool, pub status_first:bool,
     pub auto_edge:bool, pub edge_delay:u32, pub dwell:f32, pub click_only:bool,
@@ -19,7 +20,7 @@ pub(crate) struct Preferences {
     pub popup_wait:bool, pub popup_done:bool,pub reply_popup:bool, pub agent_sound:bool, pub island_approval:bool,
 }
 impl Default for Preferences {
-    fn default()->Self {Self{payroll:Default::default(),workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
+    fn default()->Self {Self{payroll:Default::default(),message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
         keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new(),
         jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,
@@ -164,7 +165,7 @@ impl App {
         let hold=self.open||self.settings_open||drag||self.dragging_position()||self.dabai.peek.is_some()||self.notice.is_some()
             ||(p.keep_agent&&active)||(p.keep_timer&&self.pomo.running)||(p.keep_music&&self.media.playing);
         if !p.auto_edge||hold {self.dabai.hidden=false;self.dabai.last_touch=Some(t);return;}
-        if inside&&!self.dabai.hidden{self.dabai.last_touch=Some(t);}
+        if inside && !self.dabai.hidden { self.dabai.last_touch = Some(t); return; }
         let last=*self.dabai.last_touch.get_or_insert(t);
         let delay=if self.browser_at_top&&self.settings.browser_minimal{0.0}else{f64::from(p.edge_delay.clamp(5,600))};
         let remaining=last+delay-t;

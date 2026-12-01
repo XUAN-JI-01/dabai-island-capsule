@@ -206,8 +206,15 @@ impl Layout {
         if order.is_empty(){return;}
         let original=self.x.clone();
         let mut cursor=original.iter().enumerate().filter_map(|(i,x)|x.map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
-        let unlisted_pins = self.pinned_slots().filter(|slot| !order.contains(slot));
-        for slot in order.iter().copied().chain([BELL,AGENT_TITLE,PAYROLL]).chain(unlisted_pins) {
+        let mut groups: Vec<_> = order.iter().copied().filter(|&slot| {
+            original.get(slot).is_some_and(Option::is_some)
+        }).collect();
+        let extras = [BELL, AGENT_TITLE, PAYROLL].into_iter().chain(self.pinned_slots())
+            .filter(|slot| !order.contains(slot) && original[*slot].is_some());
+        // Ongoing activities join the row without displacing the user's trailing item.
+        let before_tail = groups.len().saturating_sub(1);
+        groups.splice(before_tail..before_tail, extras);
+        for slot in groups {
             let slots:Vec<usize>=if slot==QUOTA{self.quota_slots().collect()}else{vec![slot]};
             let left=slots.iter().filter_map(|&i|original[i].map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
             let right=slots.iter().filter_map(|&i|original[i].map(|x|x+self.widths[i]/2.0)).fold(f32::NEG_INFINITY,f32::max);
@@ -319,6 +326,17 @@ mod tests {
             let mut boxes:Vec<_>=layout.x.iter().enumerate().filter_map(|(i,x)|x.map(|x|(x-layout.widths[i]/2.0,x+layout.widths[i]/2.0))).collect();
             boxes.sort_by(|a,b|a.0.total_cmp(&b.0));
             assert!(boxes.windows(2).all(|pair|pair[1].0-pair[0].1>=6.9));
+        }
+    }
+    #[test]
+    fn runtime_slots_respect_trailing_clock_and_group_extra_quota_accounts() {
+        let mut layout = Layout::new(true,5,false,true,true,true,true);
+        layout.append_slot(PAYROLL,60.0);
+        layout.append_slot(AGENT_TITLE,80.0);
+        layout.reorder(&[PET, QUOTA, PERFORMANCE, FOCUS, MUSIC, WEATHER, BATTERY, BLUETOOTH, CLOCK]);
+        let clock = layout.x[CLOCK].unwrap() - layout.widths[CLOCK]/2.0;
+        for (i, x) in layout.x.iter().enumerate().filter(|(i,_)| *i != CLOCK) {
+            if let Some(x) = x { assert!(x+layout.widths[i]/2.0 < clock, "slot {i} crosses trailing clock"); }
         }
     }
     #[test]

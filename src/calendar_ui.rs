@@ -168,6 +168,9 @@ pub(crate) fn source_icon(c:&Card,source:Source<'_>,x:f32,y:f32,size:f32) {
     let pixels=(rect.width()*c.ui.ctx().pixels_per_point()).ceil() as u32;
     let icon=egui::Image::from_bytes(format!("{uri}/{pixels}.svg"),bytes);
     if let Ok(egui::load::TexturePoll::Ready{texture})=icon.fit_to_exact_size(rect.size()).load_for_size(c.ui.ctx(),rect.size()) {
+        if matches!(source,Source::Calendar(Some(calendar::Provider::Feishu|calendar::Provider::WeCom|calendar::Provider::DingTalk))|Source::Mail(_)){
+            crate::skin_paint::mark_colored(texture.id);
+        }
         let tint=if matches!(source,Source::Calendar(None|Some(calendar::Provider::ICloud|calendar::Provider::Custom|calendar::Provider::Exchange))|Source::Local){source.color()}else{Color32::WHITE};
         c.painter.image(texture.id,rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),tint);
     }
@@ -414,6 +417,10 @@ impl App {
         }
 
         c.seg((178.0,40.0),(178.0,202.0),0.7,Color32::from_white_alpha(36));
+        // Align the large date with the adjacent agenda heading; translate paint and hits together.
+        {
+        let left=c.shifted(0.,-19.5);
+        let c=&left;
         let day=self.calendar.view.day;
         let weekday=if crate::locale::is_english() { short_weekday(day) } else {
             ["星期一","星期二","星期三","星期四","星期五","星期六","星期日"][day.weekday().num_days_from_monday() as usize]
@@ -461,6 +468,7 @@ impl App {
             c.centered_text(x,y,&date.day().to_string(),10.2,W::Regular,color,H::Center);
             if let Some(colors)=dots.get(date){for (i,color) in colors.iter().enumerate(){c.circle(x+(i as f32-(colors.len()-1) as f32/2.0)*2.8,y+8.6,0.9,*color);}}
             if hit.on_hover_text(date.format(crate::tr!("%Y年%m月%d日", "%b %-d, %Y")).to_string()).clicked(){self.select_calendar_day(*date);}
+        }
         }
         let day=self.calendar.view.day;
         let label=if day==today {crate::tr!("今天", "Today")} else {short_weekday(day)};

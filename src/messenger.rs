@@ -52,7 +52,7 @@ const QQ:Adapter=Adapter{
     client:Messenger::Qq,name:"QQ",capture:Capture::SystemToast,notification_id:"QQ",
     aliases:&[],display_names:&["QQ"],process_names:&["QQ.exe"],publishers:&["tencent"],
     keep_unidentified:true,dismiss_unread:true,icon_scale:1.12,collapsed_icon_scale:0.92,
-    enabled:|settings|settings.read_notifications,tray_enabled:|_|true,paint_icon:qq_icon,
+    enabled:|settings|settings.dabai.inbox_qq.unwrap_or(settings.read_notifications),tray_enabled:|_|true,paint_icon:qq_icon,
     #[cfg(windows)] native:&qq::ADAPTER,
 };
 
@@ -111,10 +111,17 @@ pub fn suppresses_toast(app:&str,id:&str,mask:u8)->bool{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum NotificationFilter {All,Only(Messenger)}
+pub enum NotificationFilter {All,Selected,Only(Messenger)}
 impl NotificationFilter {
-    pub fn for_settings(settings:&Settings)->Self{if settings.qq_only{Self::Only(Messenger::Qq)}else{Self::All}}
-    pub fn allows(self,id:&str)->bool{match self{Self::All=>true,Self::Only(client)=>Messenger::from_notification_id(id)==Some(client)}}
+    pub fn for_settings(settings:&Settings)->Self{
+        if settings.read_notifications && settings.qq_only{Self::Only(Messenger::Qq)}
+        else if settings.read_notifications{Self::All}else{Self::Selected}
+    }
+    pub fn active(settings:&Settings)->Option<Self>{
+        if !settings.notifications{return None;}
+        (settings.read_notifications||crate::message_source::Source::all().any(|s|s!=crate::message_source::Source::Mail&&s.enabled(settings))).then(||Self::for_settings(settings))
+    }
+    pub fn allows(self,id:&str)->bool{match self{Self::All=>true,Self::Selected=>crate::message_source::Source::identify(id,id).is_some(),Self::Only(client)=>Messenger::from_notification_id(id)==Some(client)}}
 }
 
 /// 来源和原始窗口必须一起保留，未知账号不能在点击时绑定到剩余客户端。

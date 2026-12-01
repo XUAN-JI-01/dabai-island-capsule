@@ -69,7 +69,7 @@ impl App {
         #[cfg(feature="sdk-js")]
         items.extend((0..self.pinned_displays.len()).map(SideItem::Pinned));
         if !self.settings.resident_order.is_empty() {
-            items.sort_by_key(|item| {
+            let position = |item: &SideItem| {
                 let slot = match item {
                     SideItem::Clock | SideItem::Date(_) => bar::CLOCK,
                     SideItem::Weather => bar::WEATHER,
@@ -84,10 +84,12 @@ impl App {
                     #[cfg(feature="sdk-js")]
                     SideItem::Pinned(index) => return self.settings.resident_order.iter().position(|entry| {
                         matches!(entry, ResidentItem::Plugin(id) if *id == self.pinned_displays[*index].plugin)
-                    }).unwrap_or(usize::MAX),
+                    }),
                 };
-                self.settings.resident_order.iter().position(|entry| *entry == ResidentItem::Builtin(slot)).unwrap_or(usize::MAX)
-            });
+                self.settings.resident_order.iter().position(|entry| *entry == ResidentItem::Builtin(slot))
+            };
+            let tail = items.iter().filter_map(position).max().unwrap_or(0);
+            items.sort_by_key(|item| position(item).map_or(tail * 2, |index| index * 2 + 1));
         }
         items
     }

@@ -495,7 +495,7 @@ impl App {
                     paid: false,
                 });
             }
-            ui.checkbox(&mut p.custom, "自定义计薪周期");
+            crate::extras::setting_row(ui, "自定义计薪周期", "", &mut p.custom);
             if p.custom {
                 ui.horizontal(|ui| {
                     ui.label("每月");
@@ -513,20 +513,13 @@ impl App {
         });
         settings_label(ui, "显示与提醒");
         settings_card(ui, |ui| {
-            ui.checkbox(&mut p.pin, "在胶囊常驻");
+            crate::extras::setting_row(ui, "在胶囊常驻", "", &mut p.pin);
             if p.pin {
-                ui.horizontal_wrapped(|ui| {
-                    for (value, name) in [
-                        (0, "已赚金额"),
-                        (1, "上下班倒计时"),
-                        (2, "轮换"),
-                        (3, "发薪日"),
-                    ] {
-                        ui.selectable_value(&mut p.display, value, name);
-                    }
-                });
+                crate::extras::settings_segmented(ui, &mut p.display, &[
+                    (0, "已赚金额"), (1, "上下班倒计时"), (2, "轮换"), (3, "发薪日"),
+                ], 58.0);
             }
-            ui.checkbox(&mut p.remind, "下班时提醒一次");
+            crate::extras::setting_row(ui, "下班时提醒一次", "", &mut p.remind);
         });
         if p.monthly > 0.0 {
             let local = Local::now();
