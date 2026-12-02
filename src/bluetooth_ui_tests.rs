@@ -84,8 +84,38 @@ fn wireless_pin_can_restore_resident_from_the_island() {
 fn wireless_history_does_not_suppress_disconnect_notifications(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.bt=fixture();h.frame(vec![]);
     h.bt[0].connected=false;h.t+=3.0;h.frame(vec![]);
-    assert!(h.app.notice.as_ref().is_some_and(|a|a.bluetooth==Some((DeviceKind::Headphones,false))));
+    assert!(h.app.notice.as_ref().is_some_and(|a|a.bluetooth==Some((DeviceKind::Headphones,crate::extras::WirelessEvent::Disconnected))));
     assert_eq!(h.app.wireless_devices.len(),4);assert_eq!(h.app.bt_shown.len(),3);
+}
+
+#[test]
+fn capsule_desk_v302_notice_wireless_events_reach_the_native_face() {
+    use crate::extras::WirelessEvent;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.system_hud = false; // Device reminders have their own switches.
+    h.frame(vec![]);
+    let mut headset = fixture().remove(0);
+    headset.name = "我的耳机 · 已断开".into();
+    headset.reading.as_mut().unwrap().charging = Some(false);
+    h.bt.push(headset);
+    let check = |h: &mut H, expected: WirelessEvent, face| {
+        h.t += 3.0;
+        h.frame(vec![]);
+        let alert = h.app.notice.as_ref().unwrap();
+        assert_eq!(alert.bluetooth, Some((DeviceKind::Headphones, expected)));
+        assert_eq!(h.app.pet.dabai_face, face);
+    };
+    check(&mut h, WirelessEvent::Connected, 26);
+    h.bt[0].reading.as_mut().unwrap().charging = Some(true);
+    check(&mut h, WirelessEvent::Charging, 29);
+    set_level(&mut h.bt[0], 100);
+    check(&mut h, WirelessEvent::Full, 22);
+    h.bt[0].reading.as_mut().unwrap().charging = Some(false);
+    set_level(&mut h.bt[0], 8);
+    check(&mut h, WirelessEvent::CriticalBattery, 8);
+    h.bt[0].connected = false;
+    check(&mut h, WirelessEvent::Disconnected, 21);
 }
 
 #[test]

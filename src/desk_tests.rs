@@ -1,6 +1,7 @@
 use super::*;
 include!("revision_tests.rs");
 include!("v3_ui_tests.rs");
+include!("system_face_ui_tests.rs");
 include!("home_display_tests.rs");
 include!("inbox_toolbar_tests.rs");
 include!("payroll_ui_tests.rs");

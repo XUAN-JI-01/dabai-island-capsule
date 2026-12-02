@@ -1,6 +1,8 @@
 //! 自动检查正式版更新，下载与安装由用户确认。
 use eframe::egui;
 use std::{io::{Read, Write}, path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+mod github;
+use github::check_github;
 
 pub(crate) const REPOSITORY: &str = "https://github.com/XUAN-JI-01/dabai-island-capsule";
 const MAX_METADATA: usize = 256 * 1024;
@@ -10,19 +12,41 @@ const STARTUP_WINDOW: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_secs(3 * 3600);
 const RETRY_INTERVAL: Duration = Duration::from_secs(3600);
 const MANUAL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_SERVER_WAIT: i64 = 365 * 24 * 3600;
 #[cfg(windows)]
 const INSTALL_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
-struct Release { version: String, notes: String, page: String, package: Option<Package> }
+struct Release { version: String, notes: String, page: String, package: Option<Package>, retry_at: Option<i64> }
 #[derive(Clone, Debug)]
 pub(crate) struct Package { pub(crate) url: String, pub(crate) size: u64, pub(crate) hash: String }
-enum Event { Checked(Result<Option<Release>, String>), Progress(f32), Ready(PathBuf), Installed, Failed(String) }
+
+#[derive(Debug)]
+struct CheckFailure {
+    message: String,
+    retry_at: Option<i64>,
+}
+
+impl From<String> for CheckFailure {
+    fn from(message: String) -> Self { Self { message, retry_at: None } }
+}
+
+impl From<&str> for CheckFailure {
+    fn from(message: &str) -> Self { message.to_owned().into() }
+}
+
+type CheckResult = Result<Option<Release>, CheckFailure>;
+enum Event { Checked(CheckResult), Progress(f32), Ready(PathBuf), Installed, Failed(String) }
+
+// The first two entries are the schedule written by 3.0.1. The optional third
+// entry preserves a server-requested wait across restarts and manual checks.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct CheckSchedule(i64, Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] Option<i64>);
 
 #[derive(Default)]
 pub(crate) struct State {
     rx: Option<Receiver<Event>>,
-    result: Option<Result<Option<Release>, String>>,
+    result: Option<CheckResult>,
     cancel: Option<Arc<AtomicBool>>,
     progress: f32,
     message: String,
@@ -31,6 +55,7 @@ pub(crate) struct State {
     logo: Option<egui::TextureHandle>,
     next_auto_check: Option<Instant>,
     manual_check_after: Option<Instant>,
+    server_retry_at: Option<i64>,
     automatic_check_until: Option<Instant>,
     notified_version: Option<String>,
     history_path: Option<PathBuf>,
@@ -43,11 +68,17 @@ impl Drop for State {
 impl State {
     pub(crate) fn load(path: PathBuf) -> Self {
         let mut state = Self::default();
-        let (next, notified_version) = std::fs::read(&path).ok()
-            .and_then(|bytes| serde_json::from_slice::<(i64, Option<String>)>(&bytes).ok())
+        let CheckSchedule(next, notified_version, retry_at) = std::fs::read(&path).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let remaining = next.saturating_sub(chrono::Utc::now().timestamp()).clamp(0, CHECK_INTERVAL.as_secs() as i64);
-        state.next_auto_check = Some(Instant::now() + Duration::from_secs(remaining as u64));
+        let now = chrono::Utc::now().timestamp();
+        let remaining = next.saturating_sub(now).clamp(0, CHECK_INTERVAL.as_secs() as i64);
+        let backoff = retry_at.unwrap_or_default().saturating_sub(now).clamp(0, MAX_SERVER_WAIT);
+        state.next_auto_check = Some(Instant::now() + Duration::from_secs(remaining.max(backoff) as u64));
+        if backoff > 0 {
+            state.server_retry_at = Some(now + backoff);
+            state.manual_check_after = Some(Instant::now() + Duration::from_secs(backoff as u64));
+        }
         state.notified_version = notified_version;
         state.history_path = Some(path);
         state
@@ -60,7 +91,7 @@ impl State {
         if let Some(parent) = path.parent() {
             if std::fs::create_dir_all(parent).is_err() { return; }
         }
-        if let Ok(bytes) = serde_json::to_vec(&(next, &self.notified_version)) {
+        if let Ok(bytes) = serde_json::to_vec(&CheckSchedule(next, self.notified_version.clone(), self.server_retry_at)) {
             let _ = crate::model::atomic_write(path, &bytes);
         }
     }
@@ -85,7 +116,7 @@ impl State {
         self.manual_check_after.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or_default()
     }
 
-    fn begin_check(&mut self, ctx: &egui::Context, automatic_until: Option<Instant>, load: impl FnOnce() -> Result<Option<Release>, String> + Send + 'static) -> bool {
+    fn begin_check(&mut self, ctx: &egui::Context, automatic_until: Option<Instant>, load: impl FnOnce() -> CheckResult + Send + 'static) -> bool {
         if self.rx.is_some() || (automatic_until.is_none() && !self.manual_wait().is_zero()) { return false; }
         let (tx, rx) = mpsc::channel(); self.rx = Some(rx); self.automatic_check_until = automatic_until;
         self.message.clear(); self.result = None; self.dialog_open = false; self.focus_requested = false;
@@ -109,13 +140,20 @@ impl State {
                 Event::Checked(result) => {
                     let automatic_until = self.automatic_check_until.take();
                     let now = Instant::now();
-                    self.manual_check_after = Some(now + MANUAL_INTERVAL);
+                    self.server_retry_at = match &result {
+                        Ok(Some(release)) => release.retry_at,
+                        Err(error) => error.retry_at,
+                        Ok(None) => None,
+                    };
+                    let seconds = self.server_retry_at.unwrap_or_default().saturating_sub(chrono::Utc::now().timestamp()).clamp(0, MAX_SERVER_WAIT);
+                    let backoff = Duration::from_secs(seconds as u64);
+                    self.manual_check_after = Some(now + MANUAL_INTERVAL.max(backoff));
                     let new_notice = matches!(&result, Ok(Some(release)) if self.notified_version.as_deref() != Some(release.version.as_str()));
                     self.dialog_open = matches!(&result, Ok(Some(_))) && automatic_until.is_none_or(|until| now < until && new_notice);
                     self.focus_requested = self.dialog_open;
                     if self.dialog_open { if let Ok(Some(release)) = &result { self.notified_version = Some(release.version.clone()); } }
                     let delay = if result.is_err() { RETRY_INTERVAL } else { CHECK_INTERVAL };
-                    self.remember_check(delay);
+                    self.remember_check(delay.max(backoff));
                     self.result = Some(result); self.rx = None;
                 }
                 Event::Progress(value) => self.progress = value,
@@ -156,17 +194,20 @@ impl State {
                 }
             }
             Some(Ok(None)) => { ui.label(crate::tr!("当前已是最新版本", "You have the latest version")); }
-            Some(Err(message)) => {
-                ui.label(message);
-                ui.hyperlink_to("GitHub", RELEASES);
-            }
+            Some(Err(error)) => { ui.label(&error.message); }
             None if self.rx.is_some() => { ui.label(crate::tr!("正在检查…", "Checking…")); }
             _ => {}
         }
         if self.rx.is_none() && !wait.is_zero() {
-            let seconds = wait.as_secs_f64().ceil() as u64;
-            ui.weak(crate::tr!("显示上次结果，本机 {seconds} 秒后可重新检查。", "Showing the last result. Check again in {seconds} sec.";));
-            ui.ctx().request_repaint_after(Duration::from_secs(1).min(wait));
+            if let Some(time) = self.server_retry_at.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)) {
+                let time = time.with_timezone(&chrono::Local).format("%m-%d %H:%M");
+                ui.weak(crate::tr!("GitHub 建议 {time} 后再检查。", "GitHub asks to retry after {time}.";));
+                ui.ctx().request_repaint_after(wait);
+            } else {
+                let seconds = wait.as_secs_f64().ceil() as u64;
+                ui.weak(crate::tr!("显示上次结果，本机 {seconds} 秒后可重新检查。", "Showing the last result. Check again in {seconds} sec.";));
+                ui.ctx().request_repaint_after(Duration::from_secs(1).min(wait));
+            }
         }
         ui.add_space(5.0);
     }
@@ -179,7 +220,8 @@ impl State {
     pub(crate) fn dialog_ui(&mut self, ctx: &egui::Context) {
         use crate::theme::{self, W};
         if !self.dialog_open { return; }
-        let Some(Ok(Some(release))) = self.result.clone() else { return; };
+        let Some(Ok(Some(release))) = &self.result else { return; };
+        let release = release.clone();
         let focus = std::mem::take(&mut self.focus_requested);
         let logo = self.logo.get_or_insert_with(|| {
             let icon = theme::app_icon();
@@ -291,7 +333,7 @@ impl State {
                             ui.label(egui::RichText::new("·").color(theme::DIM));
                             ui.hyperlink_to(egui::RichText::new(crate::tr!("查看发布说明", "Release notes")).size(11.5).color(theme::GRAY),&release.page);
                         });
-                        if release.package.is_none() { ui.label(egui::RichText::new(crate::tr!("此版本请通过浏览器下载。", "Download this version in your browser.")).size(11.5).color(theme::DIM)); }
+                        if release.package.is_none() { ui.label(egui::RichText::new(crate::tr!("暂时无法校验更新包，可在发布页下载安装包。", "Package verification is unavailable. Get the installer from the release page.")).size(11.5).color(theme::DIM)); }
                     });
                     if self.rx.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
                 });
@@ -374,28 +416,6 @@ pub(crate) fn http_agent_builder() -> Result<ureq::AgentBuilder, String> {
     update_agent_builder(proxy.as_deref(), Duration::from_secs(15))
 }
 
-fn check_error(error: ureq::Error) -> String {
-    let limited_message = crate::tr!("更新服务暂时限流，请稍后再试。", "The update service is rate-limited. Try again later.");
-    match error {
-        ureq::Error::Status(429, _) => limited_message,
-        ureq::Error::Status(403, response) => {
-            let limited = response.header("X-RateLimit-Remaining") == Some("0") || response.has("Retry-After")
-                || serde_json::from_reader::<_, serde_json::Value>(response.into_reader().take(8192))
-                    .is_ok_and(|body| body["message"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("rate limit")));
-            if limited { limited_message } else { crate::tr!("更新服务拒绝访问（403），可打开发布页查看版本。", "The update service denied access (403). See the releases page.") }
-        }
-        ureq::Error::Status(404, _) => crate::tr!("暂未找到正式版本，请查看发布页", "No release found. See the releases page."),
-        _ => crate::tr!("无法连接更新服务，请检查网络或代理后重试", "Could not reach the update service. Check your connection or proxy and try again."),
-    }.to_owned()
-}
-
-fn check_github() -> Result<Option<Release>, String> {
-    let response = http_agent_builder()?.timeout(Duration::from_secs(5)).build()
-        .get(API).set("User-Agent", concat!("Dabai-Island/", env!("CARGO_PKG_VERSION")))
-        .set("Accept", "application/vnd.github+json").call().map_err(check_error)?;
-    release_info(&metadata(response)?, env!("CARGO_PKG_VERSION"))
-}
-
 fn metadata(response: ureq::Response) -> Result<serde_json::Value, String> {
     let invalid = || crate::tr!("更新信息格式异常，请稍后重试", "Invalid update data. Try again later.").to_owned();
     let mut bytes = Vec::new();
@@ -405,7 +425,11 @@ fn metadata(response: ureq::Response) -> Result<serde_json::Value, String> {
 }
 
 fn valid_package_fields(size: u64, hash: &str) -> bool {
-    size > 0 && size <= 200 * 1024 * 1024 && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+    size > 0 && size <= 200 * 1024 * 1024 && valid_sha256(hash)
+}
+
+fn valid_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 fn package_name(tag: &str) -> String {
@@ -429,7 +453,7 @@ fn release_info(value: &serde_json::Value, current: &str) -> Result<Option<Relea
                 .then(|| Package { url: expected, size, hash: hash.to_ascii_lowercase() })
         });
     Ok(Some(Release { page: format!("{REPOSITORY}/releases/tag/{tag}"), version: tag,
-        notes: value["body"].as_str().unwrap_or("").to_owned(), package }))
+        notes: value["body"].as_str().unwrap_or("").to_owned(), package, retry_at: None }))
 }
 
 fn download(release: &Release, tx: &mpsc::Sender<Event>, cancel: &AtomicBool) -> Result<PathBuf, String> {
@@ -439,12 +463,9 @@ fn download(release: &Release, tx: &mpsc::Sender<Event>, cancel: &AtomicBool) ->
     std::fs::create_dir_all(&root).and_then(|_| std::fs::create_dir(&work))
         .map_err(|_| crate::tr!("无法创建更新缓存", "Could not create the update cache"))?;
     let result = (|| {
-        let agent = http_agent_builder()?.build();
-        let response = agent.get(&package.url).call().map_err(|_| crate::tr!("无法连接 GitHub 下载服务器", "Could not reach the GitHub download server"))?;
-        let final_url = url::Url::parse(response.get_url()).map_err(|_| crate::tr!("更新包下载地址无效", "Invalid update download URL"))?;
-        if !["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].iter().any(|host| https_host(&final_url, host)) {
-            return Err(crate::tr!("更新包下载地址无效", "Invalid update download URL").into());
-        }
+        let agent = http_agent_builder()?.https_only(true).redirects(0).build();
+        let response = github::asset_response(&|method, url| github::request(&agent, method, url), "GET", &package.url)
+            .map_err(|error| error.message)?;
         let mut output = std::fs::File::create(work.join("update.zip")).map_err(|_| crate::tr!("无法保存更新包，请检查磁盘空间", "Could not save the update. Check available disk space."))?;
         transfer(&mut response.into_reader(), &mut output, package, cancel, |value| { let _ = tx.send(Event::Progress(value)); })?;
         output.sync_all().map_err(|_| crate::tr!("无法保存更新包", "Could not save the update"))?;
@@ -591,7 +612,7 @@ mod tests {
         state.automatic_check_until = Some(Instant::now());
         let (tx, rx) = mpsc::channel(); state.rx = Some(rx);
         tx.send(Event::Checked(Ok(Some(Release {
-            version: "v0.6.67".into(), notes: String::new(), page: RELEASES.into(), package: None,
+            version: "v0.6.67".into(), notes: String::new(), page: RELEASES.into(), package: None, retry_at: None,
         })))).unwrap();
         state.poll(&egui::Context::default());
         assert!(!state.dialog_open);
@@ -614,7 +635,7 @@ mod tests {
             state.automatic_check_until = automatic.then(|| Instant::now() + STARTUP_WINDOW);
             let (tx, rx) = mpsc::channel(); state.rx = Some(rx);
             tx.send(Event::Checked(Ok(Some(Release { version: version.into(), notes: String::new(), page: RELEASES.into(),
-                package: Some(Package { url: String::new(), size: 1, hash: String::new() }) })))).unwrap();
+                package: Some(Package { url: String::new(), size: 1, hash: String::new() }), retry_at: None })))).unwrap();
             state.poll(&egui::Context::default());
             assert_eq!(state.dialog_open, expected); assert_eq!(state.focus_requested, expected);
             assert!(state.rx.is_none()); assert!(state.cancel.is_none()); assert_eq!(state.progress, 0.0);
@@ -646,6 +667,28 @@ mod tests {
     }
 
     #[test]
+    fn server_requested_wait_blocks_manual_and_automatic_checks_after_restart() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("dabai-gh-rate-limit-{}.json", std::process::id()));
+        let now = chrono::Utc::now().timestamp();
+        let retry_at = now + 5 * 3600;
+        let mut state = State::default();
+        state.history_path = Some(path.clone());
+        let (tx, rx) = mpsc::channel();
+        state.rx = Some(rx);
+        tx.send(Event::Checked(Err(CheckFailure { message: "GitHub 暂时限制了更新请求".into(), retry_at: Some(retry_at) }))).unwrap();
+        state.poll(&ctx);
+        for mut state in [state, State::load(path.clone())] {
+            assert!(state.manual_wait() > Duration::from_secs(5 * 3600 - 3));
+            assert!(state.next_auto_check.unwrap().saturating_duration_since(Instant::now()) > Duration::from_secs(5 * 3600 - 3));
+            assert!(!state.begin_check(&ctx, None, || panic!("early manual retry")));
+            state.poll_with_auto(&ctx, true);
+            assert!(state.rx.is_none());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn update_service_distinguishes_rate_limits_from_access_denied() {
         for (code, headers, body, limited) in [
             (429, "", "", true),
@@ -655,8 +698,9 @@ mod tests {
             (403, "X-RateLimit-Remaining: 59\r\n", r#"{"message":"Forbidden"}"#, false),
         ] {
             let response = format!("HTTP/1.1 {code} Error\r\n{headers}\r\n{body}").parse().unwrap();
-            let message = check_error(ureq::Error::Status(code, response));
-            assert!(message.contains(if limited { "暂时限流" } else { "拒绝访问" }), "{message}");
+            let error = github::http_error(ureq::Error::Status(code, response));
+            assert_eq!(error.retry_at.is_some(), limited, "{}", error.message);
+            assert!(error.message.contains(if limited { "暂时限制" } else { "拒绝访问" }));
         }
     }
 
@@ -825,7 +869,7 @@ $null = (Get-Process -Id $ParentProcessId).WaitForExit(2000)
     #[test]
     fn only_a_new_release_opens_the_update_dialog() {
         for result in [Ok(None), Err("网络失败".into()), Ok(Some(Release {
-            version: "v0.6.40".into(), notes: String::new(), page: RELEASES.into(), package: None,
+            version: "v0.6.40".into(), notes: String::new(), page: RELEASES.into(), package: None, retry_at: None,
         }))] {
             let expected = matches!(&result, Ok(Some(_)));
             let mut state = State::default();
@@ -840,7 +884,7 @@ $null = (Get-Process -Id $ParentProcessId).WaitForExit(2000)
     #[test]
     fn dismissing_update_dialog_cancels_download_and_keeps_release_available() {
         let mut state = State::default(); state.dialog_open = true;
-        state.result = Some(Ok(Some(Release { version: "v0.6.40".into(), notes: String::new(), page: RELEASES.into(), package: None })));
+        state.result = Some(Ok(Some(Release { version: "v0.6.40".into(), notes: String::new(), page: RELEASES.into(), package: None, retry_at: None })));
         let cancel = Arc::new(AtomicBool::new(false)); state.cancel = Some(cancel.clone());
         state.dismiss();
         assert!(!state.dialog_open); assert!(cancel.load(Ordering::Relaxed));

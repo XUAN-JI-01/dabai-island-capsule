@@ -375,29 +375,29 @@ impl Pet {
                 return;
             }
         }
-        let rect = c.rect(cx - 23.5, 1.5, 47.0, 28.0);
+        let rect = c.rect(cx - 23.5, 1.0, 47.0, 28.0);
+        let ink = palette.is_some_and(|p| p.ink[0] < 128);
+        // The resident order preview has its own viewport. Painting it must
+        // not feed a second mouse position or time step into the live eyes.
+        if !c.live {
+            crate::dabai_face::paint(c, cx, self.dabai_face, t, ink);
+            return;
+        }
         let animate = crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.0;
-        let (pointer, down, held) = c.ui.input(|i| {
-            let down = c.live && i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|p| rect.contains(p));
+        let (down, held) = c.ui.input(|i| {
+            let down = i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|p| rect.contains(p));
             let held = down && (!animate || i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14));
-            (i.pointer.hover_pos(), down, held)
+            (down, held)
         });
-        let look = pointer.filter(|_| c.live && !matches!(self.state, PetState::Dozing | PetState::Sleeping))
-            .map(|p| (p - rect.center()) / c.s)
-            .filter(|delta| delta.x.abs() < 92.0 && delta.y.abs() < 62.0)
-            .map_or(egui::Vec2::ZERO, |delta| egui::vec2((delta.x / 34.0).clamp(-1.0, 1.0),
-                (delta.y / 24.0).clamp(-1.0, 1.0)));
+        let look = if self.dabai_face != 14 {
+            crate::dabai_gestures::look_at(c, rect)
+        } else { egui::Vec2::ZERO };
         let target = if held { 17 } else { self.dabai_face };
         let pose = self.portrait.sample(t, target, look, down, animate);
-        let beat=if animate && self.state==PetState::Music{
-            let phase=self.music_age*3.0;
-            egui::vec2(phase.sin()*0.75,-(phase*0.5).sin().abs()*1.15)
-        }else{egui::Vec2::ZERO};
-        let ink = palette.is_some_and(|p| p.ink[0] < 128);
-        crate::dabai_face::in_rect(c, rect.translate(beat * c.s), pose.from, pose.face, pose.mix,
+        crate::dabai_face::in_rect(c, rect, pose.from, pose.face, pose.mix,
             t, ink, pose.gaze, pose.press);
         if pose.moving {
-            c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            crate::dabai_gestures::repaint_motion(c);
         }
     }
 

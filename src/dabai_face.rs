@@ -106,7 +106,7 @@ const EXPRESSIONS: [Expression; NAMES.len()] = [
     face(SOFT, eye(6.9, 7.8, 0., -1.2, -1.8), 23.5, 0.6), // thinking
     face(BRIGHT, eye(7.5, 6.8, -1.4, 0., 0.), 24., 1.5),  // idea
     face(STEADY, STEADY, 22.6, 0.2),                      // focus
-    face(SOFT, eye(7.4, 5.8, -2.0, 0.4, -0.7), 22.8, 2.), // music
+    face(eye(7.5, 7.2, -0.3, 0., 0.), eye(7.5, 7.2, -0.3, 0., 0.), 21.2, 0.2), // music
     face(SLEEP, SLEEP, 23.2, 1.2),                        // sleepy
     face(WINK, SOFT, 23.8, 3.0),                          // kiss
     face(BEAM, eye(7.0, 6.7, -1.5, -0.4, -0.9), 24., 2.8), // cheeky
@@ -177,8 +177,8 @@ impl Canvas<'_> {
         let Gesture { look, press, .. } = self.gesture;
         self.center
             + vec2(
-                x * (1. + 0.115 * press) + look.x * 3.2 + y * press * (0.10 + 0.27 * look.x),
-                y * (1. - 0.31 * press) + look.y * 2.5 + 1.7 * press,
+                x * (1. + 0.115 * press) + y * press * (0.10 + 0.27 * look.x),
+                y * (1. - 0.31 * press) + 1.7 * press,
             ) * self.scale
     }
 
@@ -284,10 +284,15 @@ fn draw(painter: &Painter, rect: Rect, from: usize, to: usize, mix: f32, dark_in
     let mix = mix.clamp(0., 1.);
     let a = EXPRESSIONS[from];
     let b = EXPRESSIONS[to];
+    let scale = (rect.width() / 92.).min(rect.height() / 50.);
+    let music = lerp(u8::from(from == 13) as f32, u8::from(to == 13) as f32, mix);
+    // Halfway between the headband crown and the earcups, in face units.
+    let anchor = rect.center() + vec2(0., 8.0 * music * scale);
+    let eye_shift = vec2(gesture.look.x * lerp(8.8, 5.6, music), gesture.look.y * 4.9);
     let c = Canvas {
         painter,
-        center: rect.center(),
-        scale: (rect.width() / 92.).min(rect.height() / 50.),
+        center: anchor + eye_shift * scale,
+        scale,
         dark_ink,
         gesture,
     };
@@ -310,21 +315,30 @@ fn draw(painter: &Painter, rect: Rect, from: usize, to: usize, mix: f32, dark_in
     c.quad((x1, y1), ((x1 + x2) * 0.5, (y1 + y2) * 0.5 + sag * 2.), (x2, y2), 1.75, bridge);
     eye_shape(&c, -1., eyes[0], spread, heart);
     eye_shape(&c, 1., eyes[1], spread, heart);
+    // The eyes track the pointer inside the headphones. The headband stays
+    // put even as an expression eases in or the user looks across the desk.
+    let head = Canvas { center: anchor, ..c };
+    let detail = Canvas { center: anchor + eye_shift * (scale * 0.34), ..c };
+    let accent = |face, opacity| marks::draw(if face == 13 { &head } else { &detail }, face, opacity);
     if from == to || mix >= 1. {
-        marks::draw(&c, to, 1.);
+        accent(to, 1.);
     } else {
-        marks::draw(&c, from, 1. - smoothstep(0., 0.48, mix));
-        marks::draw(&c, to, smoothstep(0.42, 1., mix));
+        accent(from, 1. - smoothstep(0., 0.48, mix));
+        accent(to, smoothstep(0.42, 1., mix));
     }
 }
 
-pub(crate) fn preview(painter: &Painter, rect: Rect, face: usize, dark_ink: bool, blink: f32) {
-    draw(painter, rect, face, face, 1., dark_ink, Gesture { blink: blink.clamp(0., 1.), ..Default::default() });
+pub(crate) fn preview(painter: &Painter, rect: Rect, face: usize, dark_ink: bool, blink: f32, pointer: Option<Pos2>) {
+    let look = pointer.map_or(Vec2::ZERO, |p| crate::dabai_gestures::GazeWatch::at(rect, p).direction);
+    draw(painter, rect, face, face, 1., dark_ink, Gesture { look, blink: blink.clamp(0., 1.), ..Default::default() });
 }
 
 fn scheduled_blink(c: &Card<'_>, time: f64) -> f32 {
     let (blink, next) = blink_clock(time);
     if c.live {
+        if next <= 1. / 60. {
+            if let Some(frame) = c.face_pointer { frame.blinking.set(true); }
+        }
         c.ui.ctx().request_repaint_after(Duration::from_secs_f64(next.max(0.001)));
     }
     blink
@@ -339,7 +353,7 @@ pub(crate) fn on_progress(c: &Card<'_>, rect: Rect, from: usize, to: usize, mix:
     let rest = lerp(u8::from(from == 14) as f32, u8::from(to == 14) as f32, mix);
     let eye = Eye { height: lerp(OPEN.height, 3.4, rest), ..OPEN };
     let scale = (rect.width() / 92.).min(rect.height() / 50.);
-    let center = rect.center() + vec2(gaze.x * 3.2, gaze.y * 2.5) * scale;
+    let center = rect.center() + vec2(gaze.x * 6.0, gaze.y * 3.6) * scale;
     let canvas = Canvas {
         painter: &c.painter, center, scale, dark_ink: true,
         gesture: Gesture { blink: if animate && rest < 0.999 { scheduled_blink(c, time) } else { 0. }, ..Default::default() },
@@ -380,15 +394,16 @@ pub(crate) fn in_rect(
         return;
     }
     let animated = crate::bar_layout::animations_enabled() && c.ui.ctx().style().animation_time > 0.;
+    let look = look.clamp(Vec2::splat(-1.), Vec2::splat(1.));
     let gesture = if animated {
         let blink = if face == 14 && (mix >= 1. || from == face) {
             0.
         } else {
             scheduled_blink(c, t)
         };
-        Gesture { blink, look: look.clamp(Vec2::splat(-1.), Vec2::splat(1.)), press: press.clamp(-0.15, 1.) }
+        Gesture { blink, look, press: press.clamp(-0.15, 1.) }
     } else {
-        Gesture::default()
+        Gesture { look, ..Default::default() }
     };
     let ctx = c.ui.ctx();
     let layer = c.painter.layer_id();
@@ -400,7 +415,7 @@ pub(crate) fn in_rect(
 }
 
 pub(crate) fn paint(c: &Card<'_>, cx: f32, face: usize, t: f64, dark_ink: bool) {
-    in_rect(c, c.rect(cx - 23.5, 1.5, 47., 28.), face, face, 1., t, dark_ink, Vec2::ZERO, 0.);
+    in_rect(c, c.rect(cx - 23.5, 1., 47., 28.), face, face, 1., t, dark_ink, Vec2::ZERO, 0.);
 }
 
 #[cfg(test)]

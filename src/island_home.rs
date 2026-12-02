@@ -2,7 +2,6 @@ use crate::{app::{App, Cmd}, paint::{Card,H}, theme::{self,W}};
 use eframe::egui::{self,Color32};
 use serde::{Deserialize,Serialize};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::dabai_gestures as gestures;
 
@@ -56,13 +55,8 @@ impl App {
                 self.touch_dabai(gestures::paired_tap(c.ui.ctx(), face_button.id));
             }
         }
-        let pointer = c.ui.ctx().input(|i| i.pointer.hover_pos())
-            .filter(|p| live && c.painter.clip_rect().contains(*p));
-        let look = pointer.map_or(egui::Vec2::ZERO, |p| {
-            let delta = (p - rect.center()) / c.s;
-            egui::vec2((delta.x / 100.0).clamp(-1.0, 1.0), (delta.y / 60.0).clamp(-1.0, 1.0))
-        });
         let animate = live && crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.0;
+        let look = if live { gestures::look_at(c, rect) } else { egui::Vec2::ZERO };
         let sustained_press = held && (!animate || c.ui.input(|i| {
             i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14)
         }));
@@ -72,7 +66,7 @@ impl App {
         let dark_ink = self.island_palette().is_some_and(|palette| palette.ink[0] < 128);
         crate::dabai_face::in_rect(c, rect, pose.from, pose.face, pose.mix, self.t, dark_ink, pose.gaze, pose.press);
         if pose.moving {
-            c.ui.ctx().request_repaint_after(Duration::from_millis(16));
+            gestures::repaint_motion(c);
         }
     }
 

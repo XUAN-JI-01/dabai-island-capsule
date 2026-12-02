@@ -153,6 +153,15 @@ fn is_rtl_char(c: char) -> bool { class(c) == Class::R && !transparent(c) }
 /// 是否含有需要从右往左显示的文字（只有这样的文字才做转换）。
 pub fn has_rtl(text: &str) -> bool { text.chars().any(is_rtl_char) }
 
+/// The first strong letter sets the reading direction of a single lyric line.
+pub(crate) fn starts_rtl(text: &str) -> bool {
+    text.chars().find_map(|c| match class(c) {
+        Class::R if !transparent(c) => Some(true),
+        Class::L => Some(false),
+        _ => None,
+    }).unwrap_or(false)
+}
+
 fn mirror(c: char) -> char {
     match c {
         '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{',

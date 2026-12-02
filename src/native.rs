@@ -148,9 +148,17 @@ struct PointerWake {
     canvas: Option<RECT>,
     pill_edge: Option<RECT>,
     outside_hover_cursor: Option<(i32,i32)>,
+    face: Option<(crate::app::GazeWatch, (i32,i32), f32)>,
 }
 
 impl PointerWake {
+    fn face_moved(self, cursor: POINT) -> bool {
+        self.face.is_some_and(|(gaze, previous, ppp)| {
+            let delta = eframe::egui::vec2(cursor.x as f32 - previous.0 as f32, cursor.y as f32 - previous.1 as f32);
+            gaze.moved_by(delta / ppp)
+        })
+    }
+
     fn pill_edge_contains(self, cursor:POINT)->bool {
         let Some((canvas,edge))=self.canvas.zip(self.pill_edge) else {return false;};
         let (x,y)=(cursor.x-canvas.left,cursor.y-canvas.top);
@@ -185,9 +193,9 @@ fn watch_drag(hwnd:HWND,ctx:eframe::egui::Context,wake:Arc<Mutex<PointerWake>>){
             let passive=GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0;
             let wake=*wake.lock().unwrap_or_else(|e|e.into_inner());
             let mut cursor=POINT::default();
-            if (down || passive || wake.pill_edge.is_some() || wake.outside_hover_cursor.is_some())
+            if (down || passive || wake.pill_edge.is_some() || wake.outside_hover_cursor.is_some() || wake.face.is_some())
                 && GetCursorPos(&mut cursor).is_err(){continue;}
-            if wake.outside_hover_cursor.is_some_and(|last| last != (cursor.x,cursor.y)) {
+            if wake.outside_hover_cursor.is_some_and(|last| last != (cursor.x,cursor.y)) || wake.face_moved(cursor) {
                 ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
             }
             let over_pill_edge=!down && wake.pill_edge_contains(cursor);
@@ -824,11 +832,13 @@ impl Window {
         Some(r)
     }
 
-    pub fn watch_outside_hover(&mut self, pill_hit: Option<eframe::egui::Rect>, cursor: Option<(i32,i32)>, ppp: f32, dock: crate::model::Dock) {
+    pub fn watch_outside_hover(&mut self, pill_hit: Option<eframe::egui::Rect>, cursor: Option<(i32,i32)>,
+        face: Option<(crate::app::GazeWatch, (i32,i32))>, ppp: f32, dock: crate::model::Dock) {
         // 只唤醒悬停检查，原生点击区域仍按可见轮廓处理。
         let mut wake = self.crop.drag_wake.lock().unwrap_or_else(|e|e.into_inner());
         wake.pill_edge = pill_hit.and_then(|hit|collapsed_pill_edge(hit,ppp,dock));
         wake.outside_hover_cursor = cursor;
+        wake.face = face.map(|(gaze, point)| (gaze, point, ppp));
     }
 
     pub fn request_crop(&mut self, bounds:Option<eframe::egui::Rect>, transitioning:bool) {
@@ -1268,6 +1278,22 @@ impl Drop for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dabai_gaze_wake_respects_per_monitor_dpi_and_negative_desktop_coordinates() {
+        use eframe::egui::{pos2, vec2, Rect};
+        let face = Rect::from_center_size(pos2(310., 15.), vec2(100., 46.));
+        let gaze = crate::app::GazeWatch::at(face, face.center());
+        let screen_sample = (-1200, -240);
+        for ppp in [1., 1.5, 2.] {
+            let wake = PointerWake { face: Some((gaze, screen_sample, ppp)), ..Default::default() };
+            let screen = |dx| POINT { x: screen_sample.0 + dx, y: screen_sample.1 };
+            assert!(!wake.face_moved(screen(0)));
+            assert_eq!(wake.face_moved(screen(2)), ppp < 2.);
+            assert!(wake.face_moved(screen(-12)));
+            assert!(!PointerWake::default().face_moved(screen(-12)), "no live portrait");
+        }
+    }
     static NATIVE_STATE_LOCK:Mutex<()>=Mutex::new(());
 
     #[test]

@@ -174,6 +174,7 @@ impl App {
             let h = item.height(self.settings.clock_seconds);
             let mid = y + h / 2.0;
             match item {
+                SideItem::Pet if !self.open && self.hud_notice.is_some() => {},
                 SideItem::Pet => {
                     let face=c.shifted(0.,mid-15.).scaled(cx,15.,0.72);
                     if !self.open {

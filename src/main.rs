@@ -1081,8 +1081,9 @@ impl eframe::App for Shell {
             let pill_hover=(!self.hidden && out.resident_clip.is_some()
                 && self.app.settings.island_shape==daozai::model::IslandShape::Pill).then_some(out.hit);
             let outside_hover_cursor=env.desktop_cursor.filter(|_| !self.hidden && out.watch_outside_hover);
+            let face_cursor=out.face_gaze.zip(env.desktop_cursor).filter(|_| !self.hidden);
             let hover_start=Instant::now();
-            native.watch_outside_hover(pill_hover,outside_hover_cursor,ppp,self.app.settings.dock);
+            native.watch_outside_hover(pill_hover,outside_hover_cursor,face_cursor,ppp,self.app.settings.dock);
             let now=Instant::now();
             native_cost=now-native_start;
             window_timings=Some((timings,hover_start-repaint_start,now-hover_start));

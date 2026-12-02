@@ -285,6 +285,7 @@ impl App {
     }
     /// 对比新旧快照，记录一次性动效并按需在岛上提示。
     pub(crate) fn track_wireless_changes(&mut self,next:&[Device]) {
+        use crate::extras::WirelessEvent;
         let now=self.t;
         self.wireless_seen_at.retain(|id,_|next.iter().any(|d|d.connected&&d.id==*id));
         for device in next.iter().filter(|d|d.connected) {self.wireless_seen_at.entry(device.id.clone()).or_insert(now);}
@@ -296,13 +297,13 @@ impl App {
             let was=fx.last_charge;
             let mut events=vec![];
             match (was.map(|r|r.charging),r.charging) {
-                (Some(false),Some(true))=>{fx.plug=Some(now);fx.unplug=None;events.push("开始充电");}
+                (Some(false),Some(true))=>{fx.plug=Some(now);fx.unplug=None;events.push(WirelessEvent::Charging);}
                 (Some(true),Some(false))=>{fx.unplug=Some(now);fx.plug=None;}
                 _=>{}
             }
             if let Some(charging)=r.charging {
                 if r.percent==100&&was.is_some_and(|r|r.level<100&&(r.charging||charging)) {
-                    fx.full=Some(now);events.push("已充满，可以拔掉了");
+                    fx.full=Some(now);events.push(WirelessEvent::Full);
                 }
                 fx.last_charge=Some(ChargeReport{charging,level:r.percent,at:r.observed});
             }
@@ -319,30 +320,23 @@ impl App {
                 fx.last_level=Some((r.source,r.percent));
                 if !charging(device,Some(fx))&&new_band<2&&(old.is_none()||new_band<old_band) {
                     fx.nudge=Some(now);
-                    events.push(if new_band==0 {"电量即将耗尽，请尽快充电"} else {"电量偏低"});
+                    events.push(if new_band==0 {WirelessEvent::CriticalBattery} else {WirelessEvent::LowBattery});
                 }
             }
             for event in events {self.battery_alert(device,event);}
         }
     }
     /// 电量事件提示：同一台设备的同一件事 10 分钟内只提示一次。
-    fn battery_alert(&mut self,device:&Device,event:&'static str) {
+    fn battery_alert(&mut self,device:&Device,event:crate::extras::WirelessEvent) {
         if !self.settings.bluetooth_battery_notifications||!self.module_on(BLUETOOTH_PAGE) {return;}
         let key=(device.id.clone(),event);
         if self.wireless_alerted.get(&key).is_some_and(|at|self.t-at<600.0) {return;}
         self.wireless_alerted.insert(key,self.t);
         let Some(level)=device.battery else {return};
-        let event=match event {
-            "开始充电"=>crate::tr!("开始充电", "Started charging"),
-            "已充满，可以拔掉了"=>crate::tr!("已充满，可以拔掉了", "Fully charged"),
-            "电量即将耗尽，请尽快充电"=>crate::tr!("电量即将耗尽，请尽快充电", "Battery critical. Charge soon."),
-            "电量偏低"=>crate::tr!("电量偏低", "Low battery"),
-            _=>event,
-        };
         self.enqueue_alert(crate::extras::Alert{
             source:crate::extras::AlertSource::Internal,title:"蓝牙设备".into(),
-            body:format!("{} · {event} · {}",device.name,battery_percent(level,device.reading.as_ref())),page:BLUETOOTH_PAGE,at:self.t,duration:2.6,
-            bluetooth:Some((device.kind,true)),meeting:None,unread:None,
+            body:format!("{} · {} · {}",device.name,event.status(),battery_percent(level,device.reading.as_ref())),page:BLUETOOTH_PAGE,at:self.t,duration:2.6,
+            bluetooth:Some((device.kind,event)),meeting:None,unread:None,
         },false);
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "3.0.1"
+version = "3.0.2"
 edition = "2021"
 license = "MIT"
 description = "大白的岛-灵动胶囊 · Windows 桌面助手"

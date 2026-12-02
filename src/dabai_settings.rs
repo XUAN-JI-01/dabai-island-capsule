@@ -152,7 +152,7 @@ impl App {
                         }
                         let painter = ui.painter().with_clip_rect(art.intersect(ui.clip_rect()));
                         crate::dabai_face::preview(&painter, art, i, !ui.visuals().dark_mode,
-                            blink.map_or(0.0, |phase| (phase * std::f32::consts::PI).sin()));
+                            blink.map_or(0.0, |phase| (phase * std::f32::consts::PI).sin()), response.hover_pos());
                     }
                     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,*name));
                     if response.clicked() {

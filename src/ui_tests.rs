@@ -2894,7 +2894,7 @@ fn island_lyrics_arrive_just_before_vocals_and_finish_fading_before_the_timestam
 }
 
 #[test]
-fn expanded_and_segmented_lyrics_share_the_early_display_time(){
+fn expanded_and_resident_lyrics_share_the_early_display_time(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_lyrics=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:9.8,duration:120.0,playing:true,..Default::default()};
@@ -2904,15 +2904,7 @@ fn expanded_and_segmented_lyrics_share_the_early_display_time(){
     assert_eq!(next.galley.job.sections[0].format.font_id.size,12.0,"展开歌词也应在开唱前高亮下一句");
     h.hover(Pos2::new(WIN_W-2.0,WIN_H-2.0),5.0);
     assert!(!h.app.open);
-    let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光。清晨穿过街角，夜色落入窗前，沿途的风景仍在眼前。";
-    h.media.position=6.0;h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
-    for _ in 0..60{h.frame(vec![]);}
-    let shown=|h:&H|h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if line.contains(t.galley.text())&&!t.galley.text().is_empty()=>Some(t.galley.text().to_owned()),_=>None}).unwrap();
-    let first=shown(&h);
-    assert!(first.chars().count()<line.chars().count(),"样例必须触发单行分段");
-    let boundary=5.0+10.0*first.chars().count()as f64/line.chars().count()as f64;
-    h.media.position=boundary-0.2;for _ in 0..30{h.frame(vec![]);}
-    assert_ne!(shown(&h),first,"长句的后半段也应使用相同的提前量");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()=="下一句")));
 }
 
 #[test]
@@ -2932,48 +2924,56 @@ fn lyric_short_gap_and_line_switch_keep_text_visible(){
 }
 
 #[test]
-fn island_lyrics_share_the_resident_row_and_grow_with_the_line(){
+fn island_lyrics_share_a_fixed_viewport_and_keep_neighboring_icons_still(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_lyrics=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:7.0,duration:120.0,playing:true,..Default::default()};
-    let mut widths = Vec::new();
+    let mut geometry = Vec::new();
     for line in ["晚风","愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光","晚风"] {
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
         for _ in 0..90 {
             h.frame(vec![]);
         }
-        let text=h.shapes.iter().find_map(|shape|match &shape.shape {
-            egui::Shape::Text(text) if !text.galley.text().is_empty() && line.contains(text.galley.text())=>Some(text),_=>None,
-        }).expect("岛上应显示当前歌词的一段");
-        widths.push(h.app.current_width());
+        let (text, clip)=h.shapes.iter().find_map(|shape|match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text()==line=>Some((text,shape.clip_rect)),_=>None,
+        }).expect("显示完整单行并在歌词槽内裁剪");
         let clock=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()=="09:41"=>Some(t.visual_bounding_rect()),_=>None}).unwrap();
-        let bounds=text.visual_bounding_rect();
+        let bounds=text.visual_bounding_rect().intersect(clip);
         assert!((clock.center().y-bounds.center().y).abs()<5.0 && clock.right()+4.0<bounds.left(),"时钟和歌词应在同一行并留有间距");
-        assert!(!text.galley.elided,"显示段应完整显示");
-        assert_eq!(text.galley.rows.len(),1,"每次只显示一段歌词");
+        assert!(!text.galley.elided);
+        assert_eq!(text.galley.rows.len(),1);
         assert!((h.hit.height()-(crate::app::BAR_H+4.0)).abs()<0.1,"岛应保持单行高度");
-        assert!(h.hit.contains_rect(bounds),"文字应完整显示在岛内");
+        assert!(h.hit.contains_rect(bounds));
+        geometry.push((h.app.current_width(), clip, clock, h.app.resident.current().x.clone()));
     }
-    assert!(widths[1] > widths[0]+80.0 && (widths[2]-widths[0]).abs()<1.0,"胶囊应随句长伸缩");
+    assert!(geometry.windows(2).all(|pair| pair[0]==pair[1]),"切换长短句时，外框、歌词槽与所有常驻项都必须原位");
 }
 
 #[test]
-fn island_lyric_segments_follow_playback_pause_and_seek(){
+fn island_lyric_marquee_follows_playback_pause_and_seek(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.island_lyrics=true;
     let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光。清晨穿过街角，夜色落入窗前，沿途的风景仍在眼前。";
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:6.0,duration:120.0,playing:true,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
-    let shown=|h:&H|h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t)=>Some(t.galley.text().to_owned()),_=>None}).unwrap();
-    for _ in 0..90 {h.frame(vec![]);}let first=shown(&h);
-    h.media.position=14.0;for _ in 0..30 {h.frame(vec![]);}let last=shown(&h);
-    assert_ne!(first,last,"播放到后半句时应切换显示段");
-    assert_eq!(format!("{first}{last}"),line,"前后显示段应覆盖完整歌词");
+    let offset=|h:&H|h.shapes.iter().find_map(|s|match &s.shape {
+        egui::Shape::Text(t) if t.galley.text()==line => Some(s.clip_rect.left() - t.pos.x),
+        _=>None
+    }).unwrap();
+    for _ in 0..90 {h.frame(vec![]);}
+    h.media.position=6.1;h.frame(vec![]);let first=offset(&h);
+    for _ in 0..12 {h.frame(vec![]);}
+    if crate::bar_layout::animations_enabled() { assert!(offset(&h)>first+2.0, "两次播放器采样之间也应连续滚动"); }
+    h.media.position=9.0;h.frame(vec![]);let later=offset(&h);
+    if crate::bar_layout::animations_enabled() { assert!(later > first + 30.0); }
     h.media.playing=false;for _ in 0..120 {h.frame(vec![]);}
     assert!(h.app.island_lyric().is_none(),"暂停时应恢复常驻形态");
-    h.media.playing=true;for _ in 0..30 {h.frame(vec![]);}assert_eq!(shown(&h),last,"继续播放时应恢复对应显示段");
-    h.media.position=6.0;for _ in 0..30 {h.frame(vec![]);}assert_eq!(shown(&h),first,"拖回前半句应恢复对应显示段");
-    h.media.position=16.0;for _ in 0..30 {h.frame(vec![]);}assert_eq!(shown(&h),"下一句");
+    h.media.playing=true;for _ in 0..120 {h.frame(vec![]);}
+    h.media.position=8.0;h.frame(vec![]);h.media.position=9.0;h.frame(vec![]);
+    assert!((offset(&h)-later).abs()<0.1);
+    h.media.position=6.1;h.frame(vec![]);assert!((offset(&h)-first).abs()<0.1);
+    h.media.position=16.0;for _ in 0..30 {h.frame(vec![]);}
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="下一句")));
 }
 
 #[test]
@@ -3010,15 +3010,20 @@ fn island_lyrics_keep_title_fallback_and_intro_and_gaps(){
 }
 
 #[test]
-fn island_lyrics_title_fallback_shows_cover_and_elides_long_names(){
+fn island_lyrics_title_fallback_shows_cover_and_scrolls_long_names_without_a_timeline(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.settings.minimal=true;h.app.settings.island_lyrics=true;
     h.media=crate::smtc::NowPlaying{title:"没有歌词的钢琴曲".repeat(20),artist:"示例演奏者".into(),playing:true,artwork:Some(std::sync::Arc::new(egui::ColorImage::new([8,8],egui::Color32::BLUE))),..Default::default()};
     for _ in 0..90 {h.frame(vec![]);}
-    let text=h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==h.media.title=>Some(t),_=>None}).expect("无歌词时应绘制当前歌名");
+    let title_rect=|h:&H|h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==h.media.title=>Some((t.clone(),s.clip_rect)),_=>None}).unwrap();
+    let (text,clip)=title_rect(&h);
     assert_eq!(text.galley.rows.len(),1,"长歌名只显示一行");
-    assert!(text.galley.elided,"长歌名应在末尾省略");
-    assert!(h.region.contains_rect(text.visual_bounding_rect()),"长歌名不能超出岛体");
+    assert!(!text.galley.elided && text.galley.size().x > clip.width());
+    assert!(h.region.contains_rect(text.visual_bounding_rect().intersect(clip)));
+    for _ in 0..45 {h.frame(vec![]);}
+    let (later,next_clip)=title_rect(&h);
+    assert_eq!(clip,next_clip);
+    if crate::bar_layout::animations_enabled() { assert!(later.pos.x<text.pos.x-10.0); }
     let cover=h.app.music_artwork.as_ref().unwrap().1.id();
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r)if r.brush.as_ref().is_some_and(|b|b.fill_texture_id==cover)&&h.region.contains_rect(r.rect))),"无歌词时仍应绘制封面");
 }
@@ -5094,49 +5099,92 @@ fn mascot_and_album_share_the_single_line_lyric_island(){
     assert!(h.app.resident.current().x[crate::bar_layout::PET].is_some() && h.hit.contains_rect(bounds));
 }
 
-#[test]
-fn singing_microphone_moves_relative_to_the_face_and_disappears_on_pause(){
-    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.app.settings.pet=true;
-    h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,duration:120.0,..Default::default()};
-    for _ in 0..120 {h.frame(vec![]);}
-    let head=|shapes:&[egui::epaint::ClippedShape]|shapes.iter().find_map(|s|match &s.shape {
-        egui::Shape::Circle(circle) if (circle.radius-2.6).abs()<0.01=>Some(circle.center),_=>None,
-    });
-    let mut offsets=Vec::new();
-    for _ in 0..120 {
-        h.frame(vec![]);
-        let head=head(&h.shapes).expect("演唱应显示球头麦克风");
-        let eyes:Vec<_>=h.shapes.iter().filter_map(|s|match &s.shape {
-            egui::Shape::Path(p) if p.points.len()==13 && (p.stroke.width-2.8).abs()<0.01=>Some(p.points.iter().map(|p|p.y).sum::<f32>()/13.0),_=>None,
-        }).collect();
-        assert_eq!(eyes.len(),2);offsets.push(head.y-(eyes[0]+eyes[1])/2.0);
+#[derive(Default)]
+struct ResidentFaceArt {
+    eyes: Vec<Rect>,
+    earcups: Vec<Rect>,
+}
+
+fn resident_face_art(h: &H) -> ResidentFaceArt {
+    let win = Rect::from_min_size(Pos2::ZERO, egui::vec2(WIN_W, WIN_H));
+    let panel = h.app.island_rect(win, h.app.w.pos, h.app.h.pos);
+    // A compact notification next to the lyric lane recentres the group.
+    // The hit rectangle is the resident panel's actual translated position.
+    let center_x = h.hit.center().x;
+    let x = if h.app.hud_notice.is_some() && !h.app.compact_notices() {
+        center_x - panel.width()/2. + h.app.pet_space()/2.
+    } else {
+        let fit = if h.app.notice.is_some() { 1. } else { h.app.resident_fit() };
+        center_x + h.app.resident.position(crate::bar_layout::PET) * fit
+    };
+    let slot = Rect::from_center_size(egui::pos2(x, panel.center().y), egui::vec2(47., panel.height()));
+    let mut art = ResidentFaceArt::default();
+    for shape in &h.shapes {
+        let painted = shape.shape.visual_bounding_rect();
+        if !slot.contains_rect(painted) || !shape.clip_rect.contains_rect(painted) { continue; }
+        match &shape.shape {
+            // Eye contours have paired upper/lower samples with antialias rings.
+            // The triangle fans for hearts, confetti and other accents have an
+            // additional centre vertex. Text and image quads are smaller meshes.
+            egui::Shape::Mesh(mesh) if mesh.vertices.len() >= 48 && mesh.vertices.len()%2 == 0
+                && mesh.indices.len() > 64 && mesh.texture_id == egui::TextureId::default()
+                && mesh.vertices.iter().all(|v| v.uv == egui::epaint::WHITE_UV) => art.eyes.push(painted),
+            egui::Shape::Rect(r) if r.rect.height() > r.rect.width()*1.5 => {
+                let [red, green, blue, alpha] = r.fill.to_srgba_unmultiplied();
+                if alpha > 150 && green.saturating_sub(red)>45 && blue.saturating_sub(green)>8 {
+                    art.earcups.push(r.rect);
+                }
+            }
+            _ => {}
+        }
     }
-    if crate::bar_layout::animations_enabled(){
-        let range=offsets.iter().copied().fold(f32::NEG_INFINITY,f32::max)-offsets.iter().copied().fold(f32::INFINITY,f32::min);
-        assert!(range>0.4,"麦克风需要有独立动态");
-    }
-    h.media.playing=false;for _ in 0..90 {h.frame(vec![]);}
-    assert!(head(&h.shapes).is_none(),"暂停后应收起麦克风");
+    assert!(h.ctx.tex_manager().read().allocated().all(|(_, meta)| meta.name != "daozai-expressions"),
+        "the native face must not allocate the legacy sprite sheet");
+    art
 }
 
 #[test]
-fn music_mascot_puts_away_the_microphone_during_notices_and_their_fade_out(){
+fn mascot_vector_music_headphones_stay_level_and_disappear_on_pause(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.app.settings.pet=true;
+    h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,duration:120.0,..Default::default()};
+    for _ in 0..120 {h.frame(vec![]);}
+    let initial=resident_face_art(&h);
+    assert_eq!(initial.eyes.len(),2);
+    assert_eq!(initial.earcups.len(),2);
+    assert_eq!(initial.earcups[0].center().y, initial.earcups[1].center().y);
+    for _ in 0..60 {
+        h.frame(vec![]);
+        assert_eq!(resident_face_art(&h).earcups, initial.earcups, "music must not lift the head");
+    }
+    h.media.playing=false;for _ in 0..90 {h.frame(vec![]);}
+    let paused=resident_face_art(&h);
+    assert_eq!(paused.eyes.len(),2);
+    assert!(paused.earcups.is_empty(),"暂停后应摘下耳机");
+}
+
+#[test]
+fn mascot_vector_music_yields_to_system_notices_through_their_exit(){
     use crate::extras::PetState;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.settings.pet=true;h.app.settings.island_lyrics=true;
+    h.app.settings.system_hud=true;h.app.settings.input_language_hud=true;h.app.settings.bluetooth_notifications=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,position:7.0,duration:120.0,..Default::default()};
     h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc("[00:05]晚风吹过了山岗\n[00:15]下一句"));
-    let microphone=|h:&H|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c)if(c.radius-2.6).abs()<0.01));
     for _ in 0..90{h.frame(vec![]);}
-    assert_eq!(h.app.pet_state(),PetState::Music);assert!(microphone(&h));
+    assert_eq!(h.app.pet_state(),PetState::Music);assert_eq!(resident_face_art(&h).earcups.len(),2);
     for (title,body) in [("大写锁定","已开启"),("大写锁定","已关闭"),("键盘输入语言","中文"),("系统音量","音量 60%"),("网络连接","Wi-Fi · 已连接"),("电源已连接","当前电量 80%"),("蓝牙设备","耳机")]{
         h.app.alert(title,body,5,false);
-        for _ in 0..60{h.frame(vec![]);assert_eq!(h.app.pet_state(),PetState::Awake,"{title} 出现时应使用普通表情");assert!(!microphone(&h),"{title} 期间不能带着演唱道具");}
-        h.t+=2.0;h.frame(vec![]);
+        for _ in 0..36 { h.frame(vec![]); }
+        let notice = resident_face_art(&h);
+        assert_eq!(h.app.pet_state(), PetState::Awake);
+        assert_eq!(notice.eyes.len(), 2, "{title} should paint its own expression");
+        assert!(notice.earcups.is_empty(), "{title} must take priority over music");
+        h.t+=h.app.notice.as_ref().unwrap().duration;h.frame(vec![]);
         assert!(h.app.notice.is_none());
-        assert_eq!(h.app.pet_state(),PetState::Awake,"提示淡出期间也不能提前开始演唱");assert!(!microphone(&h));
+        assert_eq!(h.app.pet_state(),PetState::Awake,"提示淡出期间也不能提前进入听歌表情");
+        assert!(resident_face_art(&h).earcups.is_empty());
         for _ in 0..90{h.frame(vec![]);}
-        assert_eq!(h.app.pet_state(),PetState::Music);assert!(microphone(&h),"提示完全结束后应恢复听歌动作");
+        assert_eq!(h.app.pet_state(),PetState::Music);assert_eq!(resident_face_art(&h).earcups.len(),2,"提示完全结束后应恢复听歌动作");
         assert!(h.media.playing);assert!(h.app.island_lyric().is_some());
     }
     h.app.pet.react(PetState::Satisfied);h.app.alert("大写锁定","已开启",5,false);h.frame(vec![]);
@@ -5144,26 +5192,25 @@ fn music_mascot_puts_away_the_microphone_during_notices_and_their_fade_out(){
 }
 
 #[test]
-fn music_mascot_plays_new_expressions_and_resumes_after_interruptions(){
+fn mascot_vector_music_resumes_after_interruptions_and_stops_when_disabled(){
     use crate::extras::PetState;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.app.settings.pet=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,duration:300.0,..Default::default()};
-    for _ in 0..1080 {h.frame(vec![]);}
-    let expression=h.app.pet.expressions.current().expect("听歌状态也应显示新表情");
+    let settle = |h: &mut H| for _ in 0..65 { h.frame(vec![]); };
+    settle(&mut h);
     assert_eq!(h.app.pet_state(),PetState::Music);
-    let atlas=h.ctx.tex_manager().read().allocated().find_map(|(id,meta)|(meta.name=="daozai-expressions").then_some(*id)).unwrap();
-    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Mesh(mesh)if mesh.texture_id==atlas)));
-    h.app.alert("系统音量","音量 60%",5,false);h.frame(vec![]);
-    assert_eq!(h.app.pet_state(),PetState::Awake);assert!(h.app.pet.expressions.current().is_none());
-    for _ in 0..300 {h.frame(vec![]);if h.app.pet_state()==PetState::Music {break;}}
-    assert_eq!(h.app.pet.expressions.current(),Some(expression),"通知结束后继续原来的听歌表情");
-    h.media.playing=false;h.frame(vec![]);assert!(h.app.pet.expressions.current().is_none());
-    for _ in 0..60 {h.frame(vec![]);}
-    h.media.playing=true;h.frame(vec![]);assert_eq!(h.app.pet.expressions.current(),Some(expression));
-    h.app.pomo.running=true;h.frame(vec![]);assert_eq!(h.app.pet_state(),PetState::Focused);
-    assert!(h.app.pet.expressions.current().is_none());
-    h.app.pomo.running=false;h.frame(vec![]);assert_eq!(h.app.pet.expressions.current(),Some(expression));
-    h.app.settings.pet=false;h.frame(vec![]);assert!(h.app.pet.expressions.current().is_none());
+    assert_eq!(resident_face_art(&h).earcups.len(),2);
+    h.app.alert("系统音量","音量 60%",5,false);settle(&mut h);
+    assert_eq!(h.app.pet_state(),PetState::Awake);assert!(resident_face_art(&h).earcups.is_empty());
+    h.t+=3.;settle(&mut h);
+    assert_eq!(resident_face_art(&h).earcups.len(),2);
+    h.media.playing=false;settle(&mut h);assert!(resident_face_art(&h).earcups.is_empty());
+    h.media.playing=true;settle(&mut h);assert_eq!(resident_face_art(&h).earcups.len(),2);
+    h.app.pomo.running=true;settle(&mut h);assert_eq!(h.app.pet_state(),PetState::Focused);
+    let focus = resident_face_art(&h);
+    assert!(focus.earcups.is_empty() && focus.eyes.len() == 2);
+    h.app.pomo.running=false;settle(&mut h);assert_eq!(resident_face_art(&h).earcups.len(),2);
+    h.app.settings.pet=false;settle(&mut h);assert!(resident_face_art(&h).eyes.is_empty());
 }
 
 #[test]
@@ -5232,18 +5279,21 @@ fn mascot_system_idle_wakes_once_then_follows_pointer(){
     for _ in 0..60 {h.frame(vec![]);}assert_eq!(h.app.pet_state(),PetState::Curious);assert!(!h.app.open);
 }
 #[test]
-fn mascot_feedback_plays_beside_notice_and_respects_switches(){
+fn mascot_vector_feedback_plays_beside_notice_and_respects_switches(){
     use crate::extras::PetState;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.frame(vec![]);
     h.app.drink_water();h.app.alert("待办到时间了","测试提醒",4,false);
     for _ in 0..60 {h.frame(vec![]);}assert_eq!(h.app.pet_state(),PetState::Satisfied);
     assert!(h.app.notice.is_some());
-    let atlas=h.ctx.tex_manager().read().allocated().find_map(|(id,meta)|(meta.name=="daozai-expressions").then_some(*id)).expect("表情图集已加载");
-    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Mesh(mesh) if mesh.texture_id==atlas)),"通知期间大白的岛-灵动胶囊仍应可见");
+    assert_eq!(resident_face_art(&h).eyes.len(), 2, "通知期间应在胶囊的头像槽绘出双眼");
     for _ in 0..240 {h.frame(vec![]);}assert_eq!(h.app.pet_state(),PetState::Awake);
     h.app.notice=None;for _ in 0..240 {h.frame(vec![]);}assert_eq!(h.app.pet_state(),PetState::Awake);
     h.app.drink_water();h.app.settings.minimal=true;h.frame(vec![]);assert!(h.app.pet.reaction.is_none());
+    for _ in 0..65 { h.frame(vec![]); }
+    assert!(resident_face_art(&h).eyes.is_empty());
     h.app.settings.minimal=false;h.app.settings.pet=false;h.app.drink_water();h.frame(vec![]);assert!(h.app.pet.reaction.is_none());
+    for _ in 0..65 { h.frame(vec![]); }
+    assert!(resident_face_art(&h).eyes.is_empty());
 }
 
 #[test]
@@ -5286,29 +5336,37 @@ fn mascot_expression_gallery(){
 }
 
 #[test]
-fn mascot_atlas_respects_visibility_and_skin_switches(){
-    use crate::pet_expressions::Expression;
+fn mascot_vector_gallery_respects_visibility_and_skin_switches(){
+    use crate::model::Skin;
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.app.settings.pet=true;h.app.settings.minimal=false;
     for _ in 0..90 {h.frame(vec![]);}
-    for skin in [crate::model::Skin::Classic,crate::model::Skin::Cream,crate::model::Skin::GlassLight] {
+    let image_textures = |h: &H| {
+        let manager = h.ctx.tex_manager();
+        let mut images: Vec<_> = manager.read().allocated().filter(|(id,_)| **id != egui::TextureId::default())
+            .map(|(_, info)| (info.name.clone(), info.size)).collect();
+        images.sort();
+        images
+    };
+    let original_images = image_textures(&h);
+    for skin in [Skin::Classic, Skin::Cream, Skin::GlassLight, Skin::Liquid] {
         h.app.settings.skin=skin;
-        for expression in Expression::ALL {
-            h.app.pet.expressions.play(expression);for _ in 0..30 {h.frame(vec![]);}
-            assert_eq!(h.app.pet.expressions.current(),Some(expression));
-            let atlas=h.ctx.tex_manager().read().allocated().find_map(|(id,meta)|(meta.name=="daozai-expressions").then_some(*id)).unwrap();
-            let drawn=h.shapes.iter().find_map(|shape|match &shape.shape {
-                egui::Shape::Mesh(mesh) if mesh.texture_id==atlas=>Some(mesh),_=>None,
-            }).expect("新表情应画在常驻岛上");
-            assert!(h.region.contains_rect(drawn.calc_bounds()),"新表情不能撑出岛体");
-            // 每个表情单独一张序列图：横向铺满整张，纹理只有一列大小。
-            assert!(drawn.vertices[0].uv.x.abs()<0.001);
-            assert_eq!(h.ctx.tex_manager().read().meta(atlas).unwrap().size,[144,1440],"只保留正在播放的表情");
+        for (face, name) in crate::dabai_face::NAMES.iter().enumerate() {
+            h.app.react_face(face);
+            for _ in 0..30 {h.frame(vec![]);}
+            assert_eq!(h.app.pet.dabai_face, face);
+            let eyes = resident_face_art(&h).eyes;
+            assert_eq!(eyes.len(), 2, "{skin:?} 应在常驻头像槽画出{name}的双眼");
+            assert!(eyes.iter().all(|eye| h.region.contains_rect(*eye)), "{name}不能撑出岛体");
+            assert_eq!(image_textures(&h), original_images, "切换到{skin:?}的{name}不应加载纹理");
         }
     }
-    h.app.settings.pet=false;h.frame(vec![]);assert!(h.app.pet.expressions.current().is_none());
-    h.app.settings.pet=true;h.app.pet.expressions.play(Expression::Heart);h.app.settings.minimal=true;
-    h.frame(vec![]);assert!(h.app.pet.expressions.current().is_none());
+    h.app.settings.pet=false;
+    for _ in 0..65 { h.frame(vec![]); }
+    assert!(resident_face_art(&h).eyes.is_empty());
+    h.app.settings.pet=true;h.app.react_face(20);h.app.settings.minimal=true;
+    for _ in 0..65 { h.frame(vec![]); }
+    assert!(resident_face_art(&h).eyes.is_empty());
 }
 
 #[test]
@@ -5656,7 +5714,7 @@ fn starting_timer_keeps_lyrics_album_and_mascot_with_a_compact_countdown(){
 }
 
 #[test]
-fn timer_keeps_the_existing_lyric_segments_and_content_bounds(){
+fn timer_keeps_the_existing_lyric_marquee_and_content_bounds(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let line="愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光";
     for pet in [true,false] {
@@ -5664,13 +5722,13 @@ fn timer_keeps_the_existing_lyric_segments_and_content_bounds(){
         h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:6.0,duration:120.0,playing:true,..Default::default()};
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
         let shown=|h:&H|h.shapes.iter().find_map(|s|match &s.shape {
-            egui::Shape::Text(t) if !t.galley.text().is_empty() && line.contains(t.galley.text())=>Some((t.galley.text().to_owned(),t.visual_bounding_rect(),t.galley.rows.len(),t.galley.elided)),_=>None,
+            egui::Shape::Text(t) if t.galley.text()==line=>Some((t.galley.text().to_owned(),t.visual_bounding_rect().intersect(s.clip_rect),t.galley.rows.len(),t.galley.elided)),_=>None,
         }).unwrap();
         for position in [6.0,14.0] {
             h.media.position=position;h.app.pomo.running=false;
             for _ in 0..90 {h.frame(vec![]);}let expected=shown(&h).0;
             h.app.pomo.running=true;for _ in 0..120 {h.frame(vec![]);}
-            let (text,bounds,rows,elided)=shown(&h);assert_eq!(text,expected,"计时不应改变歌词分段");
+            let (text,bounds,rows,elided)=shown(&h);assert_eq!(text,expected,"计时不应改变当前歌词");
             assert_eq!(rows,1);assert!(!elided);
             let secs=h.app.pomo.remaining.ceil() as u32;let countdown=format!("{:02}:{:02}",secs/60,secs%60);
             let timer=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()==countdown=>Some(t.visual_bounding_rect()),_=>None}).unwrap();
@@ -5925,11 +5983,11 @@ fn bluetooth_notices_track_multiple_devices_independently(){
     h.bt.push(keyboard.clone());h.t=3.0;h.frame(vec![]);
     let notice=h.app.notice.as_ref().unwrap();
     assert_eq!(notice.body,"QingLong 87");
-    assert_eq!(notice.bluetooth,Some((crate::bt::DeviceKind::Keyboard,true)));
+    assert_eq!(notice.bluetooth,Some((crate::bt::DeviceKind::Keyboard,crate::extras::WirelessEvent::Connected)));
     h.t=7.0;h.bt=vec![keyboard];h.frame(vec![]);
     let notice=h.app.notice.as_ref().unwrap();
     assert_eq!(notice.body,"Shokz · 已断开");
-    assert_eq!(notice.bluetooth,Some((crate::bt::DeviceKind::Bone,false)));
+    assert_eq!(notice.bluetooth,Some((crate::bt::DeviceKind::Bone,crate::extras::WirelessEvent::Disconnected)));
 }
 
 #[test]
@@ -6068,7 +6126,8 @@ fn full_notifications_return_when_island_lyrics_are_not_visible(){
         if music {h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),playing:true,duration:120.0,..Default::default()};}
         for _ in 0..90{h.frame(vec![]);}h.app.alert("大写锁定","已开启",5,false);for _ in 0..60{h.frame(vec![]);}
         for label in ["大写锁定","已开启"]{assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label&&t.opacity_factor>0.9&&s.clip_rect.contains(t.visual_bounding_rect().center()))),"非岛上歌词状态应直接显示通知文案：{label}");}
-        assert!((h.app.current_width()-crate::app::HUD_W-44.0).abs()<1.0,"完整提示保留吉祥物与文案的宽度");
+        assert!((h.app.current_width() - crate::extras::KEYBOARD_HUD_WIDTH - h.app.pet_space()).abs() < 1.0,
+            "完整键盘提示为文案和大白各自预留宽度");
     }
 }
 
@@ -6284,9 +6343,17 @@ fn bluetooth_notification_keeps_its_full_message_outside_lyric_mode(){
     h.app.alert("蓝牙设备","OpenMove by Shokz · 电量 80%",5,false);
     for _ in 0..60 {h.frame(vec![]);}
     assert!((h.app.current_width()-crate::app::HUD_W-h.app.pet_space()).abs()<1.0);
-    assert!(h.region.height()>60.0,"两行蓝牙提示保持完整高度");
-    h.click_notice_badge();
-    for label in ["OpenMove by Shokz","已连接","80%"]{assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label)),"点击后可查看设备信息：{label}");}
+    assert!((h.app.h.pos-crate::app::BAR_H).abs()<0.25);
+    let labels = ["OpenMove by Shokz", "已连接", "80%"].map(|label| {
+        h.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text() == label
+                && s.clip_rect.contains_rect(text.visual_bounding_rect()) => Some(text.visual_bounding_rect()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("the full device label must be visible: {label}"))
+    });
+    for pair in labels.windows(2) {
+        assert!(pair[0].right() < pair[1].left() && (pair[0].center().y-pair[1].center().y).abs() < 1.5);
+    }
 }
 
 #[test]

@@ -1,5 +1,69 @@
 use crate::anim::{self, Spring};
-use eframe::egui::Vec2;
+use eframe::egui::{Pos2, Rect, Vec2};
+use std::cell::Cell;
+
+/// The native window already samples the desktop cursor for drag and hover.
+/// Reuse that sample without generating input events over other applications.
+pub(crate) struct FramePointer {
+    position: Option<Pos2>,
+    pub(crate) watch: Cell<Option<GazeWatch>>,
+    pub(crate) moving: Cell<bool>,
+    pub(crate) blinking: Cell<bool>,
+}
+
+impl FramePointer {
+    pub(crate) fn new(position: Option<Pos2>) -> Self {
+        Self { position, watch: Cell::new(None), moving: Cell::new(false), blinking: Cell::new(false) }
+    }
+}
+
+/// Offset from the visible face in logical window points. Keeping the offset
+/// relative makes cropped windows and monitors with negative origins equivalent.
+#[derive(Clone, Copy)]
+pub struct GazeWatch {
+    delta: Vec2,
+    reach: f32,
+    pub(crate) direction: Vec2,
+}
+
+impl GazeWatch {
+    pub(crate) fn at(rect: Rect, cursor: Pos2) -> Self {
+        let delta = cursor - rect.center();
+        let reach = (rect.width() * 0.48).max(1.);
+        Self { delta, reach, direction: Self::direction(delta, reach) }
+    }
+
+    fn direction(delta: Vec2, reach: f32) -> Vec2 {
+        delta / (delta.length_sq() + reach * reach).sqrt()
+    }
+
+    pub(crate) fn moved_by(self, logical_delta: Vec2) -> bool {
+        // Less than a fraction of a displayed pixel. Radial motion far away
+        // usually leaves the eyes exactly where they were.
+        (Self::direction(self.delta + logical_delta, self.reach) - self.direction).length_sq() > 0.025_f32.powi(2)
+    }
+}
+
+pub(crate) fn look_at(c: &crate::paint::Card<'_>, rect: Rect) -> Vec2 {
+    if !c.live || !c.painter.clip_rect().intersects(rect) || c.painter.opacity() < 0.01 {
+        return Vec2::ZERO;
+    }
+    let cursor = match c.face_pointer {
+        Some(frame) => frame.position,
+        None => c.ui.input(|i| i.pointer.hover_pos()),
+    };
+    let Some(cursor) = cursor else { return Vec2::ZERO };
+    let target = GazeWatch::at(rect, cursor);
+    if let Some(frame) = c.face_pointer {
+        frame.watch.set(Some(target));
+    }
+    target.direction
+}
+
+pub(crate) fn repaint_motion(c: &crate::paint::Card<'_>) {
+    if let Some(frame) = c.face_pointer { frame.moving.set(true); }
+    c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+}
 
 /// Pair releases on this particular portrait. The framework's click count is
 /// global, and can upgrade a fresh double tap to a triple after an earlier tap.
@@ -118,7 +182,9 @@ impl Portrait {
         }
         let mix = anim::smoothstep(0.0, 1.0, ((now - self.changed_at) / MORPH_SECONDS) as f32);
 
-        let look = if animate { look } else { Vec2::ZERO };
+        // Reduced motion keeps directional feedback but delivers it in one
+        // frame, without the pursuit easing, squeeze spring or animated lids.
+        let snapped = !animate && (self.gaze - look).length_sq() > 0.00006;
         self.gaze += (look - self.gaze) * (1.0 - (-12.0 * dt).exp());
         let tracking = (self.gaze - look).length_sq() > 0.00006;
         if !tracking || !animate {
@@ -139,7 +205,7 @@ impl Portrait {
             mix,
             gaze: self.gaze,
             press: self.press.pos.clamp(-0.15, 1.0),
-            moving: animate && (mix < 1.0 || tracking || !self.press.settled(1.0)),
+            moving: snapped || animate && (mix < 1.0 || tracking || !self.press.settled(1.0)),
         }
     }
 }
@@ -190,7 +256,8 @@ mod tests {
         let rest = face.sample(3.0, 0, Vec2::ZERO, false, true);
         assert!(recoil && !rest.moving && rest.gaze == Vec2::ZERO && rest.press == 0.0);
         let reduced = face.sample(3.1, 17, right, true, false);
-        assert!(!reduced.moving && reduced.gaze == Vec2::ZERO && reduced.press == 0.0);
+        assert!(reduced.gaze == right && reduced.press == 0.0);
+        assert!(!face.sample(3.2, 17, right, true, false).moving);
         assert_eq!((reduced.from, reduced.face, reduced.mix), (17, 17, 1.0));
     }
 }

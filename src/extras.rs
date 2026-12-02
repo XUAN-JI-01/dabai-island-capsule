@@ -19,6 +19,45 @@ pub(crate) enum AlertSource {
     Plugin { source: String, id: String },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemHud {
+    Volume, CapsLock, NumLock, InputLanguage, Network, PowerConnected, OnBattery, Bluetooth,
+}
+
+impl SystemHud {
+    fn from_title(title: &str) -> Option<Self> {
+        Some(match title {
+            "系统音量" => Self::Volume,
+            "大写锁定" => Self::CapsLock,
+            "小键盘锁定" => Self::NumLock,
+            "键盘输入语言" => Self::InputLanguage,
+            "网络连接" => Self::Network,
+            "电源已连接" => Self::PowerConnected,
+            "已切换电池供电" => Self::OnBattery,
+            "蓝牙设备" => Self::Bluetooth,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum WirelessEvent {
+    Connected, Disconnected, Charging, Full, LowBattery, CriticalBattery,
+}
+
+impl WirelessEvent {
+    pub(crate) fn status(self) -> &'static str {
+        match self {
+            Self::Connected => crate::tr!("已连接", "Connected"),
+            Self::Disconnected => crate::tr!("已断开", "Disconnected"),
+            Self::Charging => crate::tr!("开始充电", "Started charging"),
+            Self::Full => crate::tr!("已充满，可以拔掉了", "Fully charged"),
+            Self::LowBattery => crate::tr!("电量偏低", "Low battery"),
+            Self::CriticalBattery => crate::tr!("电量即将耗尽，请尽快充电", "Battery critical. Charge soon."),
+        }
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum HealthReminder {Water,Sit}
 impl HealthReminder {
@@ -54,7 +93,7 @@ pub(crate) struct Alert {
     pub page: usize,
     pub at: f64,
     pub duration: f64,
-    pub bluetooth: Option<(crate::bt::DeviceKind, bool)>,
+    pub bluetooth: Option<(crate::bt::DeviceKind, WirelessEvent)>,
     pub meeting: Option<(crate::mail::Meeting, String)>,
     pub unread: Option<crate::app::Unread>,
 }
@@ -70,8 +109,26 @@ impl Alert {
             _=>None,
         }
     }
-    pub(crate) fn keyboard_hud(&self)->bool{self.source==AlertSource::Internal && matches!(self.title.as_str(),"大写锁定"|"小键盘锁定"|"键盘输入语言")}
-    pub(crate) fn is_hud(&self)->bool {self.source==AlertSource::Internal && matches!(self.title.as_str(),"系统音量"|"大写锁定"|"小键盘锁定"|"键盘输入语言"|"网络连接"|"电源已连接"|"已切换电池供电"|"蓝牙设备")}
+    pub(crate) fn hud(&self) -> Option<SystemHud> {
+        if self.source == AlertSource::Internal { SystemHud::from_title(&self.title) } else { None }
+    }
+    pub(crate) fn keyboard_hud(&self) -> bool {
+        matches!(self.hud(), Some(SystemHud::CapsLock | SystemHud::NumLock | SystemHud::InputLanguage))
+    }
+    pub(crate) fn is_hud(&self) -> bool { self.hud().is_some() }
+    fn input_feedback(&self) -> bool {
+        matches!(self.hud(), Some(SystemHud::Volume | SystemHud::CapsLock | SystemHud::NumLock | SystemHud::InputLanguage))
+    }
+
+    fn hud_enabled(&self, settings: &crate::model::Settings) -> bool {
+        match self.hud() {
+            Some(SystemHud::InputLanguage) => settings.system_hud && settings.input_language_hud,
+            Some(SystemHud::Bluetooth) if self.page == crate::app::BLUETOOTH_PAGE => settings.bluetooth_battery_notifications,
+            Some(SystemHud::Bluetooth) => settings.bluetooth_notifications,
+            Some(_) => settings.system_hud,
+            None => true,
+        }
+    }
 
     pub(crate) fn display_title(&self)->&str {
         match self.source {
@@ -437,13 +494,7 @@ impl App {
         system: bool,
     ) {
         let title = title.into();
-        if title == "键盘输入语言" && !self.settings.input_language_hud {
-            return;
-        }
-        let transient = matches!(
-            title.as_str(),
-            "系统音量" | "大写锁定" | "小键盘锁定" | "键盘输入语言" | "网络连接" | "电源已连接" | "已切换电池供电" | "蓝牙设备"
-        );
+        let transient = SystemHud::from_title(&title).is_some();
         let a = Alert {
             source: AlertSource::Internal,
             title,
@@ -485,13 +536,14 @@ impl App {
             title: "蓝牙设备".into(),
             body: if connected { device.summary() } else { format!("{} · 已断开", device.name) },
             page: 5, at: self.t, duration: 2.5,
-            bluetooth: Some((device.kind, connected)),
+            bluetooth: Some((device.kind, if connected { WirelessEvent::Connected } else { WirelessEvent::Disconnected })),
             meeting: None,
             unread: None,
         };
         self.enqueue_alert(a, false);
     }
     pub(crate) fn enqueue_alert(&mut self, a: Alert, system: bool) {
+        if !a.hud_enabled(&self.settings) { return; }
         if a.source==AlertSource::Internal &&
             (reminder_module(&a.title).is_some_and(|page|!self.module_on(page))
                 || mail_invitation(&a.title,&a.body)&&!self.module_on(crate::app::MAIL_PAGE)) {return;}
@@ -526,7 +578,8 @@ impl App {
                     else { NotificationSound::System };
                 self.pending.push(Cmd::Notify(a.title.clone(), a.body.clone(), sound));
             }
-            let same_event=|old:&Alert| match (&a.meeting,&old.meeting) {
+            let latest_input = a.input_feedback();
+            let same_event=|old:&Alert| latest_input && old.input_feedback() || match (&a.meeting,&old.meeting) {
                 (Some((next,_)),Some((previous,_)))=>crate::calendar::dedupe_key(next)==crate::calendar::dedupe_key(previous),
                 _=>old.source==a.source && old.title==a.title && old.unread==a.unread && (a.is_hud() || old.body==a.body),
             };
@@ -673,7 +726,8 @@ impl App {
         self.pending_messengers.retain(|u|u.source.enabled(&self.settings) && (u.source.adapter().capture!=crate::messenger::Capture::SystemToast
             || self.notification_apps.items.iter().any(|(key,_,on)|key==u.source.adapter().notification_id && *on)));
         let allowed=|a:&Alert|match &a.source {
-            AlertSource::Internal=>!self.fullscreen_hidden || a.health().is_none(),
+            AlertSource::Internal=>self.settings.notifications && a.hud_enabled(&self.settings)
+                && (!self.fullscreen_hidden || a.health().is_none()),
             AlertSource::MailCode(..)=>!self.fullscreen_hidden,
             AlertSource::Messenger(client)=>client.enabled(&self.settings),
             AlertSource::External(id)=>self.settings.read_notifications && crate::messenger::NotificationFilter::for_settings(&self.settings).allows(id) && self.settings.notifications && !crate::messenger::suppresses_toast(&a.title,id,crate::messenger::toast_suppression(&self.settings)) && self.notification_apps.items.iter().any(|(key,_,on)|key==id && *on),
@@ -2528,7 +2582,7 @@ impl App {
                         ui.add_enabled_ui(on,|ui|{
                             settings_label(ui,crate::tr!("歌词", "Lyrics"));
                             settings_card(ui,|ui|{
-                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("歌词与常驻图标在同一行，胶囊随句长伸缩。无同步歌词时显示封面和歌名。", "Show lyrics alongside status icons and resize the capsule to fit. When synced lyrics are unavailable, show the artwork and track title."),&mut self.settings.island_lyrics);
+                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("在固定宽度内显示歌词，长句循环滚动。无同步歌词时显示封面和歌名。", "Show lyrics in a fixed space. Long lines scroll. When synced lyrics are unavailable, show the cover and track title."),&mut self.settings.island_lyrics);
                                 ui.separator();
                                 setting_row(ui,crate::tr!("展开时显示歌词", "Lyrics in Expanded View"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
                                 self.show_lyrics=self.settings.lyrics_enabled;

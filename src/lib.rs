@@ -106,6 +106,7 @@ pub mod performance;
 mod performance_ui;
 mod resident_settings;
 mod resident_date;
+mod resident_lyric;
 mod avoidance;
 mod focus_bar;
 #[cfg(windows)]

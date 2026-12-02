@@ -219,8 +219,9 @@ impl App {
         let with_pet=self.settings.pet && !self.side();
         let icon_x=if with_pet{63.0}else{26.0};
         if with_pet {
-            let ink=self.island_palette().is_some_and(|p|p.ink[0]<128);
-            crate::dabai_face::paint(&c.shifted(0.0,mid-15.5).scaled(26.0,15.5,0.82),26.0,25,self.t,ink);
+            let palette=self.island_palette();
+            self.pet.dabai_face=25;
+            self.pet.draw(&c.shifted(0.0,mid-15.0).scaled(26.0,15.0,0.82),26.0,self.t,palette);
         }
         match &msg.target {
             Target::Windows{client:Some(client),..}=>crate::extras::messenger_icon(&c.scaled(icon_x,mid,1.22),icon_x,mid,*client),

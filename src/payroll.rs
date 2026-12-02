@@ -245,14 +245,9 @@ impl PayPortrait {
                 i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14)
             }));
             let expression = if squeezing { 17 } else { self.reaction.map_or(base, |(face, _)| face) };
-            let gaze = c.ui.input(|i| i.pointer.hover_pos())
-                .filter(|p| button.rect.expand(13. * c.s).contains(*p))
-                .map_or(egui::Vec2::ZERO, |p| {
-                    let delta = (p - c.pos(x, TRACK_CENTER)) / c.s;
-                    egui::vec2((delta.x / 23.).clamp(-1., 1.), (delta.y / 14.).clamp(-1., 1.))
-                });
+            let gaze = crate::dabai_gestures::look_at(c, button.rect);
             let pose = self.motion.sample(time, expression, gaze, held, animate);
-            if pose.moving { c.ui.ctx().request_repaint_after(Duration::from_millis(16)); }
+            if pose.moving { crate::dabai_gestures::repaint_motion(c); }
             (pose.from, pose.face, pose.mix, pose.gaze, pose.press)
         } else {
             (base, base, 1., egui::Vec2::ZERO, 0.)

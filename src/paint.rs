@@ -21,12 +21,13 @@ pub struct Card<'a> {
     pub origin: Pos2,
     pub s: f32,
     pub live: bool,
+    pub(crate) face_pointer: Option<&'a crate::dabai_gestures::FramePointer>,
 }
 
 impl<'a> Card<'a> {
     pub fn new(ui: &'a egui::Ui, origin: Pos2, clip: Rect) -> Self {
         let painter = ui.painter().with_clip_rect(clip);
-        Self { ui, painter, origin, s: 1.0, live: true }
+        Self { ui, painter, origin, s: 1.0, live: true, face_pointer: None }
     }
 
     pub fn pos(&self, x: f32, y: f32) -> Pos2 {

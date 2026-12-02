@@ -3,6 +3,8 @@ use eframe::egui;
 use serde::{Deserialize,Serialize};
 use std::time::Duration;
 
+mod notice_face;
+
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
@@ -185,6 +187,12 @@ impl App {
         use crate::pet::PetState::*;
         let prefs=&self.settings.dabai;
         if self.dabai.peek.is_some(){return 25;}
+        // Use the alert on screen, including its exit transition. Queued alerts
+        // and history entries must not change the face ahead of their banner.
+        if let Some(face) = self.notice.as_ref().or(self.hud_notice.as_ref())
+            .and_then(|notice| notice.dabai_expression(self.volume_ui)) {
+            return face;
+        }
         if self.drag_hot{return 27;}
         if let Some((face,until))=self.dabai.reaction{if self.t<until{return face;}}
         if prefs.agent {
@@ -195,12 +203,13 @@ impl App {
             }
         }
         if self.pomo.running&&self.pomo.remaining<=60.0{return 28;}
-        if self.resident_power.1 && matches!(self.pet.state,Awake|Satisfied) {return 29;}
         if matches!(self.pet.state, Awake | Curious | Happy | Satisfied) {
             if let Some(greeting) = self.dabai.home.greeting_face() {
                 return greeting;
             }
         }
+        if self.resident_power.0.is_some_and(|level| level < 100) && self.resident_power.1
+            && self.pet.state == Awake {return 29;}
         match self.pet.state {Awake=>0,Curious=>3,Waking=>1,Happy=>2,Satisfied=>20,Music=>13,Worried=>8,Focused=>12,Dozing|Sleeping=>14}
     }
     pub(crate) fn react_face(&mut self,face:usize){self.dabai.reaction=Some((face,self.t+4.0));}
