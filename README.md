@@ -6,7 +6,7 @@
 
 按住胶囊拖向其他屏幕边缘，松手会就近停靠。在「设置 → 位置」可以选择需要避让的前台应用。鼠标停在歌词上即可控制音乐，移到时间上可打开专注，停在某个额度上能查看该账户。点击消息圆点直达未读，也可以把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
-[![观看大白的岛 30 秒功能演示，含普通话配音和中文字幕](docs/images/v302-demo-cover.jpg)](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.2/Dabai-Island-v3.0.2-demo-30s.mp4)
+[![播放大白的岛 30 秒无声功能短片](docs/images/v302-demo-cover.jpg)](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.2/Dabai-Island-v3.0.2-demo-30s.mp4)
 
 [观看或下载 30 秒功能演示（MP4）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.2/Dabai-Island-v3.0.2-demo-30s.mp4) · [查看小条唤醒动图](docs/images/v21-wake.webp)
 
@@ -20,7 +20,7 @@
 
 V3.0.1 用户可以在「设置 → 关于」检查更新，再点「下载并安装」。如果旧版显示「更新服务暂时限流」，或仍在使用 V3.0，请先从托盘退出，再运行上面的安装包覆盖升级。两种方式都会保留本机设置和记录。V3.0.2 会优先查询 GitHub 官方发布页，开启自动检查后，胶囊运行期间每 3 小时检查一次。
 
-如果已经装过 V3.0.2，而短歌词仍靠左，请退出胶囊，再运行本页的安装包覆盖安装。本次歌词居中修订沿用 V3.0.2，应用内只提示更高版本。
+已经安装 V3.0.2 的用户，可从托盘退出胶囊，再运行本页安装包覆盖安装。此次修订沿用 V3.0.2，应用内只提示更高版本；覆盖安装会保留本机设置和记录。
 
 ## 岛上有哪些功能
 
@@ -61,13 +61,21 @@ V3.0.1 用户可以在「设置 → 关于」检查更新，再点「下载并�
 
 ![V3.0 深色设置窗口的导航、搜索与专注健康选项](docs/images/v3-settings.png)
 
-![关于页中的版本、更新入口和更新日志](docs/images/v211-about.png)
+![V3.0.2 关于页中的版本、更新入口、更新日志、致谢和开源许可](docs/images/v302-about.png)
 
 ## 外观与资源开销
 
-经典使用纯色，磨砂玻璃使用 Windows 背景模糊，液态玻璃额外绘制光学边缘与弹性动效。在「设置 → 外观」切换会立即生效。液态玻璃内置岛仔插件 cayww.liquid-glass 1.0.2，由 Direct3D 12 对胶囊下方的桌面进行折射。运行时胶囊会暂时从系统截图和录屏中隐藏，切换主题后恢复原设置。
+在「设置 → 外观」切换主题会立即生效。
 
-材质与参数来源见[岛仔液态玻璃插件](https://github.com/Renly1994/xiaotang-daozai-plugins/tree/cd695e0d28b774d0549b852e32383ed99d09fc49/plugins/cayww.liquid-glass)。
+| 主题 | 桌面上的效果 | 相对开销 |
+| --- | --- | --- |
+| 经典 | 纯色胶囊，可选深色、浅色或跟随系统 | 低 |
+| 磨砂玻璃 | Windows 将岛后的窗口和壁纸柔化 | 中 |
+| 液态玻璃 | 桌面图案在玻璃边缘折射，按压和收展时带有回弹 | 高 |
+
+![同一背景上的三种材质。首行左右并列展示经典主题的深色和浅色，下两行分别为磨砂玻璃和液态玻璃](docs/images/v302-materials.png)
+
+液态玻璃在本机取样。为避免胶囊反复映入自身，系统截图和录屏可能看不到它。切回其他主题后会恢复个人的屏幕捕获设置。
 
 ## 从源码构建
 
@@ -85,6 +93,6 @@ V3.0.1 用户可以在「设置 → 关于」检查更新，再点「下载并�
 
 ## 致谢
 
-感谢 [Wisland](https://github.com/AsamiAkito/wisland)、[岛仔 Daozai](https://github.com/Renly1994/xiaotang-daozai)、[Fly Island](https://github.com/flyl1u/fly-island)、[Token Monitor](https://github.com/Javis603/token-monitor) 和 [Lucide](https://lucide.dev) 的作者与贡献者。
+[小唐的Token](https://github.com/Renly1994)、[轻九九九](https://github.com/cayww)、[AsamiAkito](https://github.com/AsamiAkito)、[flyl1u](https://github.com/flyl1u)、[Javis603](https://github.com/Javis603) 和 [Lucide 贡献者](https://lucide.dev)。
 
 [MIT 许可](LICENSE) · [第三方致谢与许可](THIRD_PARTY_NOTICES.txt)

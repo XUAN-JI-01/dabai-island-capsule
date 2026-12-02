@@ -2,9 +2,9 @@
 本项目新增代码、改动与原创图标的版权声明见 LICENSE。作者与维护者为 XUAN-JI。
 图标与表情原稿：XUAN-JI。白底程序图标沿用作者提供的眼睛与连线，表情重新绘制为矢量图。
 
-岛仔 Daozai
-感谢小唐的Token 和岛仔的贡献者。其 MIT 许可与版权声明见随附的 LICENSE。
-https://github.com/Renly1994/xiaotang-daozai
+致谢
+小唐的Token、轻九九九、AsamiAkito、flyl1u、Javis603 和 Lucide 贡献者。
+项目及其适用部分的 MIT 版权声明和许可全文见随附 LICENSE。
 
 Google Antigravity 品牌标识
 
@@ -24,14 +24,8 @@ assets/ai-icons/jimeng.png 为官网站点图标的无损 PNG 封装，用于标
 
 fly-island
 https://github.com/flyl1u/fly-island
-微信任务栏提醒与 QQ Windows 通知接入参考其实现。AI 回复预览采用 v3.0.8（MIT）的 reply_text.rs，本机会话提取参考并改写自同版 sessions.rs。
-https://github.com/flyl1u/fly-island/blob/6acdc85bea085ab3023f8e91c742bcb1c709bc9e/src-tauri/src/agent_status/reply_text.rs
-https://github.com/flyl1u/fly-island/blob/6acdc85bea085ab3023f8e91c742bcb1c709bc9e/src-tauri/src/agent_status/sessions.rs
-
-V2.1 的会话标题提取、编辑器识别与本地会话链接沿用同一 MIT 版本，改编来源如下。
-https://github.com/flyl1u/fly-island/blob/6acdc85bea085ab3023f8e91c742bcb1c709bc9e/src-tauri/src/agent_status/title.rs
-https://github.com/flyl1u/fly-island/blob/6acdc85bea085ab3023f8e91c742bcb1c709bc9e/src-tauri/src/agent_status/conversation_link.rs
-https://github.com/flyl1u/fly-island/blob/6acdc85bea085ab3023f8e91c742bcb1c709bc9e/src-tauri/src/agent_status/editor_terminal.rs
+本机会话识别与通知接入 · v3.0.8 · MIT
+https://github.com/flyl1u/fly-island/tree/6acdc85bea085ab3023f8e91c742bcb1c709bc9e
 
 MIT License
 
@@ -64,13 +58,10 @@ QQ 客户端标识
 assets/qq-client.png 来自 QQ Windows 客户端 9.9.21 内置的 resource/favicon-default.png（官方透明图标）。
 品牌规范：https://qq.design/brand/BrandDesign/Logo/
 
-岛仔角色交互、实时工资与无线识别表
-角色状态与动作参考岛仔 v0.6.72 的 src/pet.rs 与 src/pet_expressions.rs。
-assets/payroll-calculation.js 的班次和计薪算法取自 daozai.live-pay 1.1.1。
-assets/usb-receiver-compat.json 取自 daozai.wireless-receivers 1.5.5。
-https://github.com/Renly1994/xiaotang-daozai-plugins/tree/cd695e0d28b774d0549b852e32383ed99d09fc49/plugins/daozai.live-pay
+无线接收器设备资料
+assets/usb-receiver-compat.json · daozai.wireless-receivers 1.5.5
 https://github.com/Renly1994/xiaotang-daozai-plugins/tree/cd695e0d28b774d0549b852e32383ed99d09fc49/plugins/daozai.wireless-receivers
-MIT License. Copyright (c) 2026 小唐的Token and Daozai contributors. 完整许可随本软件的 LICENSE 提供。
+MIT License. Copyright (c) 2026 小唐的Token and Daozai contributors. 完整许可见随附 LICENSE。
 
 无线设备电量协议
 CompX、HyperX、SteelSeries、XM2we、LAMZU、WLmouse、VAXEE、迈从、英菲克 IN10 和 CompX 键盘电量读取参考下列项目的协议说明与样本。
@@ -62035,9 +62026,3 @@ Simple Icons 9.21.0
 消息来源标记使用 Simple Icons 的 CC0-1.0 矢量图形。品牌名称与商标属于各自权利人。
 https://github.com/simple-icons/simple-icons/tree/9.21.0
 https://creativecommons.org/publicdomain/zero/1.0/
-
-液态玻璃材质
-本项目内置岛仔插件 cayww.liquid-glass 1.0.2 的原版 material.wgsl。作者为轻九九九（@cayww）。同一文件亦随岛仔 v0.6.72 在 MIT 许可下发布，版权及完整许可见随附 LICENSE。
-插件源文件 https://github.com/Renly1994/xiaotang-daozai-plugins/blob/cd695e0d28b774d0549b852e32383ed99d09fc49/plugins/cayww.liquid-glass/material.wgsl
-宿主发行版本 https://github.com/Renly1994/xiaotang-daozai/tree/v0.6.72/spike/examples/liquid-glass
-源文件 SHA-256 f4bf260308665ad70f77b112fb31d9fa29df887c3139d008d5534a5ac9e9cd81

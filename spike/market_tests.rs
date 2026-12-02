@@ -777,20 +777,31 @@ fn online_market_material_requires_the_matching_official_channel() -> Result<()>
 }
 
 #[cfg(all(windows, feature = "sdk-material"))]
+fn material_fixture(dir: &Path, id: &str, version: &str, shader: &str) -> Result<PathBuf> {
+    let manifest = json!({
+        "id": id, "name": "Test surface", "author": "Test", "version": version, "api": 1,
+        "owner": "appearance", "runtime": "material", "entry": "material.wgsl", "cover": COVER_FILE,
+        "capabilities": ["appearance.material"], "settings": [], "dataVersion": 1,
+        "permissions": {"screen.backdrop": true},
+        "material": {"controls": false, "spring": {"stiffness": 1, "damping": 0.7}}
+    });
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("material.wgsl"), shader)?;
+    fs::write(dir.join(COVER_FILE), include_bytes!("../assets/dabai-mark.png"))?;
+    let project = dir.join("plugin.json");
+    fs::write(&project, serde_json::to_vec(&manifest)?)?;
+    Ok(project)
+}
+
+#[cfg(all(windows, feature = "sdk-material"))]
+const PLAIN_SURFACE: &str =
+    "fn material(i: MaterialIn) -> vec4<f32> { return vec4<f32>(sample_backdrop(i.px), 1.0); }";
+
+#[cfg(all(windows, feature = "sdk-material"))]
 #[test]
 fn stable_market_accepts_another_wgsl_material() -> Result<()> {
     let fixture = Fixture::new()?;
-    let project = fixture.0.join("plugin.json");
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("examples/liquid-glass/plugin.json"))?;
-    manifest["id"] = json!("example.other-material");
-    manifest["version"] = json!("2.1.0");
-    fs::write(&project, serde_json::to_vec(&manifest)?)?;
-    fs::write(
-        fixture.0.join("material.wgsl"),
-        "fn material(i : MaterialIn) -> vec4<f32> { return vec4<f32>(sample_backdrop(i.px), 1.0); }",
-    )?;
-    fs::write(fixture.0.join(COVER_FILE), include_bytes!("examples/liquid-glass/cover.png"))?;
+    let project = material_fixture(&fixture.0.join("source"), "example.other-material", "2.1.0", PLAIN_SURFACE)?;
     let bundle = fixture.0.join("other-material.zip");
     pack(&project, &bundle)?;
     let raw = fs::read(&bundle)?;
@@ -805,10 +816,11 @@ fn stable_market_accepts_another_wgsl_material() -> Result<()> {
 
 #[cfg(all(windows, feature = "sdk-material"))]
 #[test]
-fn market_material_packs_and_installs_liquid_glass_locally() -> Result<()> {
+fn market_material_packs_and_installs_locally() -> Result<()> {
     let fixture = Fixture::new()?;
-    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/liquid-glass/plugin.json");
-    let bundle = fixture.0.join("liquid-glass.zip");
+    let id = "example.surface";
+    let project = material_fixture(&fixture.0.join("source"), id, "1.0.2", PLAIN_SURFACE)?;
+    let bundle = fixture.0.join("surface.zip");
     let catalog_path = fixture.0.join("catalog.json");
     pack(&project, &bundle)?;
     let raw = fs::read(&bundle)?;
@@ -821,12 +833,12 @@ fn market_material_packs_and_installs_liquid_glass_locally() -> Result<()> {
     let stable = Url::parse(&format!("https://gitee.com{}?ref=master", official_index_path("stable")))?;
     let preview_package = decode_zip(&raw, allows_market_material(Some(&preview), true))?;
     assert!(preview_package.manifest.is_material());
-    assert_eq!(preview_package.cover_png().as_deref(), Some(include_bytes!("examples/liquid-glass/cover.png").as_slice()));
+    let cover = include_bytes!("../assets/dabai-mark.png");
+    assert_eq!(preview_package.cover_png().as_deref(), Some(cover.as_slice()));
     assert!(decode_zip(&raw, allows_market_material(Some(&stable), false))?.manifest.is_material());
-    let id = "cayww.liquid-glass";
     assert_eq!(entry.id, id);
-    assert_eq!(entry.author, "轻九九九（@cayww）");
-    assert_eq!(catalog.cover_png(entry)?, include_bytes!("examples/liquid-glass/cover.png"));
+    assert_eq!(entry.author, "Test");
+    assert_eq!(catalog.cover_png(entry)?, cover);
 
     let storage = fixture.0.join("installed");
     let mut host = LocalPlugins::open(storage.clone());
@@ -874,13 +886,10 @@ fn market_material_packs_and_installs_liquid_glass_locally() -> Result<()> {
 #[test]
 fn market_material_rejects_invalid_wgsl_in_source_and_zip() -> Result<()> {
     let fixture = Fixture::new()?;
-    let manifest = include_str!("examples/liquid-glass/plugin.json");
-    let cover = include_bytes!("examples/liquid-glass/cover.png");
+    let cover = include_bytes!("../assets/dabai-mark.png");
     let invalid = "fn material() { 123 }";
-    let project = fixture.0.join("plugin.json");
-    fs::write(&project, manifest)?;
-    fs::write(fixture.0.join(COVER_FILE), cover)?;
-    fs::write(fixture.0.join("material.wgsl"), invalid)?;
+    let project = material_fixture(&fixture.0.join("source"), "example.invalid", "1.0.0", invalid)?;
+    let manifest = fs::read_to_string(&project)?;
     let bundle = fixture.0.join("invalid.zip");
     assert!(validate_project(&project).is_err());
     assert!(pack(&project, &bundle).is_err());

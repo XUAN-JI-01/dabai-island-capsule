@@ -2432,7 +2432,7 @@ impl App {
                             let mut enabled = self.settings.exclude_from_capture||forced;
                             ui.add_enabled_ui(supported&&!forced, |ui| {
                                 setting_row(ui,crate::tr!("在截图和录屏中隐藏胶囊","Hide island in screenshots and recordings"),
-                                    crate::tr!("岛仔液态玻璃采样下方桌面时会临时从系统捕获中隐藏胶囊。切换主题会恢复这里保存的设置。","Liquid Glass temporarily excludes the island from screen captures while sampling the desktop. Your saved preference is restored when you switch themes."),&mut enabled);
+                                    crate::tr!("液态玻璃取样时会临时从系统截图和录屏中隐藏胶囊。切回其他主题后会恢复这里的设置。","Liquid Glass temporarily hides the capsule from screen captures while sampling the desktop. Switching themes restores this setting."),&mut enabled);
                             });
                             if !forced && enabled != self.settings.exclude_from_capture {
                                 self.capture_exclusion_request=Some(enabled);

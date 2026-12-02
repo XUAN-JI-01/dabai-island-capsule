@@ -65,14 +65,18 @@ fn log(message: &str) {
 
 pub struct Builtin { pub id:&'static str, pub source:&'static str, pub options:Options }
 
-pub(crate) const LIQUID_SHADER:&str=include_str!("../../spike/examples/liquid-glass/material.wgsl");
+pub(crate) const LIQUID_SHADER: &str = include_str!("capsule.wgsl");
 impl Builtin {
-    pub fn liquid()->Self{
-        // cayww.liquid-glass 1.0.2, in the order declared by its manifest.
-        let mut params=[0.;32];params[..7].copy_from_slice(&[48.,8.,1.5,87.,1.5,0.9,1.0]);
-        Self{id:"cayww.liquid-glass",source:LIQUID_SHADER,options:Options{
-            controls:true,stiffness:1.0,damping:0.5,shadow:Some(1.0),glass_foreground:true,params,
-        }}
+    pub fn liquid() -> Self {
+        Self {
+            id: "dabai.capsule-optics",
+            source: LIQUID_SHADER,
+            options: Options {
+                shadow: Some(1.0),
+                glass_foreground: true,
+                ..Options::default()
+            },
+        }
     }
 }
 #[derive(Clone)]

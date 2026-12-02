@@ -120,13 +120,13 @@ impl Provider {
             ],
             Provider::ICloud => [
                 crate::tr!("用浏览器打开 account.apple.com，登录 Apple 账户", "Sign in to your Apple Account at account.apple.com"),
-                crate::tr!("登录与安全 → App 专用密码 → 生成一个（名称可填「大白的岛」）", "Sign-In and Security → App-Specific Passwords → Generate one for Daozai"),
+                crate::tr!("登录与安全 → App 专用密码 → 生成一个（名称可填「大白的岛」）", "Sign-In and Security → App-Specific Passwords → Generate one for Dabai Island"),
                 crate::tr!("用户名填 Apple ID 邮箱，密码填刚生成的 App 专用密码", "Enter your Apple Account email and the app-specific password"),
             ],
             Provider::Custom => [
                 crate::tr!("服务器填日历服务的 CalDAV 地址，例如 https://example.com/remote.php/dav", "Enter the CalDAV URL, for example https://example.com/remote.php/dav"),
                 crate::tr!("用户名和密码用该服务的账号；支持「应用密码」的建议单独生成一个", "Use your credentials for that service, or generate an app password if available"),
-                crate::tr!("只读同步；大白的岛会自动发现账号下所有日历", "Daozai discovers your calendars and syncs them read-only"),
+                crate::tr!("只读同步；大白的岛会自动发现账号下所有日历", "Dabai Island discovers your calendars and syncs them read-only"),
             ],
             Provider::Exchange => [
                 crate::tr!("服务器填 Exchange 邮件服务器地址，例如 mail.example.com，可向公司 IT 获取", "Enter the Exchange server address from your IT team, for example mail.example.com"),
@@ -564,7 +564,7 @@ fn agent() -> Result<ureq::Agent, Failure> {
     // 仅日历使用系统证书验证，继承用户已信任的自签证书和私有 CA。
     #[cfg(windows)]
     let builder = builder.tls_connector(std::sync::Arc::new(native_tls::TlsConnector::new()
-        .map_err(|_| Failure::text(crate::tr!("无法初始化日历安全连接，请重启大白的岛后重试", "Could not initialize a secure calendar connection. Restart Daozai and try again.")))?));
+        .map_err(|_| Failure::text(crate::tr!("无法初始化日历安全连接，请重启大白的岛后重试", "Could not initialize a secure calendar connection. Restart Dabai Island and try again.")))?));
     Ok(builder.build())
 }
 

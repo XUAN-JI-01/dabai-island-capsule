@@ -910,15 +910,11 @@ fn delayed_result_discarded_after_disable_uninstall_and_restart_validation() -> 
 }
 
 #[test]
-fn design_card_example_runs_with_both_installed_manifests() -> Result<()> {
-    let design = include_str!("../docs/plugins/sdk-v1-design.md");
-    let source = design
-        .split_once("```js")
-        .unwrap()
-        .1
-        .split_once("```")
-        .unwrap()
-        .0;
+fn shared_card_entry_keeps_state_for_both_installed_manifests() -> Result<()> {
+    let source = "function refresh(input) { return {
+        card: input.settings.title + ' / ' + input.today,
+        storage: input.storage
+    }; }";
     for sample in ["payday", "trip"] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples");
         let mut pkg = Package::read(&root.join(sample).join("plugin.json"))?;
@@ -930,9 +926,10 @@ fn design_card_example_runs_with_both_installed_manifests() -> Result<()> {
             .collect();
         let first = pkg.render(&values, &Value::Null, "2026-11-19")?;
         pkg.source = source.to_owned();
-        let doc_example = pkg.render(&values, &first.storage, "2026-11-19")?;
-        assert_eq!(doc_example.storage, first.storage);
-        assert!(doc_example.card.contains(&values["title"]));
+        let refreshed = pkg.render(&values, &first.storage, "2026-11-19")?;
+        assert_eq!(refreshed.storage, first.storage);
+        assert!(refreshed.card.contains(&values["title"]));
+        assert!(refreshed.card.contains("2026-11-19"));
     }
     Ok(())
 }
@@ -972,7 +969,7 @@ mod material_tests {
         fs::write(shader_dir.join("material.wgsl"), SHADER)?;
         fs::write(
             dir.join(COVER_FILE),
-            include_bytes!("examples/liquid-glass/cover.png"),
+            include_bytes!("../assets/dabai-mark.png"),
         )?;
         fs::create_dir_all(dir.join("docs"))?;
         fs::write(dir.join("docs/README.md"), "材质说明")?;
@@ -1169,27 +1166,31 @@ mod material_tests {
 
     #[test]
     #[cfg(windows)]
-    fn liquid_glass_package_installs_and_keeps_parameters_when_disabled() -> Result<()> {
+    fn material_package_keeps_its_options_and_parameters_when_disabled() -> Result<()> {
         let root = root();
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("spike/examples/liquid-glass/plugin.json");
+        let path = package(&root.join("source"), "example.tinted")?;
+        let mut source = manifest("example.tinted");
+        source["material"]["shadow"] = json!(0.75);
+        source["material"]["foreground"] = json!("glass");
+        fs::write(&path, serde_json::to_vec(&source)?)?;
         let manifest = Package::read(&path)?.manifest;
         let id = &manifest.id;
         let first_parameter = &manifest.settings[0].key;
-        let mut host = LocalPlugins::open(root.clone());
+        let storage = root.join("installed");
+        let mut host = LocalPlugins::open(storage.clone());
         host.install(&path)?;
         assert!(host.enable(id, true).is_err());
         assert!(host.active_material().is_none());
-        assert!(!LocalPlugins::startup_material(&root));
+        assert!(!LocalPlugins::startup_material(&storage));
 
         host.activate_material(Some(id), true)?;
-        assert!(LocalPlugins::startup_material(&root));
+        assert!(LocalPlugins::startup_material(&storage));
         let active = host.active_material().unwrap();
         assert!(active.controls);
         assert!(active.glass_foreground);
-        assert_eq!(active.shadow, Some(1.0));
+        assert_eq!(active.shadow, Some(0.75));
         assert_eq!((active.stiffness, active.damping), (1.0, 0.5));
-        let mut expected = [48.0, 8.0, 1.5, 87.0, 1.5, 0.9, 1.0];
+        let mut expected = [48.0, 1.5];
         assert_eq!(active.params[..expected.len()], expected);
         expected[0] = 49.0;
         host.set_material_parameter(id, first_parameter, expected[0])?;
@@ -1199,9 +1200,9 @@ mod material_tests {
         );
         host.enable(id, false)?;
         assert!(host.active_material().is_none());
-        assert!(!LocalPlugins::startup_material(&root));
+        assert!(!LocalPlugins::startup_material(&storage));
 
-        let mut host = LocalPlugins::open(root.clone());
+        let mut host = LocalPlugins::open(storage);
         assert!(host.active_material().is_none());
         host.enable(id, true)?;
         assert_eq!(

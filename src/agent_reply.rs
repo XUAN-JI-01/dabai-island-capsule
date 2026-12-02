@@ -1,11 +1,9 @@
-//! User-visible replies only. The plain-text preview renderer is from Fly Island v3.0.8.
-//! Source and license are recorded in THIRD_PARTY_NOTICES.txt. Details keep the original layout.
+//! Select a main conversation's final reply. Its preview and full reader share a message ID.
 use crate::agent_bridge::Agent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[path = "fly_reply_text.rs"]
-mod fly;
+mod preview;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ReplyText {
@@ -45,7 +43,7 @@ impl ReplyText {
     }
 
     pub fn preview(&self) -> String {
-        let plain = fly::plain_reply(&self.text);
+        let plain = preview::plain_text(&self.text);
         let one = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         if one.is_empty() {
             self.text.chars().take(220).collect()
@@ -54,7 +52,7 @@ impl ReplyText {
         }
     }
     pub fn asks_user(&self) -> bool {
-        fly::asks_user(&fly::plain_reply(&self.text))
+        preview::needs_answer(&preview::plain_text(&self.text))
     }
 }
 

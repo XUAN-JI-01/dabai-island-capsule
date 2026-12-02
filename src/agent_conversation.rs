@@ -4,10 +4,8 @@ use crate::agent_bridge::Agent;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[path = "fly_session_link.rs"]
-mod link;
-#[path = "fly_session_title.rs"]
-mod title;
+mod clients;
+mod titles;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,18 +23,18 @@ impl Origin {
 
     pub fn set_title(&mut self, text: &str, rank: u8) {
         if rank < self.title_rank || (rank == 1 && !self.title.is_empty()) { return; }
-        if let Some(value) = title::display_title(text) {
+        if let Some(value) = titles::display_title(text) {
             self.title = value;
             self.title_rank = rank;
         }
     }
 
     pub fn set_prompt(&mut self, text: &str) {
-        if let Some(value) = title::prompt_title(text) { self.set_title(&value, 1); }
+        if let Some(value) = titles::prompt_title(text) { self.set_title(&value, 1); }
     }
 
     pub fn set_transcript_prompt(&mut self, line: &str) {
-        if let Some(value) = title::user_prompt_in_record(line) { self.set_title(&value, 1); }
+        if let Some(value) = titles::user_prompt_in_record(line) { self.set_title(&value, 1); }
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -106,16 +104,16 @@ fn capsule_desk_conversation_routes_preserve_the_original_thread() {
 }
 
 fn destination(agent:Agent,id:&str,origin:&Origin,home:&Path,claude_roots:&[PathBuf])->Result<Destination,String>{
-    if !link::is_session_id(id) || id.starts_with('-') {return Err("这条会话没有可供客户端打开的标识。".into());}
+    if !clients::is_session_id(id) || id.starts_with('-') {return Err("这条会话没有可供客户端打开的标识。".into());}
     let host=origin.host.to_ascii_lowercase();
     let shell=|exe,flag|Ok(Destination::Terminal(exe,flag,id.into()));
     let uri=|s|Ok(Destination::Link(s));
     let editor_link=|extension:&str,suffix:String| {
-        let mut eligible=link::EDITORS.iter().filter(|(_,_,folder)|link::extension_installed_with(&home.join(folder).join("extensions"),extension));
+        let mut eligible=clients::EDITORS.iter().filter(|(_,_,folder)|clients::extension_installed_with(&home.join(folder).join("extensions"),extension));
         let first=eligible.next();
         let editor=if eligible.next().is_none(){first} else {
             // An explicit host wins. With several installations a generic "vscode" origin is ambiguous.
-            link::EDITORS.iter().find(|(app,_,folder)|host.ends_with(&format!(":{app}"))&&link::extension_installed_with(&home.join(folder).join("extensions"),extension))
+            clients::EDITORS.iter().find(|(app,_,folder)|host.ends_with(&format!(":{app}"))&&clients::extension_installed_with(&home.join(folder).join("extensions"),extension))
         };
         let (_,scheme,_)=editor.ok_or_else(||"无法唯一确定原编辑器。你仍可在岛内查看这条会话的回复。".to_owned())?;
         uri(format!("{scheme}://{extension}/{suffix}"))
@@ -130,10 +128,10 @@ fn destination(agent:Agent,id:&str,origin:&Origin,home:&Path,claude_roots:&[Path
         Agent::Claude=>{
             let entry=if host.is_empty(){
                 let config=std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(||home.join(".claude"));
-                link::claude_entrypoint(&config,id).unwrap_or_default()
+                clients::claude_entrypoint(&config,id).unwrap_or_default()
             }else{host.clone()};
             if entry.starts_with("claude-vscode"){return editor_link("anthropic.claude-code",format!("open?session={id}"));}
-            if let Some(local)=claude_roots.iter().find_map(|root|link::desktop_session_id(root,id)){
+            if let Some(local)=claude_roots.iter().find_map(|root|clients::desktop_session_id(root,id)){
                 return uri(format!("claude://code/continue?session={local}"));
             }
             if entry.contains("desktop"){return Err("Claude Desktop 暂未提供这条会话的本地窗口标识。".into());}
@@ -175,7 +173,7 @@ fn dispatch(agent:Agent,target:Destination,cwd:&str)->Result<(),String>{
 pub(crate) fn open(agent:Agent,id:&str,origin:&Origin)->Result<(),String>{
     #[cfg(windows)] {
         let home=std::env::var_os("USERPROFILE").map(PathBuf::from).ok_or("找不到本机用户目录。")?;
-        let roots=if agent==Agent::Claude{link::claude_desktop_roots()}else{Vec::new()};
+        let roots=if agent==Agent::Claude{clients::claude_desktop_roots()}else{Vec::new()};
         dispatch(agent,destination(agent,id,origin,&home,&roots)?,&origin.cwd)
     }
     #[cfg(not(windows))] {let _=(agent,id,origin);Err("此平台暂不支持打开会话窗口。".into())}

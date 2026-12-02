@@ -355,11 +355,6 @@ mod tests {
     use std::mem::{align_of, offset_of};
 
     const LIQUID_GLASS_SHADER: &str = super::super::LIQUID_SHADER;
-    fn upstream_parameters()->[[f32;4];8]{
-        let mut params=[[0.;4];8];
-        for (dest,src) in params.iter_mut().flatten().zip(super::super::Builtin::liquid().options.params){*dest=src;}
-        params
-    }
 
     #[test]
     fn liquid_glass_shader_validates_with_the_material_prelude() {
@@ -566,14 +561,26 @@ mod tests {
     fn capsule_lens_refracts_only_inside_its_outline() {
         let state = dx12_state();
         let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
-        let (w, h) = (640u32, 244u32);
+        let input = std::env::var_os("CAPSULE_OPTICS_INPUT")
+            .map(|path| image::open(path).unwrap().into_rgba8());
+        let (w, h) = input.as_ref().map_or((640, 244), |image| image.dimensions());
         let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
-        let body = egui::Rect::from_min_size(egui::pos2(95.0, 53.0), egui::vec2(450.0, 138.0));
+        let size = std::env::var("CAPSULE_OPTICS_SIZE").ok().map(|size| {
+            let (width, height) = size.split_once(',').unwrap();
+            egui::vec2(width.parse().unwrap(), height.parse().unwrap())
+        });
+        let body = egui::Rect::from_center_size(capture.center(), size.unwrap_or(egui::vec2(450.0, 138.0)));
+        let radius = size.map_or(64.0, |s| s.y * 0.5);
         let geometry = super::super::Geometry::from_rects(body, capture, (0,0), 1.0).unwrap();
         // A generated optical test plate makes refraction measurable without reading a desktop.
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
+                if let Some(image) = &input {
+                    let [r, g, b, _] = image.get_pixel(x, y).0;
+                    bgra.extend_from_slice(&[b, g, r, 255]);
+                    continue;
+                }
                 let line = x as f32 + y as f32 * 0.40 - w as f32 * 0.57;
                 let beam = (-(line / 26.0).powi(2)).exp();
                 let glint = (-((line - 6.0) / 2.3).powi(2)).exp();
@@ -586,7 +593,7 @@ mod tests {
             }
         }
         let frame = Frame { capture: [0.0,0.0,w as f32,h as f32], body: geometry.body,
-            shape: [64.0,1.0,-1.0,-1.0], env: [0.0,0.0,1.0,1.0], params:upstream_parameters(), ..Default::default() };
+            shape: [radius,1.0,-1.0,-1.0], env: [0.0,0.25,1.0,1.0], ..Default::default() };
         let plate = CleanPlate { geometry, bgra, brightness: 0.25, revision: 1 };
         let draw = glass.callback(capture, frame, &plate, Dock::Top).unwrap();
         let rendered = render_pixels(&state, capture, draw);
@@ -604,6 +611,46 @@ mod tests {
         assert!(shifted > 500, "fixture must visibly bend through the lens ({shifted} pixels)");
         if let Some(save) = std::env::var_os("CAPSULE_OPTICS_PREVIEW") {
             image::save_buffer(save, &composed, w, h, image::ColorType::Rgba8).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a Direct3D 12 device"]
+    fn capsule_optics_respond_to_controls_and_motion() {
+        let state = dx12_state();
+        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
+        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 64.0));
+        let body = egui::Rect::from_min_size(egui::pos2(8.0, 10.0), egui::vec2(112.0, 44.0));
+        let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
+        let mut bgra = Vec::with_capacity(128 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..128 {
+                let v = if (x + y / 2) % 16 < 8 { 55 } else { 155 };
+                bgra.extend_from_slice(&[v, v / 2 + 40, v, 255]);
+            }
+        }
+        let base = Frame {
+            capture: [0.0, 0.0, 128.0, 64.0], body: geometry.body,
+            shape: [18.0, 1.0, -1.0, -1.0], env: [0.0, 0.44, 1.0, 1.0],
+            ..Default::default()
+        };
+        let plate = CleanPlate { geometry, bgra, brightness: 0.44, revision: 1 };
+        let mut draw = |frame| render_pixels(&state, capture, glass.callback(capture, frame, &plate, Dock::Top).unwrap());
+        let calm = draw(base);
+        let mut control = base;
+        control.count[0] = 1;
+        control.ctl_rect[0] = [40.0, 23.0, 45.0, 18.0];
+        control.ctl_shape[0] = [9.0, 1.0, 1.0, 1.0];
+        control.ctl_spring[0] = [2.0, 0.5, 1.10, 4.0];
+        let mut motion = base;
+        motion.motion[2] = 1.0;
+        for (name, pixels) in [("pressed control", draw(control)), ("moving capsule", draw(motion))] {
+            let mut changed = 0;
+            for (a, b) in calm.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+                assert_eq!(a[3], b[3], "{name} changed the outer silhouette");
+                if (0..3).any(|c| a[c].abs_diff(b[c]) > 3) { changed += 1; }
+            }
+            assert!(changed > 100, "{name} changed only {changed} pixels");
         }
     }
 
@@ -629,14 +676,14 @@ mod tests {
                     _=>{let on=((x/41+y/28)%2==0)^((x+2*y)%97<6);if on{[235,229,213]}else{[30,49,64]}}
                 };bgra.extend_from_slice(&[rgb[2],rgb[1],rgb[0],255]);
             }}
-            let frame=Frame{capture:[0.0,0.0,w as f32,h as f32],body:geometry.body,shape:[60.0,1.0,-1.0,-1.0],env:[0.0,0.0,1.0,1.0],
-                motion:[0.0,if light{1.0}else{0.0},0.0,0.0],params:upstream_parameters(),..Default::default()};
-            let plate=CleanPlate{geometry,bgra,brightness:if light{0.85}else{0.2},revision:index as u64+1};
+            let brightness=if light{0.85}else{0.2};
+            let frame=Frame{capture:[0.0,0.0,w as f32,h as f32],body:geometry.body,shape:[60.0,1.0,-1.0,-1.0],env:[0.0,brightness,1.0,1.0],
+                motion:[0.0,if light{1.0}else{0.0},0.0,0.0],..Default::default()};
+            let plate=CleanPlate{geometry,bgra,brightness,revision:index as u64+1};
             let callback=glass.callback(capture,frame,&plate,Dock::Top).unwrap();
             let pixels=render_pixels(&state,capture,callback);
             if before.is_none() {
-                // The upstream material renders the actual sampled backdrop at full coverage.
-                // A one-pixel dummy texture would make every interior produce the same color.
+                // Make sure the lens shows the actual plate, including uniform and mixed tones.
                 let center=&pixels[4*(105*w as usize+320)..][..4];
                 assert_eq!(center[3],255,"{name}: center coverage");
                 if index==4 {assert!(center[..3].iter().all(|v|*v<35),"{name} {center:?}");}
@@ -763,7 +810,7 @@ mod tests {
                     brightness: 0.4,
                     revision: 1,
                 };
-                let mut frame = Frame {
+                let frame = Frame {
                     capture: [0.0, 0.0, SIDE as f32, SIDE as f32],
                     body: geometry.body,
                     shape: [radius, expansion, -1.0, -1.0],
@@ -771,8 +818,6 @@ mod tests {
                     env: [0.0, 0.4, 1.0, 1.0],
                     ..Default::default()
                 };
-                frame.params[0] = [48.0, 8.0, 1.5, 87.0];
-                frame.params[1] = [1.5, 0.9, 1.0, 0.0];
                 let exact_shape = exact.callback(capture, frame, &plate, dock).unwrap();
                 let exact_pixels = render_pixels(&state, capture, exact_shape);
                 let glass_shape = glass.callback(capture, frame, &plate, dock).unwrap();

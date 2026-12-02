@@ -144,38 +144,19 @@ impl App {
             );
         });
         settings_card(ui, |ui| {
-            ui.strong(crate::tr!("许可与致谢", "License and credits"));
             ui.label("© 2026 XUAN-JI");
-            settings_hint(
-                ui,
-                crate::tr!(
-                    "本项目的原创内容与修改采用 MIT 许可。",
-                    "Original contributions and modifications are licensed under MIT."
-                ),
-            );
-            egui::CollapsingHeader::new(crate::tr!(
-                "开源许可与第三方声明",
-                "Open-source licenses and third-party notices"
-            ))
-            .show(ui, |ui| {
+            egui::CollapsingHeader::new(crate::tr!("致谢", "Acknowledgements")).show(ui, |ui| {
                 ui.label(crate::tr!(
-                    "液态玻璃 · 轻九九九（@cayww）",
-                    "Liquid Glass · @cayww"
+                    "小唐的Token、轻九九九、AsamiAkito、flyl1u、Javis603 和 Lucide 贡献者",
+                    "小唐的Token, 轻九九九, AsamiAkito, flyl1u, Javis603 and the Lucide contributors"
                 ));
-                egui::CollapsingHeader::new(crate::tr!("项目许可证", "Project license")).show(
-                    ui,
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(include_str!("../LICENSE"))
-                                .wrap()
-                                .selectable(true),
-                        );
-                    },
-                );
+            });
+            egui::CollapsingHeader::new(crate::tr!("开源许可", "Open-source licenses"))
+            .show(ui, |ui| {
                 if ui
                     .link(crate::tr!(
-                        "查看完整第三方声明",
-                        "View all third-party notices"
+                        "查看第三方许可与版权声明",
+                        "View third-party licenses and copyright notices"
                     ))
                     .clicked()
                 {
@@ -191,6 +172,8 @@ impl App {
                         )));
                     }
                 }
+                ui.strong(crate::tr!("项目许可证 · MIT", "Project license · MIT"));
+                ui.add(egui::Label::new(include_str!("../LICENSE")).wrap().selectable(true));
             });
         });
     }

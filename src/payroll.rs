@@ -1,4 +1,5 @@
-//! Local salary estimates. The bundled arithmetic uses the same shifts and pay cycles as Daozai Live Pay 1.1.1.
+//! Salary estimates and the live capsule readout.
+mod estimate;
 use crate::{
     app::{App, PAYROLL_PAGE},
     paint::{Card, H},
@@ -7,11 +8,9 @@ use crate::{
 use chrono::Local;
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::time::Duration;
 
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(111, 219, 162);
-const SOURCE: &str = include_str!("../assets/payroll-calculation.js");
 const TRACK_LEFT: f32 = 44.;
 const TRACK_RIGHT: f32 = 373.;
 const TRACK_CENTER: f32 = 112.;
@@ -65,8 +64,7 @@ impl Default for Preferences {
         }
     }
 }
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Summary {
     phase: String,
     summary: String,
@@ -85,48 +83,12 @@ struct Summary {
     payday: Option<Payday>,
     notice: Option<PayNotice>,
 }
-#[derive(Deserialize)]
 struct ShiftBreak { from:i64, to:i64, paid:bool }
-#[derive(Deserialize)]
 struct Payday {
     countdown: String,
 }
-#[derive(Deserialize)]
 struct PayNotice {
     id: String,
-}
-impl Preferences {
-    fn calculate(&self, now: i64, offset: i32) -> Result<Summary, String> {
-        let days = self
-            .days
-            .iter()
-            .enumerate()
-            .filter(|(_, on)| **on)
-            .map(|(i, _)| (i + 1).to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let breaks = self
-            .breaks
-            .iter()
-            .take(4)
-            .map(|b| json!({"from":b.from,"to":b.to,"paid":b.paid.to_string()}))
-            .collect::<Vec<_>>();
-        let input = json!({"settings":{"salary":self.monthly.clamp(0.0,10_000_000.0),"days":days,"start":self.start,"end":self.end,
-            "breaks":serde_json::to_string(&breaks).map_err(|e|e.to_string())?,"payroll_cycle":if self.custom{"custom"}else{"month"},
-            "cycle_start":self.from.clamp(1,31),"cycle_end":self.to.clamp(1,31),"payday":self.payday.min(31)},
-            "storage":{"last_notice":self.last_notice},"now":now*1000,"tz":{"offset_minutes":offset}});
-        let runtime = rquickjs::Runtime::new().map_err(|e| e.to_string())?;
-        runtime.set_memory_limit(2 * 1024 * 1024);
-        let ctx = rquickjs::Context::full(&runtime).map_err(|e| e.to_string())?;
-        let raw = ctx
-            .with(|js| -> rquickjs::Result<String> {
-                js.globals().set("payInput", input.to_string())?;
-                js.eval::<(), _>(SOURCE)?;
-                js.eval("JSON.stringify(computeState(JSON.parse(payInput)))")
-            })
-            .map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).map_err(|e| e.to_string())
-    }
 }
 fn money(amount: f64) -> String {
     let formatted = format!("{amount:.2}");
@@ -342,7 +304,7 @@ impl Cache {
         self.prefs = Some(p.clone());
         self.offset = offset;
         self.checked = now;
-        // Amount and countdown interpolate between boundaries. No interpreter runs during ordinary frames.
+        // The readouts interpolate until a shift, break, or calendar boundary is reached.
         self.valid_until = if self.value.next_boundary > now {
             self.value.next_boundary.min(now + 3600)
         } else {
