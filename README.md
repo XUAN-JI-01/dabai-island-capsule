@@ -1,8 +1,8 @@
 # 大白的岛-灵动胶囊
 
-**V3.0（正式版）** · XUAN-JI · Windows x64
+**V3.0.1（正式版）** · XUAN-JI · Windows x64
 
-**[下载 Windows 安装包（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.0/Dabai-Island-v3.0.0-windows-x64-Setup.exe)** · [V3.0 发布说明与校验文件](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v3.0.0)
+**[下载 Windows 安装包（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.1/Dabai-Island-v3.0.1-windows-x64-Setup.exe)** · [V3.0.1 发布说明与校验文件](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v3.0.1)
 
 按住胶囊拖向其他屏幕边缘，松手会就近停靠。在「设置 → 位置」可以选择需要避让的前台应用。鼠标停在歌词上即可控制音乐，移到时间上可打开专注，停在某个额度上能查看该账户。点击消息圆点直达未读，也可以把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
@@ -14,7 +14,9 @@
 
 双击 Windows x64 安装程序，按向导完成安装。从桌面或开始菜单即可打开胶囊。安装程序包含 Codex 适配器和使用说明。卸载入口位于 Windows「设置 → 应用 → 已安装的应用」。
 
-习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.0/Dabai-Island-v3.0.0-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.1/Dabai-Island-v3.0.1-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+
+从 V3.0 升级时，先在托盘退出旧版，再运行新版安装包覆盖安装，原有设置和记录会保留。安装 V3.0.1 后，可在「设置 → 关于」打开「自动检查更新」。胶囊运行时每 3 小时检查一次，发现新版后点「下载并安装」即可升级。
 
 ## 岛上有哪些功能
 
