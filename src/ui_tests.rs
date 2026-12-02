@@ -2929,16 +2929,19 @@ fn island_lyrics_share_a_fixed_viewport_and_keep_neighboring_icons_still(){
     let mut h=H::new();h.app.settings.island_lyrics=true;
     h.media=crate::smtc::NowPlaying{title:"Track".into(),artist:"Artist".into(),position:7.0,duration:120.0,playing:true,..Default::default()};
     let mut geometry = Vec::new();
-    for line in ["晚风","愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光","晚风"] {
+    for line in ["又将别离","愿每一个认真生活的人，都能在平凡的日子里找到属于自己的光","Hi","سلام","又将别离"] {
         h.app.set_lyrics("Track","Artist",120.0,crate::lyrics::parse_lrc(&format!("[00:05]{line}\n[00:15]下一句")));
         for _ in 0..90 {
             h.frame(vec![]);
         }
         let (text, clip)=h.shapes.iter().find_map(|shape|match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text()==line=>Some((text,shape.clip_rect)),_=>None,
+            egui::Shape::Text(text) if text.galley.text()==crate::rtl_text::display(line).as_ref()=>Some((text,shape.clip_rect)),_=>None,
         }).expect("显示完整单行并在歌词槽内裁剪");
         let clock=h.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.text()=="09:41"=>Some(t.visual_bounding_rect()),_=>None}).unwrap();
         let bounds=text.visual_bounding_rect().intersect(clip);
+        if text.galley.size().x <= clip.width() {
+            assert!((bounds.center().x-clip.center().x).abs()<=1.0,"短句应在封面和播放指示之间居中：{line}");
+        }
         assert!((clock.center().y-bounds.center().y).abs()<5.0 && clock.right()+4.0<bounds.left(),"时钟和歌词应在同一行并留有间距");
         assert!(!text.galley.elided);
         assert_eq!(text.galley.rows.len(),1);

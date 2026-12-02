@@ -31,9 +31,16 @@ impl Line {
         let full = self.galley.size().x;
         if full <= 0.0 { return; }
         let y = height * 0.5 - self.galley.mesh_bounds.center().y;
+        let origin = if full <= width {
+            (width * 0.5 - self.galley.mesh_bounds.center().x).clamp(0.0, width - full)
+        } else if self.rtl {
+            width - full
+        } else {
+            0.0
+        };
         let offset = travel(full, width, self.elapsed, self.duration, animate);
         for start in [-offset, full + GAP - offset] {
-            let x = if self.rtl { width - full - start } else { start };
+            let x = origin + if self.rtl { -start } else { start };
             if x + full > 0.0 && x < width {
                 let pos = text.pos(left + x, y);
                 if (text.s - 1.0).abs() < 0.001 {
