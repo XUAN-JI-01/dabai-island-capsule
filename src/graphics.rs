@@ -17,6 +17,11 @@ fn compatible(mut options:eframe::NativeOptions,backends:eframe::wgpu::Backends)
         #[cfg(windows)]
         if backends==eframe::wgpu::Backends::DX12 {
             let prefer_high=setup.power_preference==eframe::wgpu::PowerPreference::HighPerformance;
+            if let Some(monitor) = island_monitor() {
+                setup.native_adapter_candidates = Some(std::sync::Arc::new(move |instance, surface| {
+                    display_adapter_candidates(instance, monitor, surface)
+                }));
+            }
             setup.native_adapter_selector=Some(std::sync::Arc::new(move|adapters,surface|select_display_adapter(adapters,surface,prefer_high)));
         }
         // 默认的 Performance 让 DX12 分配器按 256MB 显存块 + 64MB 上传块预留。核显没有独立显存，
@@ -66,6 +71,21 @@ fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&efra
     Ok(usable[index].clone())
 }
 
+#[cfg(windows)]
+fn display_adapter_candidates(
+    instance: &eframe::wgpu::Instance,
+    monitor: isize,
+    surface: Option<&eframe::wgpu::Surface<'_>>,
+) -> Vec<eframe::wgpu::Adapter> {
+    use eframe::wgpu::hal::api::Dx12;
+    let Some(dx12) = (unsafe { instance.as_hal::<Dx12>() }) else { return Vec::new() };
+    dx12.enumerate_adapters_for_monitor(monitor).into_iter()
+        // Each candidate was exposed by this very instance's DX12 backend.
+        .map(|raw| unsafe { instance.create_adapter_from_hal::<Dx12>(raw) })
+        .filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
+        .collect()
+}
+
 /// 设置里选定的岛体屏幕（未选时为主屏）的 HMONITOR。
 #[cfg(windows)]
 pub(crate) fn island_monitor()->Option<isize> {
@@ -94,9 +114,9 @@ fn power_preference(value:Option<&str>)->eframe::wgpu::PowerPreference {
     if value.is_some_and(|value|value.trim().eq_ignore_ascii_case("high")) {eframe::wgpu::PowerPreference::HighPerformance}
     else {eframe::wgpu::PowerPreference::LowPower}
 }
-/// 大白的岛同时存在的纹理只有几十张。DX12 会按绑定上限预建整张描述符表：
-/// 默认 100 万项约 61MB，65536 项约 4MB，仍有上千倍余量。
-const MAX_BINDINGS:u32=65_536;
+/// DX12 eagerly allocates this many shader-visible descriptors. Even with
+/// Settings, plugin artwork and liquid glass open, the UI uses well under 4096.
+const MAX_BINDINGS:u32=4096;
 fn small_memory_blocks(descriptor:eframe::wgpu::DeviceDescriptor<'static>)->eframe::wgpu::DeviceDescriptor<'static>{
     let required_limits=eframe::wgpu::Limits{max_non_sampler_bindings:MAX_BINDINGS,..descriptor.required_limits.clone()};
     eframe::wgpu::DeviceDescriptor{memory_hints:eframe::wgpu::MemoryHints::MemoryUsage,required_limits,..descriptor}
@@ -307,7 +327,48 @@ mod tests {
         let descriptor=small_memory_blocks(base);
         assert!(matches!(descriptor.memory_hints,eframe::wgpu::MemoryHints::MemoryUsage),"核显上默认分块会让进程多占约 300MB");
         assert_eq!(descriptor.required_limits.max_texture_dimension_2d,8192,"保留 egui 的其他设备要求");
-        assert_eq!(descriptor.required_limits.max_non_sampler_bindings,MAX_BINDINGS,"默认 100 万项的描述符表会多占约 61MB");
+        assert_eq!(descriptor.required_limits.max_non_sampler_bindings,4096,"应按桌面 UI 设置描述符堆容量");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dx12_display_candidates_match_attached_output_luids() {
+        use eframe::wgpu::{self, hal::api::Dx12};
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12, ..Default::default()
+        });
+        assert!(display_adapter_candidates(&instance, 0, None).is_empty());
+        let all = instance.enumerate_adapters(wgpu::Backends::DX12);
+        let luid = |adapter: &wgpu::Adapter| unsafe {
+            adapter.as_hal::<Dx12, _, _>(|raw| {
+                let id = raw.unwrap().raw_dxgi_adapter().GetDesc().unwrap().AdapterLuid;
+                (id.HighPart, id.LowPart)
+            })
+        };
+        let full_ids: Vec<_> = all.iter().map(luid).collect();
+        let mut config = eframe::egui_wgpu::WgpuConfiguration::default();
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup else { unreachable!() };
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        setup.native_adapter_candidates = Some(std::sync::Arc::new(|instance, surface| {
+            display_adapter_candidates(instance, 0, surface)
+        }));
+        setup.native_adapter_selector = Some(std::sync::Arc::new(move |offered, _| {
+            assert_eq!(offered.iter().map(luid).collect::<Vec<_>>(), full_ids);
+            Err("fallback enumerated".into())
+        }));
+        assert!(matches!(pollster::block_on(eframe::egui_wgpu::RenderState::create(
+            &config, &instance, None, None, 1, false
+        )), Err(eframe::egui_wgpu::WgpuError::NoSuitableAdapterFound(reason)) if reason == "fallback enumerated"));
+        let displays: std::collections::BTreeSet<_> = all.iter().flat_map(adapter_monitors).collect();
+        for monitor in displays {
+            let expected: Vec<_> = all.iter().filter(|a| adapter_monitors(a).contains(&monitor)).map(luid).collect();
+            let candidates = display_adapter_candidates(&instance, monitor, None);
+            assert_eq!(candidates.iter().map(luid).collect::<Vec<_>>(), expected);
+            for adapter in &all {
+                let other = unsafe { adapter.as_hal::<Dx12, _, _>(|raw| raw.unwrap().another_adapter_drives_monitor(monitor)) };
+                assert_eq!(other, expected.iter().any(|id| *id != luid(adapter)));
+            }
+        }
     }
 
     #[test]

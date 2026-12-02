@@ -10,6 +10,8 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+mod brightness;
+use brightness::{Brightness, BrightnessDevice, Screen};
 
 #[cfg(windows)]
 #[path = "control_page/clash.rs"]
@@ -27,8 +29,8 @@ mod native {
     pub(super) fn set_radio(_: (), _: usize, _: bool) -> Result<(), &'static str> {
         Err("请在 Windows 上使用无线电控制")
     }
-    pub(super) fn brightness(_: &Screen, _: Option<u8>) -> Reading<Option<u8>> {
-        Reading::new(None)
+    pub(super) fn brightness(_: &[Screen], _: Option<(&[String], u8)>) -> Reading<Vec<BrightnessDevice>> {
+        Reading::new(Vec::new())
     }
 }
 #[cfg(not(windows))]
@@ -42,23 +44,6 @@ mod clash {
 const ACCENT: Color32 = Color32::from_rgb(109, 194, 247);
 const RADIO_POLL: Duration = Duration::from_secs(12);
 const BRIGHTNESS_POLL: Duration = Duration::from_secs(25);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Screen {
-    id: String,
-    center: (i32, i32),
-    single: bool,
-}
-impl Screen {
-    fn from_display(display: &Display, single: bool) -> Self {
-        let b = display.bounds;
-        Self {
-            id: display.id.clone(),
-            center: (b.left + (b.right - b.left) / 2, b.top + (b.bottom - b.top) / 2),
-            single,
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum RadioState {
@@ -188,9 +173,8 @@ impl<T: Send + 'static> Worker<T> {
 #[derive(Default)]
 pub(crate) struct State {
     radios: Worker<[RadioState; 2]>,
-    brightness: Worker<Option<u8>>,
+    brightness: Brightness,
     proxy: Worker<Proxy>,
-    screen: Option<Screen>,
     switching_radio: Option<usize>,
     slider_preview: [Option<u8>; 2],
     #[cfg(test)]
@@ -198,14 +182,15 @@ pub(crate) struct State {
 }
 impl State {
     #[cfg(test)]
-    pub(crate) fn preview(wlan: bool, bluetooth: bool, brightness: u8, clash: bool) -> Self {
+    pub(crate) fn preview(wlan: bool, bluetooth: bool, devices: &[(&str, &str, Option<u8>, bool)], clash: bool) -> Self {
         let mut s = Self {
             fixture: true,
             ..Self::default()
         };
         s.radios.value = [wlan, bluetooth].map(|on| if on { RadioState::On } else { RadioState::Off });
-        s.brightness.value = Some(brightness.min(100));
-        s.brightness.completed = Some(Instant::now());
+        s.brightness.worker.value = devices.iter().map(|&(id, label, value, software)| BrightnessDevice {
+            id: id.into(), label: label.into(), value, software, error: None,
+        }).collect();
         s.proxy.value = if clash {
             Proxy::Mode(Mode::Rule)
         } else {
@@ -213,7 +198,7 @@ impl State {
         };
         s
     }
-    fn refresh(&mut self, ctx: &egui::Context, screen: Option<Screen>) {
+    fn refresh(&mut self, ctx: &egui::Context, displays: &[Display]) {
         #[cfg(test)]
         if self.fixture {
             return;
@@ -222,24 +207,12 @@ impl State {
         if !self.radios.writing {
             self.switching_radio = None;
         }
-        self.brightness.collect();
-        self.proxy.collect();
-        if self.screen != screen {
-            // Dropping the receiver prevents the previous screen's result from being applied here.
-            self.brightness = Worker::default();
+        if self.brightness.refresh(ctx, displays) {
             self.slider_preview[1] = None;
-            self.screen = screen;
         }
+        self.proxy.collect();
         if self.radios.due(RADIO_POLL) {
             self.radios.run(ctx, false, || Reading::new(native::radios()));
-        }
-        if self.brightness.due(BRIGHTNESS_POLL) {
-            if let Some(screen) = self.screen.clone() {
-                self.brightness
-                    .run(ctx, false, move || native::brightness(&screen, None));
-            } else {
-                self.brightness.completed = Some(Instant::now());
-            }
         }
         if self.proxy.due(RADIO_POLL) {
             self.proxy.run(ctx, false, || clash::inspect(None));
@@ -274,16 +247,18 @@ impl State {
             Reading { value: actual, error }
         });
     }
-    fn set_brightness(&mut self, ctx: &egui::Context, value: u8) {
+    fn set_brightness(&mut self, ctx: &egui::Context, target: Option<&str>, value: u8) {
+        let value = value.clamp(self.brightness.minimum(target), 100);
+        let ids = self.brightness.writable_ids(target);
+        if ids.is_empty() { return; }
         #[cfg(test)]
         if self.fixture {
-            self.brightness.value = Some(value);
+            for device in &mut self.brightness.worker.value {
+                if ids.contains(&device.id) { device.value = Some(value); }
+            }
             return;
         }
-        if let Some(target) = self.screen.clone() {
-            self.brightness
-                .run(ctx, true, move || native::brightness(&target, Some(value)));
-        }
+        self.brightness.queue_write(ctx, ids, value);
     }
     fn mode(&mut self, ctx: &egui::Context, mode: Mode) {
         #[cfg(test)]
@@ -461,27 +436,35 @@ fn radio_tile(
     }
 }
 
+struct LevelReading<'a> {
+    value: Option<u8>,
+    minimum: u8,
+    muted: bool,
+    busy: bool,
+    scope_visible: bool,
+    mixed: Option<&'a str>,
+}
+
 fn level(
     c: &Card,
     index: usize,
     cy: f32,
-    value: Option<u8>,
-    muted: bool,
-    busy: bool,
+    reading: LevelReading<'_>,
     preview: &mut Option<u8>,
     cmds: &mut Vec<Cmd>,
 ) -> Option<u8> {
+    let LevelReading { value, minimum, muted, busy, scope_visible, mixed } = reading;
     let name = if index == 0 { "音量" } else { "亮度" };
     let left = 131.0;
-    let right = 333.0;
+    let right = if scope_visible { 315.0 } else { 333.0 };
     glyph(
         c,
         index + 2,
         50.0,
-        cy,
+        if scope_visible { cy - 8.0 } else { cy },
         if value.is_some() { theme::WHITE } else { theme::DIM },
     );
-    repaint_text(c, 65.0, cy, name, 12.0, W::Semibold, theme::WHITE);
+    repaint_text(c, 65.0, if scope_visible { cy - 8.0 } else { cy }, name, 12.0, W::Semibold, theme::WHITE);
     let Some(value) = value else {
         *preview = None;
         let link = c.hit(
@@ -525,11 +508,8 @@ fn level(
     if c.live && !busy {
         if r.is_pointer_button_down_on() || r.drag_stopped() || r.clicked() {
             if let Some(p) = r.interact_pointer_pos() {
-                *preview = Some(
-                    ((c.to_local(p).x - left) / (right - left) * 100.0)
-                        .round()
-                        .clamp(0.0, 100.0) as u8,
-                );
+                let fraction = ((c.to_local(p).x - left) / (right - left)).clamp(0.0, 1.0);
+                *preview = Some(minimum + (fraction * f32::from(100 - minimum)).round() as u8);
             }
         }
         if r.drag_stopped() || r.clicked() {
@@ -538,11 +518,11 @@ fn level(
         if r.has_focus() {
             let next = c.ui.input(|i| {
                 if i.key_pressed(egui::Key::ArrowLeft) {
-                    Some(value.saturating_sub(2))
+                    Some(value.saturating_sub(2).max(minimum))
                 } else if i.key_pressed(egui::Key::ArrowRight) {
                     Some(value.saturating_add(2).min(100))
                 } else if i.key_pressed(egui::Key::Home) {
-                    Some(0)
+                    Some(minimum)
                 } else if i.key_pressed(egui::Key::End) {
                     Some(100)
                 } else {
@@ -558,7 +538,7 @@ fn level(
         *preview = None;
     }
     let v = commit.or(*preview).unwrap_or(value);
-    let x = left + (right - left) * f32::from(v) / 100.0;
+    let x = left + (right - left) * f32::from(v.saturating_sub(minimum)) / f32::from(100 - minimum);
     c.fill(
         left,
         cy - 1.6,
@@ -567,13 +547,13 @@ fn level(
         1.6,
         Color32::from_white_alpha(52),
     );
-    if v > 0 {
+    if v > minimum {
         c.fill(left, cy - 1.6, x - left, 3.2, 1.6, ACCENT);
     }
     c.circle(x, cy, 5.4, theme::WHITE);
     c.circle(x, cy, if r.hovered() { 3.6 } else { 2.9 }, ACCENT);
-    let text = if muted && preview.is_none() && commit.is_none() {
-        "静音".into()
+    let text = if preview.is_none() && commit.is_none() && (muted || mixed.is_some()) {
+        mixed.unwrap_or("静音").to_owned()
     } else {
         format!("{v}%")
     };
@@ -582,18 +562,19 @@ fn level(
 }
 impl App {
     pub(crate) fn draw_controls(&mut self, c: &Card, env: &Env, cmds: &mut Vec<Cmd>) {
-        let display = crate::display_layout::selected(&self.displays, &self.settings.display_id)
-            .map(|d| Screen::from_display(d, self.displays.len() == 1));
-        self.dabai.controls.draw(c, env, cmds, display);
+        if self.dabai.controls.draw(c, env, cmds, &self.displays, &mut self.settings.dabai.brightness_target) {
+            self.settings.save();
+        }
     }
 }
 impl State {
-    fn draw(&mut self, c: &Card, env: &Env, cmds: &mut Vec<Cmd>, display: Option<Screen>) {
+    fn draw(&mut self, c: &Card, env: &Env, cmds: &mut Vec<Cmd>, displays: &[Display], target: &mut Option<String>) -> bool {
         let ctx = c.ui.ctx();
         let state = self;
         if c.live && !env.recording {
-            state.refresh(ctx, display);
+            state.refresh(ctx, displays);
         }
+        if state.brightness.picker { return state.brightness.draw_picker(c, target); }
         repaint_text(c, 35.0, 47.0, "系统控制", 16.0, W::Semibold, theme::WHITE);
         let settings = c
             .hit(310.0, 35.0, 74.0, 23.0, "open-windows-settings")
@@ -632,28 +613,27 @@ impl State {
             c,
             0,
             131.0,
-            env.volume.map(|(v, _)| v.min(100) as u8),
-            env.volume.is_some_and(|(_, m)| m),
-            false,
+            LevelReading { value: env.volume.map(|(v, _)| v.min(100) as u8), minimum: 0,
+                muted: env.volume.is_some_and(|(_, m)| m), busy: false, scope_visible: false, mixed: None },
             &mut state.slider_preview[0],
             cmds,
         ) {
             cmds.push(Cmd::SetVolume(v.into()));
         }
         c.seg((36.0, 150.0), (383.0, 150.0), 1.0, Color32::from_white_alpha(21));
-        let brightness_busy =
-            state.brightness.writing || (state.brightness.value.is_none() && state.brightness.task.is_some());
+        let selected = target.as_deref();
+        let (value, mixed) = state.brightness.levels(selected);
+        let scope_visible = state.brightness.show_scope(selected);
+        if scope_visible { state.brightness.scope_button(c, selected); }
         if let Some(v) = level(
             c,
             1,
             170.0,
-            state.brightness.value,
-            false,
-            brightness_busy,
+            LevelReading { value, minimum: state.brightness.minimum(selected), muted: false, busy: state.brightness.busy(value), scope_visible, mixed: mixed.as_deref() },
             &mut state.slider_preview[1],
             cmds,
         ) {
-            state.set_brightness(ctx, v);
+            state.set_brightness(ctx, selected, v);
         }
         if state.proxy.value != Proxy::Absent {
             c.seg((36.0, 190.0), (383.0, 190.0), 1.0, Color32::from_white_alpha(21));
@@ -709,14 +689,12 @@ impl State {
                 );
             }
         }
-        if let Some(error) = state
-            .radios
-            .error
-            .or(state.brightness.error)
-            .or(state.proxy.error)
-        {
-            repaint_text(c, 36.0, 232.0, error, 10.0, W::Regular, theme::GRAY);
+        let brightness_notice = state.brightness.notice(selected);
+        if let Some(error) = state.radios.error.or(brightness_notice.as_deref()).or(state.proxy.error) {
+            let y = if state.proxy.value == Proxy::Absent { 205.0 } else { 232.0 };
+            repaint_text(c, 36.0, y, &c.fit(error, 10.0, W::Regular, 345.0), 10.0, W::Regular, theme::GRAY);
         }
+        false
     }
 }
 
@@ -727,6 +705,8 @@ mod tests {
     struct Harness {
         ctx: egui::Context,
         state: State,
+        target: Option<String>,
+        saved_selections: usize,
         env: Env,
         live: bool,
         t: f64,
@@ -738,7 +718,9 @@ mod tests {
             egui_extras::install_image_loaders(&ctx);
             Self {
                 ctx,
-                state: State::preview(true, false, 64, true),
+                state: State::preview(true, false, &[("panel", "显示器 1", Some(64),false)], true),
+                target: None,
+                saved_selections: 0,
                 env: Env {
                     volume: Some((38, false)),
                     ..Env::default()
@@ -765,7 +747,9 @@ mod tests {
                         .show(ctx, |ui| {
                             let mut c = Card::new(ui, egui::Pos2::ZERO, rect);
                             c.live = self.live;
-                            self.state.draw(&c, &self.env, &mut cmds, None);
+                            if self.state.draw(&c, &self.env, &mut cmds, &[], &mut self.target) {
+                                self.saved_selections += 1;
+                            }
                         });
                 },
             );
@@ -805,7 +789,7 @@ mod tests {
         assert!(h.click(298.0, 208.0).is_empty());
         assert_eq!(h.state.proxy.value, Proxy::Absent);
         assert!(
-            h.state.radios.task.is_none() && h.state.brightness.task.is_none() && h.state.proxy.task.is_none()
+            h.state.radios.task.is_none() && h.state.brightness.worker.task.is_none() && h.state.proxy.task.is_none()
         );
     }
     #[test]
@@ -818,8 +802,8 @@ mod tests {
             .is_empty());
         assert_eq!(h.pointer(232.0, 131.0, false), [Cmd::SetVolume(50)]);
         h.click(333.0, 170.0);
-        assert_eq!(h.state.brightness.value, Some(100));
-        h.state.brightness.value = None;
+        assert_eq!(h.state.brightness.levels(None).0, Some(100));
+        h.state.brightness.worker.value[0].value = None;
         h.frame(vec![]);
         assert_eq!(h.click(345.0, 170.0), [Cmd::Open("ms-settings:display".into())]);
         h.live = false;
@@ -828,24 +812,111 @@ mod tests {
         assert_eq!(h.state.radios.value[0], RadioState::On);
     }
 
+    #[test]
+    fn v3_controls_picker_routes_single_and_group_writes_and_survives_disconnection() {
+        let mut h = Harness::new();
+        for (id, value) in [("external", Some(24)), ("projector", None)] {
+            h.state.brightness.worker.value.push(BrightnessDevice {
+                id: id.into(), label: id.into(), value, software: false, error: None,
+            });
+        }
+        h.frame(vec![]);
+        assert_eq!(h.state.brightness.levels(None), (Some(44), Some("24–64%".into())));
+        assert_eq!(h.state.brightness.writable_ids(None), ["panel", "external"]);
+        h.click(73.0, 177.0);
+        h.frame(vec![]);
+        assert!(h.state.brightness.picker);
+        h.click(151.0, 148.0); // All, internal, external, projector
+        assert_eq!(h.target.as_deref(), Some("external"));
+        assert_eq!(h.saved_selections, 1);
+        h.frame(vec![]);
+        h.click(223.0, 170.0);
+        assert_eq!(h.state.brightness.levels(Some("external")).0, Some(50));
+        assert_eq!(h.state.brightness.levels(Some("panel")).0, Some(64));
+
+        h.state.brightness.worker.value.retain(|d| d.id != "external");
+        h.frame(vec![]);
+        assert!(h.state.brightness.writable_ids(h.target.as_deref()).is_empty());
+        assert!(h.state.brightness.notice(h.target.as_deref()).unwrap().contains("已断开"));
+        h.click(162.0, 170.0);
+        assert_eq!(h.state.brightness.levels(Some("panel")).0, Some(64));
+        h.state.brightness.worker.value.insert(0, BrightnessDevice {
+            id: "external".into(), label: "重连".into(), value: Some(48), software: false, error: None,
+        });
+        assert_eq!(h.state.brightness.levels(h.target.as_deref()).0, Some(48));
+        h.click(73.0, 177.0);
+        h.frame(vec![]);
+        h.click(151.0, 79.0);
+        assert!(h.target.is_none());
+        assert_eq!(h.saved_selections, 2);
+        h.frame(vec![]);
+        h.click(315.0, 170.0);
+        assert_eq!(h.state.brightness.levels(None), (Some(100), None));
+        assert_eq!(h.state.brightness.levels(Some("projector")).0, None);
+        assert_eq!(h.saved_selections, 2);
+    }
+
+    #[test]
+    fn v3_controls_remember_brightness_target_independently_of_island_location() {
+        let prior: crate::dabai::Preferences = serde_json::from_str("{}").unwrap();
+        assert!(prior.brightness_target.is_none());
+        let mut preferences = prior;
+        preferences.brightness_target = Some("physical-monitor-id".into());
+        let saved = serde_json::to_string(&preferences).unwrap();
+        let loaded: crate::dabai::Preferences = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.brightness_target, preferences.brightness_target);
+    }
+
+    #[test]
+    fn v3_controls_software_dimming_floor_applies_only_to_affected_targets() {
+        let mut h = Harness::new();
+        h.state.brightness.worker.value.push(BrightnessDevice {
+            id: "dim:external".into(), label: "外接屏".into(), value: Some(100), software: true, error: None,
+        });
+        h.frame(vec![]);
+        h.click(131.0, 170.0);
+        assert_eq!(h.state.brightness.levels(None), (Some(10), None));
+        h.target = Some("panel".into());
+        h.frame(vec![]);
+        h.click(131.0, 170.0);
+        assert_eq!(h.state.brightness.levels(Some("panel")).0, Some(0));
+        assert_eq!(h.state.brightness.levels(Some("external")).0, Some(10));
+        h.target = Some("external".into());
+        h.frame(vec![]);
+        h.click(315.0, 170.0);
+        assert_eq!(h.state.brightness.levels(h.target.as_deref()).0, Some(100));
+        assert_eq!(h.state.brightness.writable_ids(h.target.as_deref()), ["dim:external"]);
+        let monitor = &mut h.state.brightness.worker.value[1];
+        monitor.id = "external".into();
+        monitor.software = false;
+        monitor.value = Some(46);
+        assert_eq!(h.state.brightness.levels(h.target.as_deref()).0, Some(46));
+        assert_eq!(h.state.brightness.writable_ids(h.target.as_deref()), ["external"]);
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "optional read-only Windows device probe"]
     fn v3_controls_readonly_device_probe() {
         let radios = native::radios();
         let screens = crate::display_layout::connected();
-        let brightness = crate::display_layout::selected(&screens, "")
-            .and_then(|d| native::brightness(&Screen::from_display(d, screens.len() == 1), None).value);
+        let devices = screens.iter().map(|d| Screen::from_display(d, screens.len() == 1)).collect::<Vec<_>>();
+        let brightness = native::brightness(&devices, None).value;
         let proxy = clash::inspect(None).value;
         eprintln!(
-            "WLAN {:?}, Bluetooth {:?}, brightness available {}, Clash {:?}",
+            "WLAN {:?}, Bluetooth {:?}, physical displays {}, brightness available {}, Clash {:?}",
             radios[0],
             radios[1],
-            brightness.is_some(),
+            brightness.len(), brightness.iter().filter(|d| d.value.is_some()).count(),
             proxy
         );
+        for device in &brightness {
+            eprintln!("{} · {:?} · {}", device.label, device.value, device.error.unwrap_or(if device.software { "软件调暗" } else { "硬件可调" }));
+        }
         assert_ne!(radios[0], RadioState::Pending);
         assert_ne!(radios[1], RadioState::Pending);
-        assert!(brightness.is_none_or(|v| v <= 100));
+        assert!(brightness.iter().all(|d| d.value.is_none_or(|v| v <= 100)));
+        let mut ids = std::collections::HashSet::new();
+        assert!(brightness.iter().all(|d| !d.id.is_empty() && ids.insert(&d.id)));
     }
 }

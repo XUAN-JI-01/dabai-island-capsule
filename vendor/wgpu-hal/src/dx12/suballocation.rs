@@ -23,7 +23,7 @@ pub(crate) fn create_allocator_wrapper(
     let mb = 1024 * 1024;
     let allocation_sizes = match memory_hints {
         wgt::MemoryHints::Performance => gpu_allocator::AllocationSizes::default(),
-        wgt::MemoryHints::MemoryUsage => gpu_allocator::AllocationSizes::new(8 * mb, 4 * mb),
+        wgt::MemoryHints::MemoryUsage => gpu_allocator::AllocationSizes::new(4 * mb, 4 * mb),
         wgt::MemoryHints::Manual {
             suballocated_device_memory_block_size,
         } => {
@@ -107,7 +107,7 @@ pub(crate) fn create_buffer_resource(
 pub(crate) fn create_texture_resource(
     device: &crate::dx12::Device,
     desc: &crate::TextureDescriptor,
-    raw_desc: Direct3D12::D3D12_RESOURCE_DESC,
+    mut raw_desc: Direct3D12::D3D12_RESOURCE_DESC,
 ) -> Result<(Direct3D12::ID3D12Resource, Option<AllocationWrapper>), crate::DeviceError> {
     // Workaround for Intel Xe drivers
     if !device.private_caps.suballocation_supported {
@@ -119,13 +119,27 @@ pub(crate) fn create_texture_resource(
 
     let name = desc.label.unwrap_or("Unlabeled texture");
 
+    // A 4 KiB tile contains 32×32 RGBA8 texels. At most sixteen tiles for the
+    // top mip qualify a sampled 2D texture for D3D12's small placement alignment.
+    let small_rgba = desc.dimension == wgt::TextureDimension::D2
+        && desc.size.depth_or_array_layers == 1
+        && desc.sample_count == 1
+        && raw_desc.Flags == Direct3D12::D3D12_RESOURCE_FLAG_NONE
+        && matches!(desc.format, wgt::TextureFormat::Rgba8Unorm | wgt::TextureFormat::Rgba8UnormSrgb
+            | wgt::TextureFormat::Bgra8Unorm | wgt::TextureFormat::Bgra8UnormSrgb)
+        && desc.size.width.div_ceil(32) * desc.size.height.div_ceil(32) <= 16;
+    if small_rgba {
+        raw_desc.Alignment = u64::from(Direct3D12::D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    }
     let mut allocator = device.mem_allocator.lock();
-    let allocation_desc = AllocationCreateDesc::from_d3d12_resource_desc(
-        allocator.allocator.device(),
-        &raw_desc,
-        name,
-        location,
-    );
+    let requirements = |desc: &Direct3D12::D3D12_RESOURCE_DESC| {
+        AllocationCreateDesc::from_d3d12_resource_desc(allocator.allocator.device(), desc, name, location)
+    };
+    let mut allocation_desc = requirements(&raw_desc);
+    if small_rgba && (allocation_desc.alignment != raw_desc.Alignment || allocation_desc.size == u64::MAX) {
+        raw_desc.Alignment = 0;
+        allocation_desc = requirements(&raw_desc);
+    }
     let allocation = allocator.allocator.allocate(&allocation_desc)?;
     let mut resource = None;
 

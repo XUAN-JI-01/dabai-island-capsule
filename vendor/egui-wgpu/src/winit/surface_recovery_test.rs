@@ -59,7 +59,7 @@ pub fn verify_dx12_surface_recovery() {
             |ctx| {
                 ctx.layer_painter(egui::LayerId::background()).image(
                     image,
-                    screen,
+                    screen.shrink(10.0),
                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                     Color32::WHITE,
                 );
@@ -134,4 +134,33 @@ pub fn verify_dx12_surface_recovery() {
         baseline,
         buffer_count()
     );
+
+    #[cfg(feature = "direct-composition")]
+    {
+        // Exercise the same low-memory composition tree as the island, including
+        // a reconfigured swap chain and premultiplied pixels on either side of its edge.
+        pollster::block_on(painter.set_window(ViewportId::ROOT, None)).unwrap();
+        painter.configuration.direct_composition = true;
+        #[allow(deprecated)]
+        let window = event_loop.create_window(
+            Window::default_attributes().with_visible(false).with_inner_size(PhysicalSize::new(64, 64))
+        ).unwrap();
+        pollster::block_on(painter.set_window(ViewportId::ROOT, Some(Arc::new(window)))).unwrap();
+        let size = std::num::NonZeroU32::new(80).unwrap();
+        painter.on_window_resized(ViewportId::ROOT, size, size);
+        assert!(painter.take_direct_composition_error().is_none());
+        let surface = &painter.surfaces[&ViewportId::ROOT];
+        assert!(surface.dcomp.as_ref().is_some_and(|target| super::direct_composition_active(target.hwnd)));
+        assert_eq!(surface.alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied);
+        draw(&mut painter, texture.id(), true);
+        state.device.poll(wgpu::Maintain::Wait);
+        let mut events = Vec::new();
+        painter.handle_screenshots(&mut events);
+        let image = events.into_iter().find_map(|event| match event {
+            Event::Screenshot { image, .. } => Some(image), _ => None,
+        }).expect("没有读到透明交换链帧");
+        assert_eq!(image.size, [80, 80]);
+        assert_eq!(image[(0, 0)].a(), 0);
+        assert_eq!(image[(32, 32)], Color32::GREEN);
+    }
 }

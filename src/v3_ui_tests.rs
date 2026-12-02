@@ -63,11 +63,17 @@ fn capsule_desk_v3_face_opens_home_and_launches_the_selected_app() {
     h.click_text("计算器");
     assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Open(path) if path.ends_with("calc.exe"))));
     h.app.choose_tab(&crate::dabai::Tab::Controls);
-    h.app.dabai.controls=crate::control_page::State::preview(true,false,64,true);
+    h.app.dabai.controls=crate::control_page::State::preview(true,false,&[
+        ("internal","显示器 1 · 内置屏幕",Some(64),false),("desk","显示器 2 · 桌面显示器",Some(30),false),("projector","显示器 3 · 投影仪",Some(100),true),
+    ],true);
     capture(&mut h,&mut raster,"v3-controls.png");
     for label in ["音量","亮度","WLAN","蓝牙","Clash Verge"] {
         assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(label))),"missing {label}");
     }
+    h.click_text("全部屏幕");
+    capture(&mut h,&mut raster,"v3-controls-display-picker.png");
+    h.click_text("显示器 2 · 桌面显示器");
+    assert_eq!(h.app.settings.dabai.brightness_target.as_deref(),Some("desk"));
 }
 
 #[test]

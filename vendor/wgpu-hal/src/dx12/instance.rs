@@ -12,6 +12,41 @@ use windows::{
 use super::SurfaceTarget;
 use crate::{auxil, dx12::D3D12Lib};
 
+fn adapters_driving_monitor(
+    factory: auxil::dxgi::factory::DxgiFactory,
+    monitor: isize,
+) -> impl Iterator<Item = auxil::dxgi::factory::DxgiAdapter> {
+    auxil::dxgi::factory::enumerate_adapters(factory).into_iter().filter(move |adapter| {
+        (0..)
+            .map_while(|index| unsafe { adapter.EnumOutputs(index) }.ok())
+            .filter_map(|output| unsafe { output.GetDesc() }.ok())
+            .any(|desc| desc.AttachedToDesktop.as_bool() && desc.Monitor.0 as isize == monitor)
+    })
+}
+
+impl super::Instance {
+    /// Enumerate DXGI outputs before D3D12CreateDevice. A render-only or
+    /// virtual adapter with the same marketing name need not start its driver.
+    pub fn enumerate_adapters_for_monitor(&self, monitor: isize) -> Vec<crate::ExposedAdapter<super::Api>> {
+        adapters_driving_monitor(self.factory.clone(), monitor)
+            .filter_map(|raw| super::Adapter::expose(raw, &self.library, self.flags, self.dxc_container.clone()))
+            .collect()
+    }
+}
+
+impl super::Adapter {
+    /// Recheck ownership after moving the island. A fresh DXGI factory sees
+    /// newly connected displays. Compare LUIDs even for identical GPU models.
+    pub fn another_adapter_drives_monitor(&self, monitor: isize) -> bool {
+        let Ok(current) = (unsafe { self.raw.GetDesc2() }) else { return false };
+        let Ok((_library, factory)) = auxil::dxgi::factory::create_factory(self.private_caps.instance_flags) else { return false };
+        adapters_driving_monitor(factory, monitor).any(|raw| {
+            unsafe { raw.GetDesc2() }.is_ok_and(|desc| desc.AdapterLuid != current.AdapterLuid)
+                && super::Adapter::expose(raw, &self.library, self.private_caps.instance_flags, self.dxc_container.clone()).is_some()
+        })
+    }
+}
+
 impl crate::Instance for super::Instance {
     type A = super::Api;
 

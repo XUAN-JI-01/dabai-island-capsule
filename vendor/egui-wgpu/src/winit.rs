@@ -96,12 +96,7 @@ fn create_direct_composition_surface(
     use crate::WgpuError::DirectComposition;
     use windows::core::Interface as _;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, D3D11_SDK_VERSION,
-    };
     use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice2;
-    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
     let RawWindowHandle::Win32(win32) = window.window_handle()?.as_raw() else {
@@ -109,33 +104,12 @@ fn create_direct_composition_surface(
     };
     let hwnd = win32.hwnd.get();
 
-    // 用同一 DXGI 适配器创建 D3D11 设备，兼顾无法从 D3D12 查询 IDXGIDevice 的驱动。
-    let dxgi_adapter = unsafe {
-        adapter.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal| {
-            hal.map(|adapter| adapter.raw_dxgi_adapter().clone())
-        })
+    if adapter.get_info().backend != wgpu::Backend::Dx12 {
+        return Err(DirectComposition("当前适配器未使用 Direct3D 12".into()));
     }
-    .ok_or_else(|| DirectComposition("当前适配器未使用 Direct3D 12".into()))?;
-    let mut d3d11: Option<ID3D11Device> = None;
-    unsafe {
-        D3D11CreateDevice(
-            &dxgi_adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            None,
-            Default::default(),
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut d3d11),
-            None,
-            None,
-        )
-    }
-    .map_err(|error| DirectComposition(format!("D3D11CreateDevice：{error}")))?;
-    let d3d11 = d3d11.ok_or_else(|| DirectComposition("D3D11CreateDevice 未返回设备".into()))?;
-    let dxgi_device: IDXGIDevice = d3d11
-        .cast()
-        .map_err(|error| DirectComposition(format!("IDXGIDevice：{error}")))?;
-    let device: IDCompositionDevice = unsafe { DCompositionCreateDevice2(&dxgi_device) }
+    // SetContent receives the swap chain from the DX12 queue. Only DComp's own
+    // CreateSurface/BeginDraw path needs a separate rendering device.
+    let device: IDCompositionDevice = unsafe { DCompositionCreateDevice2(None) }
         .map_err(|error| DirectComposition(format!("DCompositionCreateDevice2：{error}")))?;
     let visual = unsafe { device.CreateVisual() }
         .map_err(|error| DirectComposition(format!("CreateVisual：{error}")))?;

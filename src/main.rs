@@ -1675,8 +1675,10 @@ impl RendererWatch {
             return None;
         };
         let owns_display=graphics::adapter_monitors(&state.adapter).contains(&island);
-        let other_adapter=!owns_display
-            && state.available_adapters.iter().any(|adapter|graphics::adapter_monitors(adapter).contains(&island));
+        let other_adapter=!owns_display && self.startup_monitor!=Some(island)
+            && unsafe { state.adapter.as_hal::<eframe::wgpu::hal::api::Dx12, _, _>(
+                |adapter| adapter.is_some_and(|adapter| adapter.another_adapter_drives_monitor(island))
+            ) };
         // 连续两次（约 10 秒）都不一致才重启，避免拖动或插拔屏幕的过程中反复切换。
         if !self.monitor_mismatch(island,owns_display,other_adapter)
             || !diagnostics::display_adapter_restart_allowed() {return None;}

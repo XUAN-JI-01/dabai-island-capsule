@@ -3,6 +3,62 @@ static DX12_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 #[test]
+fn dx12_small_icons_share_heap_space_and_keep_their_pixels() {
+    let _guard = DX12_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12, ..Default::default()
+    });
+    let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits { max_non_sampler_bindings: 4096, ..Default::default() },
+        memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default()
+    }, None)).unwrap();
+    let before = device.generate_allocator_report().unwrap();
+    const COUNT: usize = 40;
+    let icons: Vec<_> = (0..COUNT).map(|_| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("resident small icon"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })).collect();
+    let report = device.generate_allocator_report().unwrap();
+    // Intel Xe uses committed resources because of its driver workaround.
+    if report.allocations.len() > before.allocations.len() {
+        assert_eq!(report.allocations.len() - before.allocations.len(), COUNT);
+        assert!(report.total_allocated_bytes - before.total_allocated_bytes <= COUNT as u64 * 16 * 1024);
+        assert!(report.total_reserved_bytes - before.total_reserved_bytes <= 4 * 1024 * 1024);
+    }
+    let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: (COUNT * stride) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let pixel = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    for (index, icon) in icons.iter().enumerate() {
+        queue.write_texture(icon.as_image_copy(), &[index as u8, 25, 180, 255], Default::default(), pixel);
+        encoder.copy_texture_to_buffer(icon.as_image_copy(), wgpu::TexelCopyBufferInfo {
+            buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: (index * stride) as u64, ..Default::default() },
+        }, pixel);
+    }
+    queue.submit([encoder.finish()]);
+    let bytes = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    bytes.map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv().unwrap().unwrap();
+    let mapped = bytes.get_mapped_range();
+    for index in 0..COUNT {
+        assert_eq!(&mapped[index * stride..][..4], &[index as u8, 25, 180, 255]);
+    }
+    drop(mapped);
+    buffer.unmap();
+}
+
+#[cfg(windows)]
+#[test]
 fn dx12_skipped_frames_release_uploads_and_recover() {
     let _guard = DX12_TEST.lock().unwrap_or_else(|error| error.into_inner());
     egui_wgpu::winit::verify_dx12_surface_recovery();

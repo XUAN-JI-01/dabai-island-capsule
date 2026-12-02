@@ -216,11 +216,8 @@ impl App {
         for (target,tab) in tabs.iter().enumerate() {
             let key=self.tab_key(tab);
             let row=ui.push_id(&key,|ui|ui.horizontal(|ui|{
-                let (r,grip)=ui.allocate_exact_size(egui::vec2(24.0,34.0),egui::Sense::click_and_drag());
-                let color=ui.visuals().weak_text_color();
-                for x in [-2.2,2.2]{for y in [-4.2,0.0,4.2]{ui.painter().circle_filled(r.center()+egui::vec2(x,y),1.25,color);}}
+                let grip=reorder_grip(ui,crate::tr!("按住拖动", "Hold and drag"));
                 if pressed && pos.is_some_and(|p|grip.interact_rect.contains(p)){self.dabai.drag=Some((key.clone(),now));}
-                grip.on_hover_text("按住拖动").on_hover_cursor(egui::CursorIcon::Grab);
                 let label=self.tab_name(tab).to_owned();
                 let (name,bytes)=crate::desk_icons::svg(self.tab_icon(tab));
                 ui.add(egui::Image::from_bytes(format!("bytes://dabai/settings-{name}.svg"),bytes).fit_to_exact_size(egui::vec2(16.0,16.0)).tint(self.tab_color(tab)));
@@ -256,12 +253,7 @@ impl App {
             }
         }
         if self.dabai.drag.is_some()&&down {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
-            if let Some(pos)=pos.filter(|p|ui.clip_rect().x_range().contains(p.x)) {
-                let clip=ui.clip_rect();
-                if pos.y<clip.top()+24.0{ui.scroll_with_delta(egui::vec2(0.0,9.0));}
-                else if pos.y>clip.bottom()-24.0{ui.scroll_with_delta(egui::vec2(0.0,-9.0));}
-            }
+            scroll_dragged_rows(ui,pos);
         }
         if released||!down {
             if let (Some(to),Some((key,_)))=(reorder,self.dabai.drag.take()){
@@ -293,6 +285,30 @@ impl App {
             }
         }}
         self.settings.plugin_page_order=plugins;
+    }
+}
+
+pub(crate) fn reorder_grip(ui: &mut egui::Ui, hint: &str) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(24.0, 34.0));
+    let grip = ui.interact(rect, ui.make_persistent_id("reorder-grip"), egui::Sense::click_and_drag());
+    let color = ui.visuals().weak_text_color();
+    for x in [-2.2, 2.2] {
+        for y in [-4.2, 0.0, 4.2] {
+            ui.painter().circle_filled(rect.center() + egui::vec2(x, y), 1.25, color);
+        }
+    }
+    grip.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::Grab)
+}
+
+pub(crate) fn scroll_dragged_rows(ui: &egui::Ui, pointer: Option<egui::Pos2>) {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+    let clip = ui.clip_rect();
+    if let Some(pos) = pointer.filter(|p| clip.x_range().contains(p.x)) {
+        if pos.y < clip.top() + 24.0 {
+            ui.scroll_with_delta(egui::vec2(0.0, 9.0));
+        } else if pos.y > clip.bottom() - 24.0 {
+            ui.scroll_with_delta(egui::vec2(0.0, -9.0));
+        }
     }
 }
 

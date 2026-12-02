@@ -1,8 +1,8 @@
 # 大白的岛-灵动胶囊
 
-**V3.0.3（正式版）** · XUAN-JI · Windows x64
+**V3.0.4（正式版）** · XUAN-JI · Windows x64
 
-**[下载 Windows 安装包（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.3/Dabai-Island-v3.0.3-windows-x64-Setup.exe)** · [V3.0.3 发布说明与校验文件](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v3.0.3)
+**[下载 Windows 安装包（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.4/Dabai-Island-v3.0.4-windows-x64-Setup.exe)** · [V3.0.4 发布说明与校验文件](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v3.0.4)
 
 按住胶囊拖向其他屏幕边缘，松手会就近停靠。在「设置 → 位置」可以选择需要避让的前台应用。鼠标停在歌词上即可控制音乐，移到时间上可打开专注，停在某个额度上能查看该账户。点击消息圆点直达未读，也可以把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
@@ -16,16 +16,16 @@
 
 双击 Windows x64 安装程序，按向导完成安装。从桌面或开始菜单即可打开胶囊。安装程序包含 Codex 适配器和使用说明。卸载入口位于 Windows「设置 → 应用 → 已安装的应用」。
 
-习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.3/Dabai-Island-v3.0.3-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.4/Dabai-Island-v3.0.4-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
 
-V3.0.2 用户可以在「设置 → 关于」检查更新，再点「下载并安装」。打开自动检查后，胶囊运行期间每 3 小时检查一次。如果旧版显示「更新服务暂时限流」，也可以从托盘退出后运行上面的安装包覆盖升级。两种方式都会保留本机设置和记录。
+已安装 V3.0.2 或 V3.0.3 的用户可以在「设置 → 关于」检查更新，再点「下载并安装」。打开自动检查后，胶囊运行期间每 3 小时检查一次。如果旧版显示「更新服务暂时限流」，也可以从托盘退出后运行上面的安装包覆盖升级。两种方式都会保留本机设置和记录。
 
 ## 岛上有哪些功能
 
 | 功能 | 使用方式 |
 | --- | --- |
 | 主页 | 把鼠标停在大白的表情上可进入主页。点右上角齿轮，或打开「设置 → 主页」，即可添加快捷应用、改名、调整顺序或移除。 |
-| 系统控制 | 在同一页调节音量与支持的显示器亮度，切换 WLAN 和蓝牙。检测到 Clash Verge 时可切换规则、全局、直连模式。 |
+| 系统控制 | 调节音量、切换 WLAN 和蓝牙。亮度可同步调节全部屏幕，也可选择单屏，列表会标出硬件调光和软件调暗。检测到 Clash Verge 时可切换规则、全局、直连模式。 |
 | AI 会话 | Codex、Claude Code 和 WorkBuddy 的主对话完成后，胶囊可展开最终答复。同一对话的多轮答复归在一行。点标题打开原会话，点回复数在岛上阅读，双勾可全部标为已读，垃圾桶可清空提醒。Codex、Claude Code 支持岛内回复，接入工具钩子后可处理单次审批。 |
 | 消息与邮箱 | 开启的应用会出现在消息栏，图标旁显示未读数。微信、QQ、企业微信、飞书、钉钉、邮箱、Teams、Slack、Telegram、WhatsApp 和 Discord 可分别开关。提醒横幅可一键标为已读，消息列表可全部清除。消息横幅和列表始终只显示来源和时间，点击后前往来源应用阅读。 |
 | 额度与即梦 | 收起时以圆环查看 Codex 额度，积分最多显示一位小数，整数省略小数点。展开可查看各周期、重置时间或完整积分。在「设置 → AI 额度」管理账户和连接即梦。 |
@@ -43,7 +43,7 @@ V3.0.2 用户可以在「设置 → 关于」检查更新，再点「下载并�
 
 ![大白主页，轻点打招呼，双击比心，下方是可自定义的常用应用](docs/images/v301-home.png)
 
-![V3.0 系统控制，支持音量、亮度、无线电与 Clash Verge 模式](docs/images/v3-controls.png)
+![在系统控制中选择全部屏幕或单台显示器调整亮度](docs/images/v304-brightness-targets.png)
 
 ![专注与健康的独立设置页。左图设置番茄钟与休息时长，右图设置喝水、久坐、提醒时段和午休。](docs/images/v303-focus-health.webp)
 

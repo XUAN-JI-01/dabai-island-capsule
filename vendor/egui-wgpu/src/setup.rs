@@ -95,6 +95,11 @@ pub type NativeAdapterSelectorMethod = Arc<
         + Sync,
 >;
 
+/// Method for offering display-specific candidates without probing every device.
+pub type NativeAdapterCandidates = Arc<
+    dyn Fn(&wgpu::Instance, Option<&wgpu::Surface<'_>>) -> Vec<wgpu::Adapter> + Send + Sync,
+>;
+
 /// Configuration for creating a new wgpu setup.
 ///
 /// Used for [`WgpuSetup::CreateNew`].
@@ -123,6 +128,10 @@ pub struct WgpuSetupCreateNew {
     /// Defaults to `None`.
     pub native_adapter_selector: Option<NativeAdapterSelectorMethod>,
 
+    /// Optional fast path for native display-bound renderers. An empty list
+    /// falls back to enumerating every adapter on the configured backends.
+    pub native_adapter_candidates: Option<NativeAdapterCandidates>,
+
     /// Configuration passed on device request, given an adapter
     pub device_descriptor:
         Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>,
@@ -141,6 +150,7 @@ impl Clone for WgpuSetupCreateNew {
             instance_descriptor: self.instance_descriptor.clone(),
             power_preference: self.power_preference,
             native_adapter_selector: self.native_adapter_selector.clone(),
+            native_adapter_candidates: self.native_adapter_candidates.clone(),
             device_descriptor: self.device_descriptor.clone(),
             trace_path: self.trace_path.clone(),
         }
@@ -156,6 +166,7 @@ impl std::fmt::Debug for WgpuSetupCreateNew {
                 "native_adapter_selector",
                 &self.native_adapter_selector.is_some(),
             )
+            .field("native_adapter_candidates", &self.native_adapter_candidates.is_some())
             .field("trace_path", &self.trace_path)
             .finish()
     }
@@ -177,6 +188,7 @@ impl Default for WgpuSetupCreateNew {
                 .unwrap_or(wgpu::PowerPreference::HighPerformance),
 
             native_adapter_selector: None,
+            native_adapter_candidates: None,
 
             device_descriptor: Arc::new(|adapter| {
                 let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {

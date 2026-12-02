@@ -18,6 +18,7 @@ pub(crate) fn defaults()->Vec<Shortcut>{
 pub(crate) struct State{
     page:usize,
     renaming:Option<PathBuf>,
+    focus_after_reorder: Option<egui::Id>,
     draft:String,
     feedback:String,
     greeting: gestures::Greeting,
@@ -32,6 +33,53 @@ impl State {
     pub(crate) fn leave_face(&mut self, now: f64) {
         self.greeting.enter_or_leave(false, now);
         self.portrait = None;
+    }
+
+    /// Draw the shortcut's name, path and editing controls. Returns true on removal.
+    fn shortcut_fields(&mut self, ui: &mut egui::Ui, app: &mut Shortcut) -> bool {
+        let name_id = ui.make_persistent_id("shortcut-name");
+        if self.renaming.as_ref() == Some(&app.target) {
+            let width = (ui.available_width() - 114.0).max(64.0);
+            let input = ui.add(egui::TextEdit::singleline(&mut self.draft).id(name_id).desired_width(width).char_limit(32));
+            let editing = input.has_focus() || input.lost_focus();
+            let enter = editing && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape = editing && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let valid = !self.draft.trim().is_empty();
+            let save = ui.add_enabled(valid, egui::Button::new(crate::tr!("保存", "Save"))).clicked();
+            let cancel = ui.button(crate::tr!("取消", "Cancel")).clicked();
+            if cancel || escape {
+                self.renaming = None;
+            } else if valid && (save || enter) {
+                app.label = self.draft.trim().to_owned();
+                self.renaming = None;
+            }
+            return false;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 4.0;
+            let button = |ui: &mut egui::Ui, glyph, fallback, action: &str| {
+                let label = format!("{action} · {}", app.label);
+                let icon = crate::extras::settings_icon_text(ui, glyph, fallback);
+                let response = ui.add(egui::Button::new(icon).min_size(egui::vec2(28.0, 28.0))).on_hover_text(&label);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label));
+                response.clicked()
+            };
+            let remove = button(ui, '\u{e74d}', "×", crate::tr!("移除快捷方式", "Remove shortcut"));
+            if button(ui, '\u{e70f}', "✎", crate::tr!("重命名", "Rename")) {
+                self.renaming = Some(app.target.clone());
+                self.draft = app.label.clone();
+                ui.memory_mut(|m| m.request_focus(name_id));
+            }
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(egui::vec2(width, 36.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(width);
+                ui.add(egui::Label::new(&app.label).truncate()).on_hover_text(&app.label);
+                let path = app.target.to_string_lossy();
+                ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).small().weak()).truncate()).on_hover_text(path.as_ref());
+            });
+            remove
+        }).inner
     }
 }
 
@@ -111,6 +159,13 @@ impl App {
 
     pub(crate) fn home_shortcut_settings(&mut self, ui: &mut egui::Ui) {
         use crate::extras::{settings_card, settings_hint, settings_label};
+        let refocus = self.dabai.home.focus_after_reorder.take();
+        if let Some(id) = refocus {
+            // egui also uses arrow presses for directional focus navigation at the end of a frame.
+            ui.memory_mut(|m| {
+                if m.focused().is_some_and(|current| m.had_focus_last_frame(current)) { m.request_focus(id); }
+            });
+        }
         settings_label(ui, crate::tr!("快捷应用", "Quick apps"));
         settings_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -125,67 +180,64 @@ impl App {
             if self.settings.dabai.home_apps.is_empty() {
                 settings_hint(ui, crate::tr!("添加应用后，即可从主页打开。", "Add an app to launch it from Home."));
             } else {
-                settings_hint(ui, crate::tr!("列表顺序就是主页从左到右的显示顺序。", "Apps appear on Home from left to right in this order."));
+                settings_hint(ui, crate::tr!("拖动左侧手柄调整顺序，主页将从左到右按此顺序显示。", "Drag the handles on the left to change the order of apps on Home."));
             }
             if !self.dabai.home.feedback.is_empty() {
                 ui.label(&self.dabai.home.feedback);
             }
-            let len = self.settings.dabai.home_apps.len();
+            let (pointer, down, released, escape) = ui.input(|i| (
+                i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape),
+            ));
+            let pointer = pointer.filter(|p| ui.clip_rect().contains(*p));
+            let mut dragged = None;
+            let mut destination = None;
             let mut reorder = None;
             let mut remove = None;
+            let count = self.settings.dabai.home_apps.len();
             for (index, app) in self.settings.dabai.home_apps.iter_mut().enumerate() {
-                ui.separator();
-                ui.push_id(&app.target, |ui| {
-                    let name_id = ui.make_persistent_id("shortcut-name");
-                    if self.dabai.home.renaming.as_ref() == Some(&app.target) {
-                        ui.horizontal(|ui| {
-                            let width = (ui.available_width() - 114.0).max(64.0);
-                            let draft = &mut self.dabai.home.draft;
-                            let input = ui.add(egui::TextEdit::singleline(draft).id(name_id).desired_width(width).char_limit(32));
-                            let enter = (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let escape = (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                            let valid = !draft.trim().is_empty();
-                            let save = ui.add_enabled(valid, egui::Button::new(crate::tr!("保存", "Save"))).clicked();
-                            let cancel = ui.button(crate::tr!("取消", "Cancel")).clicked();
-                            if cancel || escape {
-                                self.dabai.home.renaming = None;
-                            } else if valid && (save || enter) {
-                                app.label = draft.trim().to_owned();
-                                self.dabai.home.renaming = None;
-                            }
-                        });
-                    } else {
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.spacing_mut().button_padding.x = 4.0;
-                            let button = |ui: &mut egui::Ui, glyph, fallback, action: &str, enabled| {
-                                let label = format!("{action} · {}", app.label);
-                                let icon = crate::extras::settings_icon_text(ui, glyph, fallback);
-                                let response = ui.add_enabled(enabled, egui::Button::new(icon).min_size(egui::vec2(28.0,28.0))).on_hover_text(&label);
-                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
-                                response.clicked()
-                            };
-                            if button(ui, '\u{e74d}', "×", crate::tr!("移除快捷方式", "Remove shortcut"), true) { remove = Some(index); }
-                            if button(ui, '\u{e74b}', "↓", crate::tr!("下移", "Move down"), index+1 < len) { reorder = Some((index, index+1)); }
-                            if button(ui, '\u{e74a}', "↑", crate::tr!("上移", "Move up"), index > 0) { reorder = Some((index, index-1)); }
-                            if button(ui, '\u{e70f}', "✎", crate::tr!("重命名", "Rename"), true) {
-                                self.dabai.home.renaming = Some(app.target.clone());
-                                self.dabai.home.draft = app.label.clone();
-                                ui.memory_mut(|m| m.request_focus(name_id));
-                            }
-                            let width = ui.available_width();
-                            ui.allocate_ui_with_layout(egui::vec2(width, 36.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.set_width(width);
-                                ui.add(egui::Label::new(&app.label).truncate()).on_hover_text(&app.label);
-                                let path = app.target.to_string_lossy();
-                                ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).small().weak()).truncate()).on_hover_text(path.as_ref());
-                            });
-                        });
-                    }
-                });
+                let divider = ui.separator().rect;
+                let row = ui.push_id(egui::Id::new(&app.target), |ui| {
+                    let size = egui::vec2(ui.available_width(), 40.0);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let hint = crate::tr!("拖动排序，或按 Alt+↑ / Alt+↓", "Drag to reorder, or press Alt+↑ / Alt+↓");
+                        let grip = crate::dabai_settings::reorder_grip(ui, hint);
+                        grip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(),
+                            format!("{} · {hint}", app.label)));
+                        if let Some(to) = shortcut_keyboard_destination(ui, &grip, index, count, refocus) {
+                            reorder = Some((index, to));
+                            self.dabai.home.focus_after_reorder = Some(grip.id);
+                            ui.ctx().request_repaint();
+                        }
+                        let primary = egui::PointerButton::Primary;
+                        if !escape && (grip.dragged_by(primary) || grip.drag_stopped_by(primary)) {
+                            dragged = Some(index);
+                        }
+                        if self.dabai.home.shortcut_fields(ui, app) { remove = Some(index); }
+                    });
+                }).response.rect;
+                let half_gap = (row.top() - divider.center().y).max(0.0);
+                if pointer.is_some_and(|p| row.expand2(egui::vec2(0.0, half_gap)).contains(p)) {
+                    destination = Some((index, row));
+                }
             }
-            if let Some((from, to)) = reorder { self.settings.dabai.home_apps.swap(from, to); }
-            if let Some(index) = remove { self.settings.dabai.home_apps.remove(index); }
+            if dragged.is_some() && down {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                crate::dabai_settings::scroll_dragged_rows(ui, pointer);
+            }
+            if let (Some(from), Some((to, row))) = (dragged, destination) {
+                if from != to {
+                    let y = if from < to { row.bottom() } else { row.top() };
+                    ui.painter().hline(row.x_range(), y, egui::Stroke::new(2.0, crate::settings_theme::accent(ui.ctx())));
+                    if released { reorder = Some((from, to)); }
+                }
+            }
+            let apps = &mut self.settings.dabai.home_apps;
+            if let Some(index) = remove {
+                apps.remove(index);
+            } else if let Some((from, to)) = reorder.filter(|(from, to)| from != to) {
+                let app = apps.remove(from);
+                apps.insert(to, app);
+            }
         });
     }
 
@@ -216,6 +268,25 @@ impl App {
     }
 }
 
+fn shortcut_keyboard_destination(
+    ui: &egui::Ui, grip: &egui::Response, index: usize, count: usize, refocus: Option<egui::Id>,
+) -> Option<usize> {
+    if grip.clicked() { grip.request_focus(); }
+    if !grip.has_focus() { return None; }
+    if grip.gained_focus() || refocus == Some(grip.id) { grip.scroll_to_me(None); }
+    let stroke = egui::Stroke::new(1.5, crate::settings_theme::accent(ui.ctx()));
+    ui.painter().rect_stroke(grip.rect.shrink(1.0), 4.0, stroke, egui::StrokeKind::Inside);
+    ui.input_mut(|i| {
+        if i.pointer.primary_down() { return None; }
+        if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp) {
+            Some(index.saturating_sub(1))
+        } else if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown) {
+            Some((index + 1).min(count - 1))
+        } else {
+            None
+        }
+    })
+}
 
 /// Give a new or unavailable shortcut a recognizable shell glyph while Explorer loads its icon.
 fn shortcut_fallback(c:&Card,path:&Path,x:f32,y:f32){

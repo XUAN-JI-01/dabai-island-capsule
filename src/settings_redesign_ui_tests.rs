@@ -233,6 +233,28 @@ fn focus_and_health_have_independent_settings_controls_and_routes() {
     assert_eq!((h.app.settings.focus_minutes, h.app.settings.sit_minutes), (47,64));
 }
 
+fn shortcut_grip(h: &H, label: &str) -> Pos2 {
+    let title = page_management_text_rects(h, label).next().expect(label);
+    let dots: Vec<_> = h.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Circle(dot) if (dot.radius - 1.25).abs() < 0.05
+            && (0.0..40.0).contains(&(title.left() - dot.center.x))
+            && (title.center().y - dot.center.y).abs() < 24.0
+            && shape.clip_rect.contains(dot.center) => Some(dot.center),
+        _ => None,
+    }).collect();
+    assert_eq!(dots.len(), 6, "{label} should have six grip dots to the left of its name");
+    dots[0]
+}
+
+fn shortcut_pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() }
+}
+
+fn begin_shortcut_drag(h: &mut H, from: Pos2, to: Pos2) {
+    draw_page_management(h, vec![egui::Event::PointerMoved(from), shortcut_pointer_button(from, true)]);
+    draw_page_management(h, vec![egui::Event::PointerMoved(to)]);
+}
+
 #[test]
 fn home_shortcut_settings_gear_edit_order_remove_and_reopen() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,26 +273,45 @@ fn home_shortcut_settings_gear_edit_order_remove_and_reopen() {
     assert!(h.app.settings_open, "gear at {gear:?}, shell {:?}, view {:?}",h.region,h.app.desk.view);
     assert_eq!(h.app.settings_tab, crate::extras::SETTINGS_TAB_HOME);
     assert_eq!(h.app.desk.view, crate::capsule_desk::View::Home);
-    let target = std::env::temp_dir().join("Island launcher.LNK");
-    let other = std::env::temp_dir().join("another folder").join("Island launcher.LNK");
+    let target = std::env::temp_dir().join("Sketch.LNK");
+    let other = std::env::temp_dir().join("another folder").join("Sketch.LNK");
     h.app.settings.dabai.home_apps.clear();
     h.app.add_home_shortcuts(vec![target.clone(), target.clone(), target.with_extension("txt"), other.clone()]);
     assert_eq!(h.app.settings.dabai.home_apps.len(), 2);
-    h.app.settings.dabai.home_apps[1].label = "第二个应用".into();
+    h.app.settings.dabai.home_apps[1].label = "便笺".into();
     h.ctx.set_embed_viewports(false);
     for _ in 0..3 { draw_page_management(&mut h, vec![]); }
     let controls: Vec<_> = page_management_text_rects(&h, "\u{e74d}")
         .chain(page_management_text_rects(&h, "×")).collect();
     assert_eq!(controls.len(), 2);
     assert!((controls[0].right()-controls[1].right()).abs()<1.0, "Shortcut row actions should share a right edge");
+    for arrow in ["\u{e74a}", "\u{e74b}", "↑", "↓"] {
+        assert!(page_management_text_rects(&h, arrow).next().is_none());
+    }
+    for path in [&target, &other] {
+        assert!(page_management_text_rects(&h, &path.to_string_lossy()).next().is_some());
+    }
     let click_action = |h: &mut H, glyph: &str, fallback: &str, row: usize| {
         let pos = page_management_text_rects(h, glyph).nth(row)
             .or_else(||page_management_text_rects(h, fallback).nth(row)).unwrap().center();
         click_page_management(h, pos);
         draw_page_management(h, vec![]);
     };
-    click_action(&mut h, "\u{e74b}", "↓", 0);
+    let title = page_management_text_rects(&h, "Sketch").next().unwrap().center();
+    let to = page_management_text_rects(&h, "便笺").next().unwrap().center();
+    begin_shortcut_drag(&mut h, title, to);
+    draw_page_management(&mut h, vec![shortcut_pointer_button(to, false)]);
+    assert_eq!(h.app.settings.dabai.home_apps[0].target, target, "only the grip starts a reorder");
+    let from = shortcut_grip(&h, "Sketch");
+    begin_shortcut_drag(&mut h, from, to);
+    assert_eq!(h.app.settings.dabai.home_apps[0].target, target);
+    draw_page_management(&mut h, vec![shortcut_pointer_button(to, false)]);
     assert_eq!(h.app.settings.dabai.home_apps[0].target, other);
+    assert_eq!(crate::model::Settings::load().dabai.home_apps[0].target, other);
+    h.frame(vec![]);
+    let [first, second] = ["便笺", "Sketch"].map(|name| page_management_text_rects(&h, name).next().unwrap());
+    assert!(first.right() < second.left(), "Home should show the saved order immediately");
+    draw_page_management(&mut h, vec![]);
     click_action(&mut h, "\u{e70f}", "✎", 0);
     let key = |key, modifiers| egui::Event::Key {key, physical_key:None, pressed:true, repeat:false, modifiers};
     draw_page_management(&mut h, vec![key(egui::Key::A,egui::Modifiers::COMMAND), egui::Event::Text("写作".into())]);
@@ -289,6 +330,114 @@ fn home_shortcut_settings_gear_edit_order_remove_and_reopen() {
     h.frame(vec![]);
     h.click_text("＋ 添加快捷应用");
     assert!(h.app.settings_open && h.app.settings_tab == crate::extras::SETTINGS_TAB_HOME);
+}
+
+#[test]
+fn home_shortcut_drag_cancels_and_reorders_across_offscreen_rows() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    let names: Vec<_> = (0..36).map(|n| format!("应用{n:02}")).collect();
+    let paths: Vec<_> = names.iter().map(|name| std::env::temp_dir().join(format!("{name}.lnk"))).collect();
+    h.app.settings.dabai.home_apps.clear();
+    h.app.add_home_shortcuts(paths.clone());
+    h.app.settings.save();
+    h.app.open_home_shortcut_settings();
+    h.ctx.set_embed_viewports(false);
+    for _ in 0..3 { draw_page_management(&mut h, vec![]); }
+    let targets = |apps: &[crate::island_home::Shortcut]| apps.iter().map(|app| app.target.clone()).collect::<Vec<_>>();
+    let from = shortcut_grip(&h, &names[6]);
+    let to = page_management_text_rects(&h, &names[1]).next().unwrap().center();
+    begin_shortcut_drag(&mut h, from, to);
+    draw_page_management(&mut h, vec![egui::Event::Key {
+        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+    }]);
+    draw_page_management(&mut h, vec![shortcut_pointer_button(to, false)]);
+    assert_eq!(targets(&h.app.settings.dabai.home_apps), paths);
+    begin_shortcut_drag(&mut h, from, to);
+    let outside = egui::pos2(12.0, to.y);
+    draw_page_management(&mut h, vec![egui::Event::PointerMoved(outside), shortcut_pointer_button(outside, false)]);
+    assert_eq!(targets(&h.app.settings.dabai.home_apps), paths);
+    assert_eq!(targets(&crate::model::Settings::load().dabai.home_apps), paths);
+
+    begin_shortcut_drag(&mut h, from, to);
+    draw_page_management(&mut h, vec![shortcut_pointer_button(to, false)]);
+    let mut expected = paths;
+    let moved = expected.remove(6);
+    expected.insert(1, moved);
+    assert_eq!(targets(&h.app.settings.dabai.home_apps), expected);
+    assert_eq!(targets(&crate::model::Settings::load().dabai.home_apps), expected);
+    draw_page_management(&mut h, vec![]);
+
+    let first_hidden = names.iter().position(|name| page_management_text_rects(&h, name).next().is_none()).unwrap();
+    let target_index = first_hidden + 2;
+    let target_name = &names[target_index];
+    let clip = h.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text() == names[0] => Some(shape.clip_rect),
+        _ => None,
+    }).unwrap();
+    let start = shortcut_grip(&h, &names[0]);
+    let edge = egui::pos2(start.x, clip.bottom() - 5.0);
+    begin_shortcut_drag(&mut h, start, edge);
+    let mut destination = None;
+    for _ in 0..120 {
+        draw_page_management(&mut h, vec![]);
+        destination = page_management_text_rects(&h, target_name).next()
+            .filter(|rect| rect.bottom() < clip.bottom() - 28.0).map(|rect| rect.center());
+        if destination.is_some() { break; }
+    }
+    let destination = destination.expect("holding the shortcut grip at the edge should reveal later apps");
+    assert_eq!(targets(&h.app.settings.dabai.home_apps), expected);
+    draw_page_management(&mut h, vec![egui::Event::PointerMoved(destination)]);
+    draw_page_management(&mut h, vec![shortcut_pointer_button(destination, false)]);
+    let moved = expected.remove(0);
+    expected.insert(target_index, moved);
+    assert_eq!(targets(&h.app.settings.dabai.home_apps), expected);
+    assert_eq!(targets(&crate::model::Settings::load().dabai.home_apps), expected);
+}
+
+#[test]
+fn home_shortcut_focused_grip_reorders_with_alt_arrows() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    let paths = ["甲", "乙", "丙"].map(|name| std::env::temp_dir().join(format!("{name}.lnk")));
+    h.app.settings.dabai.home_apps.clear();
+    h.app.add_home_shortcuts(paths.to_vec());
+    h.app.open_home_shortcut_settings();
+    h.ctx.set_embed_viewports(false);
+    for _ in 0..3 { draw_page_management(&mut h, vec![]); }
+    let key = |h: &mut H, key, modifiers| {
+        for pressed in [true, false] {
+            draw_page_management(h, vec![egui::Event::Key {
+                key, physical_key: None, pressed, repeat: false, modifiers,
+            }]);
+        }
+    };
+    let focused = |h: &H| {
+        let dot = shortcut_grip(h, "乙");
+        h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+            if r.rect.contains(dot) && r.stroke.width > 0.0 && r.rect.size() == egui::vec2(22.0, 32.0)))
+    };
+    for _ in 0..64 {
+        key(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+        if focused(&h) { break; }
+    }
+    assert!(focused(&h), "Tab should put visible focus on the shortcut grip");
+    for (arrow, expected) in [
+        (egui::Key::ArrowDown, [0, 2, 1]), (egui::Key::ArrowDown, [0, 2, 1]),
+        (egui::Key::ArrowUp, [0, 1, 2]), (egui::Key::ArrowUp, [1, 0, 2]),
+        (egui::Key::ArrowUp, [1, 0, 2]),
+    ] {
+        key(&mut h, arrow, egui::Modifiers::ALT);
+        let expected = expected.map(|index: usize| &paths[index]);
+        let saved = crate::model::Settings::load().dabai.home_apps;
+        assert!(h.app.settings.dabai.home_apps.iter().map(|app| &app.target).eq(expected));
+        assert!(saved.iter().map(|app| &app.target).eq(expected));
+        assert!(focused(&h), "focus should follow the moved app, including at the list bounds");
+    }
+    key(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+    assert!(!focused(&h));
+    key(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    assert_eq!(h.app.settings.dabai.home_apps[0].target, paths[1], "a different control has focus");
 }
 
 /// 每个分页都能正常绘制（含功能关闭时的提示），不会因为挪动布局而崩溃。

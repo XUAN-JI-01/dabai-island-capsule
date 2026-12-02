@@ -27,7 +27,7 @@ mod adaptive_ink;
 mod setup;
 
 pub use renderer::*;
-pub use setup::{NativeAdapterSelectorMethod, WgpuSetup, WgpuSetupCreateNew, WgpuSetupExisting};
+pub use setup::{NativeAdapterCandidates, NativeAdapterSelectorMethod, WgpuSetup, WgpuSetupCreateNew, WgpuSetupExisting};
 
 /// Helpers for capturing screenshots of the UI.
 pub mod capture;
@@ -70,7 +70,7 @@ pub struct RenderState {
     /// Wgpu adapter used for rendering.
     pub adapter: wgpu::Adapter,
 
-    /// All the available adapters.
+    /// The available candidates used for selection (all adapters by default).
     ///
     /// This is not available on web.
     /// On web, we always select WebGPU is available, then fall back to WebGL if not.
@@ -180,7 +180,12 @@ impl RenderState {
                 wgpu::Backends::all()
             };
 
-            instance.enumerate_adapters(backends)
+            let candidates = match &config.wgpu_setup {
+                WgpuSetup::CreateNew(setup) => setup.native_adapter_candidates.as_ref()
+                    .map(|enumerate| enumerate(instance, compatible_surface)).unwrap_or_default(),
+                WgpuSetup::Existing(_) => Vec::new(),
+            };
+            if candidates.is_empty() { instance.enumerate_adapters(backends) } else { candidates }
         };
 
         let (adapter, device, queue) = match config.wgpu_setup.clone() {
@@ -188,6 +193,7 @@ impl RenderState {
                 instance_descriptor: _,
                 power_preference,
                 native_adapter_selector: _native_adapter_selector,
+                native_adapter_candidates: _,
                 device_descriptor,
                 trace_path,
             }) => {
