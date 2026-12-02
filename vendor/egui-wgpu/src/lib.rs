@@ -22,6 +22,7 @@ pub use wgpu;
 
 /// Low-level painting of [`egui`](https://github.com/emilk/egui) on [`wgpu`].
 mod renderer;
+mod adaptive_ink;
 
 mod setup;
 

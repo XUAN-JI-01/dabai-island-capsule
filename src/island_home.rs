@@ -16,9 +16,8 @@ pub(crate) fn defaults()->Vec<Shortcut>{
 
 #[derive(Default)]
 pub(crate) struct State{
-    pub editing:bool,
     page:usize,
-    selected:Option<usize>,
+    renaming:Option<PathBuf>,
     draft:String,
     feedback:String,
     greeting: gestures::Greeting,
@@ -71,11 +70,6 @@ impl App {
     }
 
     pub(crate) fn draw_home(&mut self,c:&Card,cmds:&mut Vec<Cmd>){
-        if self.dabai.home.editing {
-            self.dabai.home.leave_face(self.t);
-            self.edit_shortcuts(c);
-            return;
-        }
         let mid=209.5;
         self.home_portrait(c, mid);
         c.seg((44.,144.),(375.,144.),0.75,Color32::from_white_alpha(24));
@@ -83,7 +77,7 @@ impl App {
         if count==0{
             let add=c.hit(mid-58.,158.,116.,36.,"home-empty");
             c.centered_text(mid,176.,"＋ 添加快捷应用",13.,W::Semibold,theme::WHITE,H::Center);
-            if add.clicked(){self.dabai.home.editing=true;}
+            if add.clicked(){self.open_home_shortcut_settings();}
             return;
         }
         let pages=count.div_ceil(5);
@@ -110,57 +104,115 @@ impl App {
             if button.clicked(){cmds.push(Cmd::Open(app.target.clone()));}
         }
     }
-    fn edit_shortcuts(&mut self,c:&Card){
-        let rect=c.rect(26.,39.,367.,171.);
-        let mut ui=egui::Ui::new(c.ui.ctx().clone(),egui::Id::new("home-shortcuts-edit"),egui::UiBuilder::new().max_rect(rect).layer_id(c.painter.layer_id()));
-        ui.set_clip_rect(rect.intersect(c.painter.clip_rect()));ui.set_opacity(c.painter.opacity());if !c.live{ui.disable();}
-        ui.horizontal(|ui|{
-            ui.strong("快捷应用");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                if ui.button("完成").clicked(){self.dabai.home.editing=false;}
-                if ui.button("＋ 添加").clicked(){
+    pub(crate) fn open_home_shortcut_settings(&mut self) {
+        self.settings_tab = crate::extras::SETTINGS_TAB_HOME;
+        self.open_settings();
+    }
+
+    pub(crate) fn home_shortcut_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::extras::{settings_card, settings_hint, settings_label};
+        settings_label(ui, crate::tr!("快捷应用", "Quick apps"));
+        settings_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(crate::tr!("＋ 添加应用", "+ Add apps")).clicked() {
                     #[cfg(windows)]
-                    match crate::system::pick_files_for("选择应用或快捷方式",true){
-                        Ok(files)=>{for path in files{self.add_home_app(path);} self.settings.save();}
-                        Err(_)=>self.dabai.home.feedback="无法打开文件选择器".into(),
+                    match crate::system::pick_files_for(crate::tr!("选择应用或快捷方式", "Choose apps or shortcuts"), true) {
+                        Ok(paths) => self.add_home_shortcuts(paths),
+                        Err(_) => self.dabai.home.feedback = crate::tr!("无法打开文件选择器。", "The file picker could not be opened.").into(),
                     }
                 }
             });
-        });
-        let mut move_to=None;let mut remove=None;let mut save=false;
-        egui::ScrollArea::vertical().id_salt("home-app-list").max_height(117.).show(&mut ui,|ui|{
-            let len=self.settings.dabai.home_apps.len();
-            for (i,shortcut) in self.settings.dabai.home_apps.iter_mut().enumerate(){
-                ui.push_id(i,|ui|ui.horizontal(|ui|{
-                    if self.dabai.home.selected==Some(i){
-                        let edit=ui.add(egui::TextEdit::singleline(&mut self.dabai.home.draft).desired_width(121.).char_limit(32));
-                        if ui.small_button("保存").clicked()||edit.lost_focus()&&ui.input(|s|s.key_pressed(egui::Key::Enter)){
-                            let label=self.dabai.home.draft.trim();
-                            if !label.is_empty(){shortcut.label=label.into();save=true;}
-                            self.dabai.home.selected=None;
-                        }
-                    }else if ui.selectable_label(false,&shortcut.label).on_hover_text("重命名").clicked(){
-                        self.dabai.home.selected=Some(i);self.dabai.home.draft=shortcut.label.clone();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        if ui.small_button("移除").clicked(){remove=Some(i);}
-                        if ui.add_enabled(i+1<len,egui::Button::new("→").small()).on_hover_text("右移").clicked(){move_to=Some((i,i+1));}
-                        if ui.add_enabled(i>0,egui::Button::new("←").small()).on_hover_text("左移").clicked(){move_to=Some((i,i-1));}
-                    });
-                }));
+            if self.settings.dabai.home_apps.is_empty() {
+                settings_hint(ui, crate::tr!("添加应用后，即可从主页打开。", "Add an app to launch it from Home."));
+            } else {
+                settings_hint(ui, crate::tr!("列表顺序就是主页从左到右的显示顺序。", "Apps appear on Home from left to right in this order."));
             }
+            if !self.dabai.home.feedback.is_empty() {
+                ui.label(&self.dabai.home.feedback);
+            }
+            let len = self.settings.dabai.home_apps.len();
+            let mut reorder = None;
+            let mut remove = None;
+            for (index, app) in self.settings.dabai.home_apps.iter_mut().enumerate() {
+                ui.separator();
+                ui.push_id(&app.target, |ui| {
+                    let name_id = ui.make_persistent_id("shortcut-name");
+                    if self.dabai.home.renaming.as_ref() == Some(&app.target) {
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 114.0).max(64.0);
+                            let draft = &mut self.dabai.home.draft;
+                            let input = ui.add(egui::TextEdit::singleline(draft).id(name_id).desired_width(width).char_limit(32));
+                            let enter = (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let escape = (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            let valid = !draft.trim().is_empty();
+                            let save = ui.add_enabled(valid, egui::Button::new(crate::tr!("保存", "Save"))).clicked();
+                            let cancel = ui.button(crate::tr!("取消", "Cancel")).clicked();
+                            if cancel || escape {
+                                self.dabai.home.renaming = None;
+                            } else if valid && (save || enter) {
+                                app.label = draft.trim().to_owned();
+                                self.dabai.home.renaming = None;
+                            }
+                        });
+                    } else {
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().button_padding.x = 4.0;
+                            let button = |ui: &mut egui::Ui, glyph, fallback, action: &str, enabled| {
+                                let label = format!("{action} · {}", app.label);
+                                let icon = crate::extras::settings_icon_text(ui, glyph, fallback);
+                                let response = ui.add_enabled(enabled, egui::Button::new(icon).min_size(egui::vec2(28.0,28.0))).on_hover_text(&label);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
+                                response.clicked()
+                            };
+                            if button(ui, '\u{e74d}', "×", crate::tr!("移除快捷方式", "Remove shortcut"), true) { remove = Some(index); }
+                            if button(ui, '\u{e74b}', "↓", crate::tr!("下移", "Move down"), index+1 < len) { reorder = Some((index, index+1)); }
+                            if button(ui, '\u{e74a}', "↑", crate::tr!("上移", "Move up"), index > 0) { reorder = Some((index, index-1)); }
+                            if button(ui, '\u{e70f}', "✎", crate::tr!("重命名", "Rename"), true) {
+                                self.dabai.home.renaming = Some(app.target.clone());
+                                self.dabai.home.draft = app.label.clone();
+                                ui.memory_mut(|m| m.request_focus(name_id));
+                            }
+                            let width = ui.available_width();
+                            ui.allocate_ui_with_layout(egui::vec2(width, 36.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(width);
+                                ui.add(egui::Label::new(&app.label).truncate()).on_hover_text(&app.label);
+                                let path = app.target.to_string_lossy();
+                                ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).small().weak()).truncate()).on_hover_text(path.as_ref());
+                            });
+                        });
+                    }
+                });
+            }
+            if let Some((from, to)) = reorder { self.settings.dabai.home_apps.swap(from, to); }
+            if let Some(index) = remove { self.settings.dabai.home_apps.remove(index); }
         });
-        if let Some(i)=remove{self.settings.dabai.home_apps.remove(i);self.dabai.home.selected=None;save=true;}
-        if let Some((a,b))=move_to{self.settings.dabai.home_apps.swap(a,b);self.dabai.home.selected=None;save=true;}
-        if save{self.settings.save();}
-        if !self.dabai.home.feedback.is_empty(){ui.weak(&self.dabai.home.feedback);}
     }
-    fn add_home_app(&mut self,path:PathBuf){
-        let allowed=path.extension().and_then(|e|e.to_str()).is_some_and(|e|["exe","lnk","appref-ms"].iter().any(|x|e.eq_ignore_ascii_case(x)));
-        if !path.is_absolute()||!allowed{self.dabai.home.feedback="请选择应用程序或 Windows 快捷方式（.exe、.lnk）。".into();return;}
-        if self.settings.dabai.home_apps.iter().any(|a|crate::avoidance::same_app(&a.target.to_string_lossy(),&path.to_string_lossy())){return;}
-        let label=Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        self.settings.dabai.home_apps.push(Shortcut{label,target:path});self.dabai.home.feedback.clear();
+
+    pub(crate) fn add_home_shortcuts(&mut self, paths: Vec<PathBuf>) {
+        self.dabai.home.feedback.clear();
+        let mut invalid = false;
+        let mut duplicate = false;
+        for path in paths {
+            let supported = path.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|
+                ["exe", "lnk", "appref-ms"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)));
+            if !path.is_absolute() || !supported {
+                invalid = true;
+                continue;
+            }
+            let apps = &mut self.settings.dabai.home_apps;
+            if apps.iter().any(|a|crate::avoidance::same_app(&a.target.to_string_lossy(), &path.to_string_lossy())) {
+                duplicate = true;
+                continue;
+            }
+            let label = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            apps.push(Shortcut{ label, target:path });
+        }
+        if invalid {
+            self.dabai.home.feedback = crate::tr!("支持 .exe、.lnk 和 .appref-ms 文件。", "Supported files: .exe, .lnk and .appref-ms.").into();
+        } else if duplicate {
+            self.dabai.home.feedback = crate::tr!("列表中已有的应用已跳过。", "Apps already in the list were skipped.").into();
+        }
     }
 }
 

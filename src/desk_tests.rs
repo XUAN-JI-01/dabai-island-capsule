@@ -232,7 +232,7 @@ fn capsule_desk_dabai_real_hooks_off_idle_and_theme() {
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     let (tx,rx)=mpsc::channel();h.app.desk.receiver=Some(rx);
     tx.send(event(Agent::Claude,"test",Stage::Running,"工作中").0).unwrap();h.frame(vec![]);
-    assert_eq!(h.app.face_index(),11);
+    assert_eq!(h.app.face_index(),10);
     let (wait,response)=event(Agent::Claude,"test",Stage::Approval,"需要确认");tx.send(wait).unwrap();h.frame(vec![]);
     assert_eq!(h.app.face_index(),5);
     h.app.settings.dabai.agent=false;h.frame(vec![]);

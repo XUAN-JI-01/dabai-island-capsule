@@ -2,10 +2,14 @@ use crate::anim::{self, Spring};
 use eframe::egui::{Pos2, Rect, Vec2};
 use std::cell::Cell;
 
+mod behavior;
+pub(crate) use behavior::{Behavior, Surface};
+
 /// The native window already samples the desktop cursor for drag and hover.
 /// Reuse that sample without generating input events over other applications.
 pub(crate) struct FramePointer {
     position: Option<Pos2>,
+    pub(crate) sense_gestures: bool,
     pub(crate) watch: Cell<Option<GazeWatch>>,
     pub(crate) moving: Cell<bool>,
     pub(crate) blinking: Cell<bool>,
@@ -13,7 +17,7 @@ pub(crate) struct FramePointer {
 
 impl FramePointer {
     pub(crate) fn new(position: Option<Pos2>) -> Self {
-        Self { position, watch: Cell::new(None), moving: Cell::new(false), blinking: Cell::new(false) }
+        Self { position, sense_gestures: false, watch: Cell::new(None), moving: Cell::new(false), blinking: Cell::new(false) }
     }
 }
 
@@ -23,6 +27,8 @@ impl FramePointer {
 pub struct GazeWatch {
     delta: Vec2,
     reach: f32,
+    near_bounds: Vec2,
+    sense_gestures: bool,
     pub(crate) direction: Vec2,
 }
 
@@ -30,7 +36,8 @@ impl GazeWatch {
     pub(crate) fn at(rect: Rect, cursor: Pos2) -> Self {
         let delta = cursor - rect.center();
         let reach = (rect.width() * 0.48).max(1.);
-        Self { delta, reach, direction: Self::direction(delta, reach) }
+        Self { delta, reach, near_bounds: rect.size() * 0.5 + Vec2::new(24.,18.),
+            sense_gestures: false, direction: Self::direction(delta, reach) }
     }
 
     fn direction(delta: Vec2, reach: f32) -> Vec2 {
@@ -41,6 +48,12 @@ impl GazeWatch {
         // Less than a fraction of a displayed pixel. Radial motion far away
         // usually leaves the eyes exactly where they were.
         (Self::direction(self.delta + logical_delta, self.reach) - self.direction).length_sq() > 0.025_f32.powi(2)
+            || self.senses_near(logical_delta) && logical_delta.length_sq() >= 9.
+    }
+
+    pub fn senses_near(self, logical_delta: Vec2) -> bool {
+        let distance = (self.delta + logical_delta).abs();
+        self.sense_gestures && distance.x <= self.near_bounds.x && distance.y <= self.near_bounds.y
     }
 }
 
@@ -53,8 +66,9 @@ pub(crate) fn look_at(c: &crate::paint::Card<'_>, rect: Rect) -> Vec2 {
         None => c.ui.input(|i| i.pointer.hover_pos()),
     };
     let Some(cursor) = cursor else { return Vec2::ZERO };
-    let target = GazeWatch::at(rect, cursor);
+    let mut target = GazeWatch::at(rect, cursor);
     if let Some(frame) = c.face_pointer {
+        target.sense_gestures = frame.sense_gestures;
         frame.watch.set(Some(target));
     }
     target.direction

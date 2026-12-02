@@ -1,4 +1,48 @@
 #[test]
+fn capsule_desk_gestures_reach_every_live_portrait_without_taking_its_clicks() {
+    use crate::{app::PAYROLL_PAGE,dabai_gestures::Surface};
+    let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    if !crate::bar_layout::animations_enabled() {return;}
+    for surface in [Surface::Resident,Surface::Home,Surface::Payroll] {
+        let mut h=H::new();
+        h.app.settings.pet=true;
+        h.app.settings.skin=crate::model::Skin::Classic;
+        h.app.settings.island_shape=crate::model::IslandShape::Pill;
+        let id=match surface {
+            Surface::Resident=>("card",true,"dabai-pet-touch"),
+            Surface::Home=>{
+                h.app.show_page(1);
+                h.app.choose_tab(&crate::dabai::Tab::Home);
+                ("card-drag",true,"home-dabai")
+            }
+            Surface::Payroll=>{
+                h.app.settings.visible_pages[PAYROLL_PAGE]=true;
+                h.app.settings.dabai.payroll.monthly=7200.;
+                h.app.show_page(PAYROLL_PAGE);
+                ("card",true,"payroll-dabai")
+            }
+        };
+        if surface!=Surface::Resident { h.app.forced_open_until=20.; }
+        for _ in 0..72 {h.frame(Vec::new());}
+        let center=h.ctx.read_response(egui::Id::new(id)).unwrap().rect.center();
+        for dx in [-17.,-17.,17.,-17.,17.,-17.] {
+            let point=center+egui::vec2(dx,0.);
+            h.cursor=Some(point);
+            h.frame(vec![egui::Event::PointerMoved(point)]);
+        }
+        assert_eq!(h.app.dabai.gestures.reaction_face(h.t),Some(crate::dabai_face::DIZZY),"{id:?}");
+        assert!(!h.app.dragging_position());
+        for _ in 0..4 { h.click(center); }
+        assert_eq!(h.app.dabai.gestures.reaction_face(h.t),Some(crate::dabai_face::ANGRY),"{id:?}");
+        if surface==Surface::Resident {
+            assert!(!h.app.open);
+            h.app.show_page(1);h.app.choose_tab(&crate::dabai::Tab::Home);
+            assert_eq!(h.app.face_index(),crate::dabai_face::ANGRY);
+        }
+    }
+}
+
+#[test]
 fn capsule_desk_v3_face_opens_home_and_launches_the_selected_app() {
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -175,7 +219,7 @@ fn capsule_desk_v3_expression_gallery_reflows_its_actual_artwork() {
             assert!(!matches!(&item.shape, egui::Shape::Rect(rect) if rect.brush.is_some()));
             if !art.contains(&tile) { art.push(tile); }
         }
-        assert_eq!(art.len(),30,"faces at width {width}");
+        assert_eq!(art.len(),crate::dabai_face::NAMES.len(),"faces at width {width}");
         let row:Vec<_>=art.iter().filter(|r|(r.center().y-art[0].center().y).abs()<2.).collect();
         assert!((width-row.last().unwrap().right()-row[0].left()).abs()<6.,"unequal outside margins at {width}");
         assert!(art.iter().all(|r|r.left()>0.&&r.right()<width));

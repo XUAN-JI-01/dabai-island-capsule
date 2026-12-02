@@ -173,7 +173,6 @@ pub(crate) struct Cache {
 #[derive(Default)]
 struct PayPortrait {
     motion: crate::dabai_gestures::Portrait,
-    reaction: Option<(usize, f64)>,
 }
 
 impl PayPortrait {
@@ -182,7 +181,8 @@ impl PayPortrait {
         TRACK_LEFT + progress.clamp(0., 1.) * (TRACK_RIGHT - TRACK_LEFT)
     }
 
-    fn draw(&mut self, c: &Card, shift: &Summary, time: f64, light_background: bool, progress: f32) {
+    fn draw(&mut self, c: &Card, shift: &Summary, time: f64, light_background: bool, progress: f32,
+        activity: Option<usize>, gestures: &mut crate::dabai_gestures::Behavior) {
         let resting = matches!(shift.phase.as_str(), "paid-break" | "unpaid-break" | "day-off");
         let base = match shift.phase.as_str() {
             "done" => 22,
@@ -197,16 +197,18 @@ impl PayPortrait {
             button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true,
                 format!("工资进度，大白{}，与大白互动", shift.state_name())));
             if button.clicked() {
-                let greeting = if crate::dabai_gestures::paired_tap(c.ui.ctx(), button.id) { 20 } else { 3 };
-                self.reaction = Some((greeting, time + 1.6));
-                c.ui.ctx().request_repaint_after(Duration::from_millis(1610));
+                let double = crate::dabai_gestures::paired_tap(c.ui.ctx(), button.id);
+                gestures.tap(time, crate::dabai_gestures::Surface::Payroll, double, false);
+                c.ui.ctx().request_repaint();
             }
-            self.reaction = self.reaction.filter(|&(_, expires)| time < expires);
             let held = button.is_pointer_button_down_on();
             let squeezing = held && (!animate || c.ui.input(|i| {
                 i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14)
             }));
-            let expression = if squeezing { 17 } else { self.reaction.map_or(base, |(face, _)| face) };
+            let expression = if squeezing { 17 } else {
+                activity.or_else(|| gestures.reaction_face(time))
+                    .or_else(|| if base == 0 { gestures.idle_face(time) } else { None }).unwrap_or(base)
+            };
             let gaze = crate::dabai_gestures::look_at(c, button.rect);
             let pose = self.motion.sample(time, expression, gaze, held, animate);
             if pose.moving { crate::dabai_gestures::repaint_motion(c); }
@@ -360,13 +362,14 @@ impl App {
     }
     pub(crate) fn payroll_bar(&mut self, c: &Card, x: f32, width: f32) {
         let left = x - width / 2.0;
-        crate::desk_ui::icon(c, "coins", left, 8.0, 14.0, ACCENT);
+        // The SVG viewBox includes a one-point transparent inset on the left.
+        crate::desk_ui::icon(c, "coins", left-1.0, crate::paint::RESIDENT_CENTER_Y-7.0, 14.0, ACCENT);
         c.resident_value(
-            left + 18.0,
-            15.0,
+            left + width,
+            crate::paint::RESIDENT_CENTER_Y,
             &self.payroll_pin_text(),
             theme::WHITE,
-            H::Left,
+            H::Right,
         );
         if c.hit(left, 1.0, width, 28.0, "payroll-pin")
             .on_hover_text("实时工资")
@@ -473,7 +476,8 @@ impl App {
             let clipped=c.clipped(x,y,width,thickness);
             let mut mark=x-2.;while mark<x+width {clipped.seg((mark,y+thickness),(mark+3.,y),1.,Color32::from_white_alpha(85));mark+=6.;}
         }
-        self.payroll.portrait.draw(c, s, self.t, dark_ink, progress);
+        let activity = self.activity_face();
+        self.payroll.portrait.draw(c, s, self.t, dark_ink, progress, activity, &mut self.dabai.gestures);
         c.centered_text(
             44.0,
             130.0,
@@ -617,6 +621,8 @@ mod tests {
         let ctx = egui::Context::default();
         theme::load_fonts(&ctx);
         let mut pet = PayPortrait::default();
+        let mut gestures=crate::dabai_gestures::Behavior::default();
+        let reaction=std::cell::Cell::new(None);
         let working = Summary { phase: "working".into(), ..Default::default() };
         let mut time = 0.;
         let mut frame = |pet: &mut PayPortrait, state: &Summary, progress: f32, pos: Option<egui::Pos2>, press: Option<bool>| {
@@ -631,7 +637,8 @@ mod tests {
             let frame = ctx.run(egui::RawInput { screen_rect: Some(rect), events,
                 time: Some(time), focused: true, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    pet.draw(&Card::new(ui, egui::Pos2::ZERO, rect), state, time, false, progress);
+                    pet.draw(&Card::new(ui, egui::Pos2::ZERO, rect), state, time, false, progress, None, &mut gestures);
+                    reaction.set(gestures.reaction_face(time));
                     // end_pass swaps this_pass and prev_pass. Inspect the hit
                     // rectangle now, in the same pass as the new progress.
                     target = ctx.read_response(egui::Id::new(("card", true, "payroll-dabai"))).unwrap().interact_rect;
@@ -669,12 +676,12 @@ mod tests {
         for _ in 0..36 { frame(&mut pet,&working,0.5,cursor,None); }
         frame(&mut pet,&working,0.5,cursor,Some(true));
         frame(&mut pet,&working,0.5,cursor,Some(false));
-        assert_eq!(pet.reaction.map(|(face,_)|face),Some(3));
+        assert!(matches!(reaction.get(),Some(3|2|1|16|15|19)));
         frame(&mut pet,&working,0.5,cursor,Some(true));
         frame(&mut pet,&working,0.5,cursor,Some(false));
-        assert_eq!(pet.reaction.map(|(face,_)|face),Some(20));
-        for _ in 0..102 { frame(&mut pet,&working,0.5,None,None); }
-        assert!(pet.reaction.is_none());
+        assert_eq!(reaction.get(),Some(20));
+        for _ in 0..185 { frame(&mut pet,&working,0.5,None,None); }
+        assert!(reaction.get().is_none());
         for phase in ["working", "unpaid-break", "done"] {
             let shift = Summary { phase: phase.into(), ..Default::default() };
             for progress in [0.0, 0.25, 0.50, 0.75, 1.0] {

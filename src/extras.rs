@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, Rect};
 use std::borrow::Cow;
 #[path = "settings_navigation.rs"]
 mod settings_navigation;
+pub(crate) use settings_navigation::icon_text as settings_icon_text;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AlertSource {
@@ -1099,7 +1100,7 @@ mod tests {
 
     #[test]
     fn settings_groups_keep_every_page_reachable() {
-        let groups = ["通用", "音乐", "专注与健康", "专注与健康", "待办与中转站", "待办与中转站", "消息提醒", "消息提醒", "日程", "关于", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
+        let groups = ["通用", "音乐", "专注", "健康", "待办与中转站", "待办与中转站", "消息提醒", "消息提醒", "日程", "关于", "页面管理", "AI 额度", "天气", "外观", "位置", "系统性能", "无线设备"];
         for (tab, expected) in groups.iter().enumerate() {
             let groups = settings_groups();
             let matches: Vec<_> = groups.iter().filter(|(_,start,end,_)| (*start..=*end).contains(&tab)).collect();
@@ -1108,6 +1109,7 @@ mod tests {
         }
         assert!(settings_groups().iter().any(|&(name,start,end,_)|(name,start,end)==("实时工资",20,20)));
         assert_eq!(settings_tab_module(20),Some(crate::app::PAYROLL_PAGE));
+        assert_eq!(settings_tab_title(SETTINGS_TAB_HOME), "主页");
     }
 
     #[test]
@@ -1721,6 +1723,7 @@ fn settings_fluent_icon(tab: usize) -> egui::ImageSource<'static> {
         17 => fluent!("pages"),
         19 => fluent!("agent"),
         20 => fluent!("payroll"),
+        SETTINGS_TAB_HOME => egui::include_image!("../assets/desk-lucide/house.svg"),
         _ => fluent!("system"),
     }
 }
@@ -1846,19 +1849,20 @@ pub(crate) const SETTINGS_TAB_WIRELESS: usize = 16;
 pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
 pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
-/// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
-/// 插件和关于固定在左下角，上方一条细线和功能页分开。
-/// 第四列是这一项之前的分组标题。
-fn settings_groups()->[(&'static str,usize,usize,&'static str);16] {
+pub(crate) const SETTINGS_TAB_HOME: usize = 21;
+/// Each sidebar entry owns an inclusive range of stable route IDs.
+fn settings_groups()->[(&'static str,usize,usize,&'static str);18] {
     [
         (crate::tr!("通用", "General"),0,0,crate::tr!("外观与行为", "Appearance & behavior")),
         (crate::tr!("外观", "Appearance"),SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""),
         (crate::tr!("位置", "Position"),SETTINGS_TAB_POSITION,SETTINGS_TAB_POSITION,""),
         (crate::tr!("页面管理", "Pages"),SETTINGS_TAB_PAGES,SETTINGS_TAB_PAGES,""),
-        ("AI Agent",19,19,crate::tr!("工作台", "Workspace")),
+        (crate::tr!("主页", "Home"),SETTINGS_TAB_HOME,SETTINGS_TAB_HOME,crate::tr!("工作台", "Workspace")),
+        ("AI Agent",19,19,""),
         (crate::tr!("消息提醒", "Notifications"),6,7,""),
         (crate::tr!("音乐", "Music"),1,1,crate::tr!("工具", "Tools")),
-        (crate::tr!("专注与健康", "Focus & Health"),2,3,""),
+        (crate::tr!("专注", "Focus"),2,2,""),
+        (crate::tr!("健康", "Health"),3,3,""),
         (crate::tr!("待办与中转站", "Tasks & Shelf"),4,5,""),
         
         (crate::tr!("日程", "Calendar"),8,8,""),
@@ -1871,7 +1875,7 @@ fn settings_groups()->[(&'static str,usize,usize,&'static str);16] {
     ]
 }
 const SETTINGS_BOTTOM_ROWS: usize = 1;
-/// 分页标题；合并页（3→2、5→4）显示合并后的名字。
+/// Look up the sidebar title for a direct or nested settings route.
 fn settings_tab_title(tab:usize)->&'static str{
     settings_groups().iter().find(|(_,start,end,_)|(*start..=*end).contains(&tab)).map_or(crate::tr!("通用", "General"),|g|g.0)
 }
@@ -1904,16 +1908,28 @@ fn settings_sidebar_row(
     } else {
         settings_color(&ctx, Color32::from_gray(229), Color32::from_gray(48))
     };
-    let symbol=tab.filter(|_|contrast.is_some()).and_then(|tab|{
+    let symbol=tab.filter(|&tab|contrast.is_some() || tab==SETTINGS_TAB_HOME).and_then(|tab|{
         let glyph=settings_navigation::glyph_for_tab(tab);
         settings_navigation::symbol_font(ui,glyph,18.0).map(|font|(glyph,font))
     });
     if let Some((glyph,font))=symbol {
-        ui.painter().text(icon_bg.center(),egui::Align2::CENTER_CENTER,glyph,font,color);
+        let ink = if contrast.is_none() && tab == Some(SETTINGS_TAB_HOME) { crate::settings_theme::accent(&ctx) } else { color };
+        ui.painter().text(icon_bg.center(),egui::Align2::CENTER_CENTER,glyph,font,ink);
     } else if let Some(id) = plugin {
         settings_plugin_icon(ui, icon_bg, id, #[cfg(feature="sdk-js")] navigation_icon);
     }
-    else { egui::Image::new(icon).paint_at(ui,icon_bg.shrink(1.0)); }
+    else {
+        let mut image = egui::Image::new(icon);
+        if tab == Some(3) {
+            image = image.tint(contrast.map_or_else(
+                || settings_color(&ctx, Color32::from_rgb(108, 218, 184), Color32::from_rgb(16, 113, 88)),
+                |_| color,
+            ));
+        } else if tab == Some(SETTINGS_TAB_HOME) {
+            image = image.tint(if contrast.is_some() { color } else { crate::settings_theme::accent(&ctx) });
+        }
+        image.paint_at(ui,icon_bg.shrink(1.0));
+    }
     let mut text_clip = rect.shrink2(egui::vec2(5.0,0.0));
     #[cfg(feature="sdk-js")]
     if plugin.is_some() {
@@ -2138,7 +2154,7 @@ impl App {
                 let row_h=(per-6.0).clamp(20.0,36.0);
                 let row_gap=(per-3.0-row_h).clamp(0.0,3.0);
                 let (main, bottom) = groups.split_at(groups.len()-SETTINGS_BOTTOM_ROWS);
-                let (general, rest)=main.split_at(4);let (desk,features)=rest.split_at(2);
+                let (general, rest)=main.split_at(4);let (desk,features)=rest.split_at(3);
                 let builtin_order = self.settings.page_order;
                 let plugin_order = self.settings.plugin_page_order.clone();
                 let order = crate::model::ordered_pages(&builtin_order, &plugin_order, plugin_pages.iter().map(|(id, _)| id.as_str()));
@@ -2211,6 +2227,7 @@ impl App {
             });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Brush::Surface.get(ctx)).inner_margin(egui::Margin::symmetric(22,16))).show(ctx,|ui|{
                 settings_apply_style(ui);
+                if focus_requested { settings_navigation::dismiss_search(ctx); }
                 if settings_navigation::toolbar(self,ui,opening) { return; }
                 ui.add_space(8.0);
                 #[cfg(feature="sdk-js")]
@@ -2253,8 +2270,7 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                // 合并页：健康（3）并入专注（2），置物（4→5）并入待办，旧序号仍能打开对应页面。
-                let tab=match self.settings_tab {3=>2,5=>4,t=>t};
+                let tab=match self.settings_tab {5=>4,t=>t};
                 let scroll = egui::ScrollArea::vertical().auto_shrink([false,false]);
                 #[cfg(feature="sdk-js")]
                 let scroll = if let Some((id, _)) = plugin { scroll.id_salt(("settings-plugin-scroll", id)) }
@@ -2276,6 +2292,7 @@ impl App {
                     #[cfg(any(feature="sdk-js",feature="sdk-wasm"))]
                     if tab==4 {crate::sdk_spike::live_settings(ui);}
                     match tab {
+                    SETTINGS_TAB_HOME => self.home_shortcut_settings(ui),
                     15=>{
                         let on=self.settings_feature_header(ui,crate::app::PERFORMANCE_PAGE,crate::tr!("查看硬件负载和实时吞吐量", "Hardware load and throughput in real time"),|_,_|{});
                         ui.add_enabled_ui(on,|ui|self.performance_settings(ui));
@@ -2605,7 +2622,8 @@ impl App {
                                 settings_hint(ui,crate::tr!("调整后从下一阶段开始生效。", "Changes apply to the next phase."));
                             });
                         });
-                        ui.add_space(12.0);
+                    }
+                    3=>{
                         let on=self.settings_feature_header(ui,crate::app::WATER_PAGE,crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),|_,_|{});
                         ui.add_enabled_ui(on,|ui|{
                             settings_card(ui,|ui|{

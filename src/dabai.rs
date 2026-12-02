@@ -4,6 +4,8 @@ use serde::{Deserialize,Serialize};
 use std::time::Duration;
 
 mod notice_face;
+mod agent_face;
+pub(crate) use agent_face::AgentExpression;
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default)]
@@ -48,7 +50,7 @@ pub(crate) struct Runtime {
     pub jimeng:crate::jimeng::State,
     pub hover_tab:Option<(Tab,Option<String>)>,
     pub colors:crate::settings_theme::WindowsColors, pub hidden:bool, pub last_touch:Option<f64>,
-    pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub taps:usize, pub pet_gesture_until:f64,
+    pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub gestures:crate::dabai_gestures::Behavior, pub pet_gesture_until:f64,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) enum Tab { Home, Controls, Agent, Messages, Clipboard, Page(usize) }
@@ -88,7 +90,6 @@ impl App {
         self.dabai.last_tab=Some(tab.clone());self.desk.reply_selected=None;
         self.desk.overflow=false;self.desk.setup=false;self.desk.selected=None;self.desk.message_focus=None;self.desk.feedback.clear();
         self.dabai.peek=None;
-        self.dabai.home.editing=false;
         match tab {Tab::Home=>self.desk.view=View::Home, Tab::Controls=>self.desk.view=View::Controls,Tab::Agent=>self.desk.view=View::Agent,Tab::Messages=>self.desk.view=View::Messages,Tab::Clipboard=>{self.show_page(3);self.shelf_tab=1;},
             Tab::Page(i)=>{self.show_page(*i);if *i==3{self.shelf_tab=0;}}}
     }
@@ -183,31 +184,45 @@ impl App {
         let remaining=last+delay-t;
         if remaining<=0.0 {self.dabai.hidden=true;}else{ctx.request_repaint_after(Duration::from_secs_f64(remaining));}
     }
-    pub(crate) fn face_index(&self)->usize{
-        use crate::pet::PetState::*;
+    /// A short, visible event may temporarily take over a face. Passive
+    /// activities resume as soon as the banner or direct interaction finishes.
+    pub(crate) fn activity_face(&self) -> Option<usize> {
         let prefs=&self.settings.dabai;
-        if self.dabai.peek.is_some(){return 25;}
+        if self.dabai.peek.is_some(){return Some(25);}
         // Use the alert on screen, including its exit transition. Queued alerts
         // and history entries must not change the face ahead of their banner.
         if let Some(face) = self.notice.as_ref().or(self.hud_notice.as_ref())
             .and_then(|notice| notice.dabai_expression(self.volume_ui)) {
-            return face;
+            return Some(face);
         }
-        if self.drag_hot{return 27;}
-        if let Some((face,until))=self.dabai.reaction{if self.t<until{return face;}}
-        if prefs.agent {
-            if self.desk.approvals.iter().any(|a|prefs.enabled(a.delivery.event.agent)){return 5;}
-            for (stage,face) in [(Stage::Waiting,26),(Stage::Running,11),(Stage::Failed,21),(Stage::Complete,22)] {
-                if self.desk.sessions.iter().any(|s|prefs.enabled(s.event.agent)&&s.event.stage==stage
-                    &&(!matches!(stage,Stage::Complete|Stage::Failed)||s.seen.elapsed()<Duration::from_secs(12))){return face;}
-            }
+        if self.desk.approvals.iter().any(|a|prefs.enabled(a.delivery.event.agent)){return Some(5);}
+        if self.drag_hot{return Some(27);}
+        if let Some(face) = self.dabai.gestures.reaction_face(self.t) {return Some(face);}
+        if let Some((face,until))=self.dabai.reaction{if self.t<until{return Some(face);}}
+        if let Some(face) = self.desk.agent_expression(prefs) {return Some(face);}
+        if self.pomo.running && self.pomo.phase == crate::app::Phase::Focus {
+            return Some(if self.pomo.remaining <= 60.0 {28} else {12});
         }
-        if self.pomo.running&&self.pomo.remaining<=60.0{return 28;}
+        if self.pet.worried {return Some(8);}
+        // Media classification (including browser video exclusions) already
+        // happens in pet_state during this frame. All portraits share it.
+        if self.pet.state == crate::pet::PetState::Music {return Some(13);}
+        None
+    }
+
+    pub(crate) fn face_index(&self)->usize{
+        use crate::pet::PetState::*;
+        if let Some(face) = self.activity_face() {return face;}
+        if matches!(self.pet.state, Awake | Curious | Dozing | Sleeping) {
+            if let Some(face) = self.dabai.gestures.idle_face(self.t) {return face;}
+        }
         if matches!(self.pet.state, Awake | Curious | Happy | Satisfied) {
             if let Some(greeting) = self.dabai.home.greeting_face() {
                 return greeting;
             }
         }
+        // A laptop might stay on mains at its charging limit for hours.
+        // The plug-in event has its own HUD; the ambient bolt can yield to a greeting or rest.
         if self.resident_power.0.is_some_and(|level| level < 100) && self.resident_power.1
             && self.pet.state == Awake {return 29;}
         match self.pet.state {Awake=>0,Curious=>3,Waking=>1,Happy=>2,Satisfied=>20,Music=>13,Worried=>8,Focused=>12,Dozing|Sleeping=>14}
@@ -216,10 +231,9 @@ impl App {
     pub(crate) fn touch_dabai(&mut self,double:bool){
         use crate::pet::PetState;
         let sleeping=matches!(self.pet.state,PetState::Sleeping|PetState::Dozing);
-        let face=if sleeping{self.pet.waking_until=self.t+2.2;1}
-            else if double{20}
-            else{let sequence=[3,2,1,16,15,19];let face=sequence[self.dabai.taps%sequence.len()];self.dabai.taps=self.dabai.taps.wrapping_add(1);face};
+        if sleeping { self.pet.waking_until=self.t+2.2; }
+        let surface=if self.open && self.desk.view==View::Home {crate::dabai_gestures::Surface::Home} else {crate::dabai_gestures::Surface::Resident};
+        self.dabai.gestures.tap(self.t,surface,double,sleeping);
         self.pet.react(if sleeping{PetState::Waking}else if double{PetState::Satisfied}else{PetState::Happy});
-        self.react_face(face);
     }
 }

@@ -152,6 +152,13 @@ struct PointerWake {
 }
 
 impl PointerWake {
+    fn samples_gestures(self, cursor: POINT) -> bool {
+        self.face.is_some_and(|(gaze, last, scale)| {
+            let delta = eframe::egui::vec2(cursor.x as f32 - last.0 as f32, cursor.y as f32 - last.1 as f32);
+            gaze.senses_near(delta / scale)
+        })
+    }
+
     fn face_moved(self, cursor: POINT) -> bool {
         self.face.is_some_and(|(gaze, previous, ppp)| {
             let delta = eframe::egui::vec2(cursor.x as f32 - previous.0 as f32, cursor.y as f32 - previous.1 as f32);
@@ -175,14 +182,16 @@ fn collapsed_pill_edge(hit:eframe::egui::Rect,ppp:f32,dock:crate::model::Dock)->
     Some(RECT{left:px(hit.left()),top:px(top),right:px(hit.right()),bottom:px(bottom)})
 }
 
-/// 每 80 ms 检查拖放和收不到鼠标消息的悬停位置。
+/// 复用拖放的光标采样。仅在大白附近已经移动时短暂提高采样率。
 fn watch_drag(hwnd:HWND,ctx:eframe::egui::Context,wake:Arc<Mutex<PointerWake>>){
     let raw=hwnd.0 as isize;
     let mut was_down=false;
     let mut last_hover=None;
     let mut was_over_pill_edge=false;
+    let mut last_sample=None;
+    let mut quick_until=Instant::now();
     let _=std::thread::Builder::new().name("daozai-drag-watch".into()).spawn(move||loop{
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(if Instant::now()<quick_until {24} else {80}));
         unsafe {
             let hwnd=HWND(raw as *mut _);
             if !IsWindow(hwnd).as_bool(){return;}
@@ -193,8 +202,14 @@ fn watch_drag(hwnd:HWND,ctx:eframe::egui::Context,wake:Arc<Mutex<PointerWake>>){
             let passive=GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0;
             let wake=*wake.lock().unwrap_or_else(|e|e.into_inner());
             let mut cursor=POINT::default();
-            if (down || passive || wake.pill_edge.is_some() || wake.outside_hover_cursor.is_some() || wake.face.is_some())
-                && GetCursorPos(&mut cursor).is_err(){continue;}
+            let needs_cursor=down || passive || wake.pill_edge.is_some() || wake.outside_hover_cursor.is_some() || wake.face.is_some();
+            if needs_cursor && GetCursorPos(&mut cursor).is_err(){continue;}
+            let current=(cursor.x,cursor.y);
+            let moved=needs_cursor && last_sample.is_some_and(|last|last!=current);
+            last_sample=needs_cursor.then_some(current);
+            if !down && moved && wake.samples_gestures(cursor) {
+                quick_until=Instant::now()+Duration::from_millis(320);
+            }
             if wake.outside_hover_cursor.is_some_and(|last| last != (cursor.x,cursor.y)) || wake.face_moved(cursor) {
                 ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
             }

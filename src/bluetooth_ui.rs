@@ -356,7 +356,7 @@ impl App {
     fn resident_slot(&self, ctx:&eframe::egui::Context, device:&Device)->f32 {
         if !self.resident_value(device){return paint::RESIDENT_RING_SIZE;}
         let prefix=if device.reading.as_ref().is_some_and(|r|r.approximate){"≈"}else{""};
-        let sample=if device.battery==Some(100){"100%"}else{"00%"};
+        let sample="100%";
         let bolt=if charging(device,self.wireless_fx.get(&device.id)){crate::theme::size::RESIDENT_VALUE*0.62+2.0}else{0.0};
         paint::RESIDENT_RING_SIZE+3.0+bolt+paint::resident_width(ctx,&format!("{prefix}{sample}"))
     }
@@ -364,12 +364,13 @@ impl App {
         let devices=self.wireless_resident();
         devices.iter().map(|d|self.resident_slot(ctx,d)).sum::<f32>()+bar_layout::GROUP_GAP*devices.len().saturating_sub(1) as f32
     }
-    fn resident_reading(&self,c:&Card,x:f32,cy:f32,device:&Device,centered:bool){
+    fn resident_reading(&self,c:&Card,x:f32,cy:f32,device:&Device,align:H){
         let label=device.battery.map(|b|battery_percent(b,device.reading.as_ref())).unwrap_or_else(||"···".into());
         let fx=self.wireless_fx.get(&device.id);
         let size=crate::theme::size::RESIDENT_VALUE;
         let bolt_width=if charging(device,fx){size*0.62+2.0}else{0.0};
-        let left=if centered{x-(paint::resident_width(c.ui.ctx(),&label)+bolt_width)/2.0}else{x};
+        let width=paint::resident_width(c.ui.ctx(),&label)+bolt_width;
+        let left=match align{H::Left=>x,H::Center=>x-width/2.0,H::Right=>x-width};
         let ink=color(device,fx);
         if bolt_width>0.0 {bolt(c,left+size*0.31,cy,size*0.84,ink);}
         c.resident_value(left+bolt_width,cy,&label,ink,H::Left);
@@ -385,7 +386,9 @@ impl App {
             let spec=RingSpec{r:radius,w:paint::RESIDENT_RING_STROKE,icon:11.5,live:false,enter:1.0,hover:false,linked:self.wireless_linked(device)};
             let fx=self.wireless_fx.get(&device.id);
             ring(c,left+radius,paint::RESIDENT_CENTER_Y,&spec,device,fx,self.t);
-            if self.resident_value(device) {self.resident_reading(c,left+paint::RESIDENT_RING_SIZE+3.0,paint::RESIDENT_CENTER_Y,device,false);}
+            if self.resident_value(device) {
+                self.resident_reading(c,left+w,paint::RESIDENT_CENTER_Y,device,H::Right);
+            }
             if c.live {
                 let tip=format!("{} · {}",device.name,battery_label(device));
                 let hit=c.hit(left-2.0,2.0,w+4.0,26.0,("wireless-resident",&device.id));
@@ -401,7 +404,7 @@ impl App {
         let ring_y=if value {y-6.0} else {y};
         let fx=self.wireless_fx.get(&device.id);
         ring(c,cx,ring_y,&spec,&device,fx,self.t);
-        if value {self.resident_reading(c,cx,y+14.0,&device,true);}
+        if value {self.resident_reading(c,cx,y+14.0,&device,H::Center);}
         let hit=c.hit(cx-17.0,y-18.0,34.0,37.0,"wireless-side");
         let tip=if device.reading.as_ref().is_some_and(|reading|reading.source==BatterySource::AirPods) {
             format!("{} · {}",device.name,battery_label(&device))

@@ -28,11 +28,12 @@ pub(super) fn glyph_for_tab(tab: usize) -> char {
         16 => '\u{e702}',        // Bluetooth
         19 => '\u{e8bd}',        // Message
         20 => '\u{e8c7}',        // PaymentCard
+        super::SETTINGS_TAB_HOME => '\u{e80f}', // Home
         _ => '\u{e770}',         // System
     }
 }
 
-pub(super) fn icon_text(ui: &egui::Ui, glyph: char, fallback: &str) -> RichText {
+pub(crate) fn icon_text(ui: &egui::Ui, glyph: char, fallback: &str) -> RichText {
     match symbol_font(ui, glyph, 14.0) {
         Some(font) => RichText::new(glyph.to_string()).font(font),
         None => RichText::new(fallback).size(15.0),
@@ -71,7 +72,7 @@ impl Navigation {
 
 fn keywords(tab: usize) -> &'static str {
     match tab {
-        0 => "通用 general 语言 language 开机启动 autostart 深色 浅色 颜色模式 theme 模式 主页 快捷工具 shortcut",
+        0 => "通用 general 语言 language 开机启动 autostart 深色 浅色 颜色模式 theme 模式",
         1 => "音乐 music 播放器 歌词 lyrics 网易云 media player",
         2 => "专注 focus 番茄 休息 pomodoro timer",
         3 => "健康 health 喝水 久坐 午休 提醒 hydration water sedentary",
@@ -90,20 +91,20 @@ fn keywords(tab: usize) -> &'static str {
         16 => "无线设备 蓝牙 wireless bluetooth 耳机 电量 鼠标 键盘 接收器",
         19 => "ai agent 会话 审批 工作台 session approval claude codex workbuddy",
         20 => "实时工资 live pay salary 排班 工资 薪水 薪资 发薪",
+        super::SETTINGS_TAB_HOME => "主页 快捷应用 快捷工具 快捷方式 计算器 记事本 资源管理器 home app shortcuts launcher",
         _ => "",
     }
 }
 
 fn result_title(tab: usize) -> &'static str {
     match tab {
-        3 => crate::tr!("健康提醒", "Health reminders"),
         5 => crate::tr!("文件中转站与剪贴板", "File shelf and clipboard"),
         7 => crate::tr!("邮箱账户", "Mail accounts"),
         _ => super::settings_tab_title(tab),
     }
 }
 
-const SEARCH_TABS: [usize; 19] = [0, 13, 14, 10, 19, 6, 7, 1, 2, 3, 4, 5, 8, 11, 20, 12, 15, 16, 9];
+const SEARCH_TABS: [usize; 20] = [0, 13, 14, 10, super::SETTINGS_TAB_HOME, 19, 6, 7, 1, 2, 3, 4, 5, 8, 11, 20, 12, 15, 16, 9];
 
 fn matches(query: &str, visible: impl Fn(usize) -> bool) -> Vec<usize> {
     let query = query.trim().to_lowercase();
@@ -273,6 +274,9 @@ mod tests {
         assert_eq!(matches("DINGTALK", |_| true), [6]);
         assert_eq!(matches("  自动避让 ", |_| true), [14]);
         assert!(matches("喝水", |tab| tab != 3).is_empty());
+        assert_eq!(matches("喝水", |_| true), [3]);
+        assert_eq!(matches("番茄", |_| true), [2]);
+        assert_eq!(matches("快捷应用", |_| true), [super::super::SETTINGS_TAB_HOME]);
         assert!(matches("   ", |_| true).is_empty());
         let mut nav = Navigation::default();
         for tab in [0, 6, 6, 11] { nav.visit(tab); }

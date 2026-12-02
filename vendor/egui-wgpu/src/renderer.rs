@@ -28,6 +28,9 @@ pub type CallbackResources = type_map::TypeMap;
 /// This can be turned into a [`epaint::PaintCallback`] and [`epaint::Shape`].
 pub struct Callback(Box<dyn CallbackTrait>);
 
+/// Limits local text contrast resolution to the visible glyphs in the root viewport.
+pub struct AdaptiveInkRegion(pub epaint::emath::Rect);
+
 impl Callback {
     /// Creates a new [`epaint::PaintCallback`] from a callback trait instance.
     pub fn new_paint_callback(
@@ -178,6 +181,12 @@ pub struct Texture {
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    uniform_layout: wgpu::BindGroupLayout,
+    output_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
+    sample_count: u32,
+    ink: Option<super::adaptive_ink::Ink>,
+    ink_active: bool,
 
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
@@ -200,6 +209,85 @@ pub struct Renderer {
     ///
     /// See also [`CallbackTrait`].
     pub callback_resources: CallbackResources,
+}
+
+pub(super) fn ui_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, layouts: &[&wgpu::BindGroupLayout],
+    output_color_format: wgpu::TextureFormat, output_depth_format: Option<wgpu::TextureFormat>,
+    msaa_samples: u32, entry: &str) -> wgpu::RenderPipeline {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("egui_pipeline_layout"),
+            bind_group_layouts: layouts,
+            push_constant_ranges: &[],
+        });
+
+        let depth_stencil = output_depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
+        {
+            profiling::scope!("create_render_pipeline");
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("egui_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    entry_point: Some("vs_main"),
+                    module,
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 5 * 4,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        // 0: vec2 position
+                        // 1: vec2 texture coordinates
+                        // 2: uint color
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32],
+                    }],
+                    compilation_options: wgpu::PipelineCompilationOptions::default()
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    unclipped_depth: false,
+                    conservative: false,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::default(),
+                    polygon_mode: wgpu::PolygonMode::default(),
+                    strip_index_format: None,
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState {
+                    alpha_to_coverage_enabled: false,
+                    count: msaa_samples,
+                    mask: !0,
+                },
+
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: output_color_format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default()
+                }),
+                multiview: None,
+                cache: None,
+            }
+        )
+        }
 }
 
 impl Renderer {
@@ -293,85 +381,9 @@ impl Renderer {
             })
         };
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("egui_pipeline_layout"),
-            bind_group_layouts: &[&uniform_bind_group_layout, &texture_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let depth_stencil = output_depth_format.map(|format| wgpu::DepthStencilState {
-            format,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        });
-
-        let pipeline = {
-            profiling::scope!("create_render_pipeline");
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("egui_pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    entry_point: Some("vs_main"),
-                    module: &module,
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: 5 * 4,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        // 0: vec2 position
-                        // 1: vec2 texture coordinates
-                        // 2: uint color
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32],
-                    }],
-                    compilation_options: wgpu::PipelineCompilationOptions::default()
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    unclipped_depth: false,
-                    conservative: false,
-                    cull_mode: None,
-                    front_face: wgpu::FrontFace::default(),
-                    polygon_mode: wgpu::PolygonMode::default(),
-                    strip_index_format: None,
-                },
-                depth_stencil,
-                multisample: wgpu::MultisampleState {
-                    alpha_to_coverage_enabled: false,
-                    count: msaa_samples,
-                    mask: !0,
-                },
-
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(if output_color_format.is_srgb() {
-                        log::warn!("Detected a linear (sRGBA aware) framebuffer {:?}. egui prefers Rgba8Unorm or Bgra8Unorm", output_color_format);
-                        "fs_main_linear_framebuffer"
-                    } else {
-                        "fs_main_gamma_framebuffer" // this is what we prefer
-                    }),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: output_color_format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default()
-                }),
-                multiview: None,
-                cache: None,
-            }
-        )
-        };
+        let pipeline = ui_pipeline(device, &module, &[&uniform_bind_group_layout, &texture_bind_group_layout],
+            output_color_format, output_depth_format, msaa_samples,
+            if output_color_format.is_srgb() { "fs_main_linear_framebuffer" } else { "fs_main_gamma_framebuffer" });
 
         const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
             (std::mem::size_of::<Vertex>() * 1024) as _;
@@ -380,6 +392,12 @@ impl Renderer {
 
         Self {
             pipeline,
+            uniform_layout: uniform_bind_group_layout,
+            output_format: output_color_format,
+            depth_format: output_depth_format,
+            sample_count: msaa_samples,
+            ink: None,
+            ink_active: false,
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -420,6 +438,16 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        let (pipeline, map) = match self.ink.as_ref().filter(|_| self.ink_active) {
+            Some(ink) => (&ink.foreground, Some(ink.map())),
+            None => (&self.pipeline, None),
+        };
+        self.render_with(render_pass, paint_jobs, screen_descriptor, pipeline, map, None);
+    }
+
+    fn render_with(&self, render_pass: &mut wgpu::RenderPass<'static>, paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor, pipeline: &wgpu::RenderPipeline, map: Option<&wgpu::BindGroup>,
+        sampling_rect: Option<epaint::emath::Rect>) {
         profiling::function_scope!();
 
         let pixels_per_point = screen_descriptor.pixels_per_point;
@@ -446,13 +474,15 @@ impl Renderer {
                     0.0,
                     1.0,
                 );
-                render_pass.set_pipeline(&self.pipeline);
+                render_pass.set_pipeline(pipeline);
+                if let Some(map) = map { render_pass.set_bind_group(2, map, &[]); }
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 needs_reset = false;
             }
 
             {
-                let rect = ScissorRect::new(clip_rect, pixels_per_point, size_in_pixels);
+                let clip = sampling_rect.map_or(*clip_rect, |region| region.intersect(*clip_rect));
+                let rect = ScissorRect::new(&clip, pixels_per_point, size_in_pixels);
 
                 if rect.width == 0 || rect.height == 0 {
                     // Skip rendering zero-sized clip areas.
@@ -535,6 +565,39 @@ impl Renderer {
 
         render_pass.set_scissor_rect(0, 0, size_in_pixels[0], size_in_pixels[1]);
     }
+
+    /// Resolve the glass under the glyphs after their UI panels have been composed.
+    /// The root island uses a single-sample transparent DirectComposition target.
+    pub fn prepare_adaptive_ink(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
+        jobs: &[epaint::ClippedPrimitive], screen: &ScreenDescriptor, clear: wgpu::Color) {
+        let region = jobs.iter().rev().find_map(|job| match &job.primitive {
+            Primitive::Callback(cb) => cb.callback.downcast_ref::<AdaptiveInkRegion>(),
+            _ => None,
+        });
+        self.ink_active = false;
+        let Some(AdaptiveInkRegion(bounds)) = region else {
+            self.ink = None;
+            return;
+        };
+        if !bounds.is_positive() || self.sample_count != 1 || self.depth_format.is_some() { return; }
+        self.ink_active = true;
+        let bounds = bounds.expand(8.0 / screen.pixels_per_point);
+        let resources = self.ink.get_or_insert_with(|| super::adaptive_ink::Ink::new(device,
+            &self.uniform_layout, &self.texture_bind_group_layout, self.output_format));
+        resources.resize(device, screen.size_in_pixels, self.output_format);
+        let resources = self.ink.as_ref().unwrap();
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("liquid text substrate"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: resources.background(), resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+            })], ..Default::default()
+        });
+        self.render_with(&mut pass.forget_lifetime(), jobs, screen, &resources.substrate, None, Some(bounds));
+        self.ink.as_mut().unwrap().resolve(encoder);
+    }
+
+    pub(crate) fn use_ordinary_text(&mut self) { self.ink_active = false; }
 
     /// Should be called before [`Self::render`].
     pub fn update_texture(
@@ -880,7 +943,7 @@ impl Renderer {
                     Primitive::Callback(callback) => {
                         if let Some(c) = callback.callback.downcast_ref::<Callback>() {
                             callbacks.push(c.0.as_ref());
-                        } else {
+                        } else if !callback.callback.is::<AdaptiveInkRegion>() {
                             log::warn!("Unknown paint callback: expected `egui_wgpu::Callback`");
                         };
                         acc

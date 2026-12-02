@@ -44,6 +44,7 @@ pub(crate) struct Desk {
     pub dismissed:crate::island_reply::Dismissed,
     pub connections: Option<Vec<(Agent, Connection)>>,
     pub hook_sources:Vec<Agent>, pub local_sources:Vec<Agent>, pub activity_alert:Option<Stage>,
+    pub(crate) face_event:Option<crate::dabai::AgentExpression>,
     #[cfg(windows)] pub monitor:Option<crate::local_sessions::Monitor>,
     pub connection_feedback: String,
     pub jump_feedback:String, pub jump_result:Option<mpsc::Receiver<String>>,
@@ -205,9 +206,9 @@ impl Desk {
         let priority=|s|match s {Stage::Approval=>4,Stage::Waiting=>3,Stage::Failed|Stage::Complete=>2,Stage::Running=>1,_=>0};
         if self.activity_alert.is_none_or(|earlier|priority(stage)>=priority(earlier)){self.activity_alert=Some(stage);}
     }
-    pub(crate) fn remember_reply(&mut self,event:&mut Event,at:i64,notify:bool) {
-        let Some(reply)=event.reply.take() else{return};
-        if self.dismissed.thread(event.agent,&event.session,at)||self.dismissed.message(event.agent,&event.session,&reply.turn,&reply.text,at){return;}
+    pub(crate) fn remember_reply(&mut self,event:&mut Event,at:i64,notify:bool) -> bool {
+        let Some(reply)=event.reply.take() else{return false};
+        if self.dismissed.thread(event.agent,&event.session,at)||self.dismissed.message(event.agent,&event.session,&reply.turn,&reply.text,at){return false;}
         let duplicate=self.replies.iter_mut().find(|r|r.agent==event.agent && r.session==event.session && r.text==reply.text &&
             (!reply.turn.is_empty() && (r.turn==reply.turn || r.alternate_id==reply.turn) ||
              (r.turn.is_empty()||reply.turn.is_empty()) && r.at.abs_diff(at)<=15_000 ||
@@ -218,7 +219,7 @@ impl Desk {
                 previous.alternate_id=reply.turn;
             }
             if previous.workspace.is_empty(){previous.workspace=event.workspace.clone();}
-            return;
+            return false;
         }
         let id=self.next();
         let item=AgentReply{id,agent:event.agent,session:event.session.clone(),workspace:event.workspace.clone(),at,
@@ -235,6 +236,7 @@ impl Desk {
             self.reply_queue.retain(|&queued|queued!=old);
             if self.reply_selected==Some(old){self.reply_selected=None;}
         }
+        true
     }
     pub(crate) fn select_reply(&mut self,id:u64){
         self.view=View::Agent;self.setup=false;self.overflow=false;
@@ -309,17 +311,17 @@ impl Desk {
         self.enrich_session(&mut d.event);
         let approval=d.event.stage==Stage::Approval && d.reply.is_some();
         if !approval && self.dismissed.thread(d.event.agent,&d.event.session,at){return;}
-        if d.event.stage==Stage::Complete {
+        let new_reply=if d.event.stage==Stage::Complete {
             let latest=self.replies.iter().find(|r|r.agent==d.event.agent && r.session==d.event.session);
             let notify=!locked && now.saturating_sub(at)<120_000 && latest.is_none_or(|r|r.at<=at);
-            self.remember_reply(&mut d.event,at,notify);
-        }
-        else {d.event.reply=None;}
+            self.remember_reply(&mut d.event,at,notify)
+        } else {d.event.reply=None;false};
         let event=d.event.clone();let id=self.next();
         if !self.hook_sources.contains(&event.agent){self.hook_sources.push(event.agent);}
         let previous=self.sessions.iter().find(|s|s.event.agent==event.agent&&s.event.session==event.session);
         if !approval && previous.is_some_and(|s|s.at>at){return;}
         let first=previous.map(|s|s.first).unwrap_or_else(Instant::now);
+        self.received_face_event(&event,at,now,previous.map(|s|s.event.stage),new_reply,!locked);
         if !locked && approval {self.note_activity(Stage::Approval);}
         self.sessions.retain(|s|!(s.event.agent==event.agent&&s.event.session==event.session));
         if matches!(event.stage,Stage::Closed|Stage::Failed|Stage::Complete){
@@ -344,15 +346,17 @@ impl Desk {
                 let mut e=sample.event;
                 self.enrich_session(&mut e);
                 if self.dismissed.thread(e.agent,&e.session,sample.at){continue;}
-                self.remember_reply(&mut e,sample.at,sample.notify);
+                let new_reply=self.remember_reply(&mut e,sample.at,sample.notify);
                 if !self.local_sources.contains(&e.agent){self.local_sources.push(e.agent);}
                 let prior=self.sessions.iter().position(|s|s.event.agent==e.agent&&s.event.session==e.session);
                 if self.approvals.iter().any(|a|a.delivery.event.agent==e.agent&&a.delivery.event.session==e.session){continue;}
-                if prior.is_some_and(|i|self.sessions[i].at>=sample.at){continue;}
+                if prior.is_some_and(|i|self.sessions[i].at>sample.at || self.sessions[i].at==sample.at && !new_reply){continue;}
                 let now=Instant::now();
-                let elapsed=chrono::Utc::now().timestamp_millis().saturating_sub(sample.at).clamp(0,86_400_000) as u64;
+                let wall=chrono::Utc::now().timestamp_millis();
+                let elapsed=wall.saturating_sub(sample.at).clamp(0,86_400_000) as u64;
                 let seen=now.checked_sub(Duration::from_millis(elapsed)).unwrap_or(now);
                 let previous=prior.and_then(|i|self.sessions.remove(i));
+                self.received_face_event(&e,sample.at,wall,previous.as_ref().map(|s|s.event.stage),new_reply,sample.notify);
                 let first=previous.map_or(seen,|s|s.first.min(seen));
                 self.sessions.push_front(Session{event:e,seen,first,at:sample.at});
             }

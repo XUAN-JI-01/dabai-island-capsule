@@ -1449,6 +1449,9 @@ fn oled_shift_waits_for_side_panels_to_finish_closing() {
 #[path="desk_tests.rs"]
 mod capsule_workspace;
 
+#[path = "resident_spacing_tests.rs"]
+mod resident_spacing_tests;
+
 struct H {
     ctx: egui::Context,
     app: App,
@@ -2227,14 +2230,14 @@ fn shelf_file_drag_reentry_preserves_the_original_page_and_release_still_saves()
 fn shelf_file_drag_exit_keeps_a_pinned_panel_open(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    h.app.go(3,1.0);
-    h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
-    let pin=h.ctx.read_response(egui::Id::new(("card",true,"hold-open"))).unwrap();
+    h.app.show_page(crate::app::SHELF_PAGE);
+    h.hover(H::local(210.0,100.0),1.0);
+    let pin=h.ctx.read_response(egui::Id::new(("card",true,"hold-open"))).expect("打开中转站后应显示保持展开按钮");
     h.click(pin.rect.center());
     h.app.go(1,1.0);
     h.cursor=None;
-    for _ in 0..60 {h.frame(vec![]);}
-    assert!(h.app.open);
+    for _ in 0..300 {h.frame(vec![]);}
+    assert!(h.app.open,"打开页面的四秒临时停留结束后，图钉应继续保持展开");
     h.hovered_files.push(egui::HoveredFile{path:Some(crate::model::config_dir().join("演示.txt")),..Default::default()});
     for _ in 0..36 {h.frame(vec![]);}
     assert!(h.app.open && h.app.page==3 && h.app.drag_hot);
@@ -4994,8 +4997,9 @@ fn timer_counts_elapsed_time_after_sleep() {
 fn shelf_remove_keeps_original_file() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     let file=crate::model::config_dir().join("保留文件.txt");std::fs::create_dir_all(file.parent().unwrap()).unwrap();std::fs::write(&file,"内容").unwrap();
-    h.app.shelf.add(&file).unwrap();h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);h.app.go(3,1.0);h.hover(H::local(300.0,60.0),0.8);
-    h.click(H::local(233.0,39.0));assert!(h.app.shelf.items.is_empty());assert!(file.exists());assert!(crate::model::Shelf::load().items.is_empty());
+    h.app.shelf.add(&file).unwrap();h.app.show_page(crate::app::SHELF_PAGE);h.hover(H::local(300.0,60.0),0.8);
+    let remove=h.ctx.read_response(egui::Id::new(("card",true,("shelf-remove",&file)))).expect("应显示文件的移除按钮");
+    h.click(remove.interact_rect.center());assert!(h.app.shelf.items.is_empty());assert!(file.exists());assert!(crate::model::Shelf::load().items.is_empty());
 }
 
 #[test]
@@ -8001,16 +8005,18 @@ fn shelf_remove_icon_stays_centered_on_hover_and_preserves_the_file(){
     for ppp in [1.0,1.25,1.5,2.0]{
         let mut h=H::new();h.ctx.set_pixels_per_point(ppp);
         let path=crate::model::config_dir().join("设计说明.txt");std::fs::create_dir_all(path.parent().unwrap()).unwrap();std::fs::write(&path,"保留原文件").unwrap();
-        h.app.shelf.items=vec![path.clone()];h.app.show_page(3);
-        for pointer in [H::local(300.0,60.0),H::local(233.0,39.0)]{
-            h.hover(pointer,1.0);
-            let button=h.ctx.read_response(egui::Id::new(("card",true,("shelf-remove",&path)))).unwrap().rect;
+        h.app.shelf.items=vec![path.clone()];h.app.show_page(crate::app::SHELF_PAGE);
+        let id=egui::Id::new(("card",true,("shelf-remove",&path)));
+        h.hover(H::local(300.0,60.0),1.0);
+        for hover_button in [false,true]{
+            if hover_button { h.hover(h.ctx.read_response(id).unwrap().interact_rect.center(),1.0); }
+            let button=h.ctx.read_response(id).unwrap().rect;
             let ink=h.shapes.iter().filter_map(|s|match &s.shape{
                 egui::Shape::LineSegment{points,..} if points.iter().all(|p|button.shrink(2.0).contains(*p)) && (points[0].x-points[1].x).abs()>2.0 && (points[0].y-points[1].y).abs()>2.0=>Some(Rect::from_two_pos(points[0],points[1])),_=>None,
             }).fold(Rect::NOTHING,|a,b|a.union(b));
             assert!(ink.is_positive() && ink.center().distance(button.center())<0.4,"中转站移除图案应与按钮同心");
         }
-        h.click(H::local(233.0,39.0));assert!(h.app.shelf.items.is_empty());assert!(path.exists());
+        h.click(h.ctx.read_response(id).unwrap().interact_rect.center());assert!(h.app.shelf.items.is_empty());assert!(path.exists());
     }
 }
 
@@ -8151,7 +8157,7 @@ fn page_management_hiding_controls_sidebar_and_persists(){
     assert!(!h.app.module_on(MUSIC_PAGE));
     draw_page_management(&mut h,vec![]);
     assert!(!sidebar_has(&h,"音乐"));
-    assert!(sidebar_has(&h,"页面管理") && sidebar_has(&h,"功能") && sidebar_has(&h,"系统性能"));
+    assert!(sidebar_has(&h,"页面管理") && sidebar_has(&h,"工具") && sidebar_has(&h,"系统性能"));
     toggle(&mut h,"音乐");
     assert!(h.app.module_on(MUSIC_PAGE));
     assert!(!crate::model::Settings::load().hidden_settings_pages[MUSIC_PAGE]);
@@ -8159,13 +8165,13 @@ fn page_management_hiding_controls_sidebar_and_persists(){
 
     act(&mut h,"专注","关闭并隐藏");
     assert!(h.app.settings.hidden_settings_pages[FOCUS_PAGE]);
-    assert!(sidebar_has(&h,"专注与健康"),"健康仍需要共用入口");
+    assert!(!sidebar_has(&h,"专注") && sidebar_has(&h,"健康"));
     act(&mut h,"健康","关闭并隐藏");
     assert!(h.app.settings.hidden_settings_pages[WATER_PAGE]);
-    assert!(!sidebar_has(&h,"专注与健康"));
+    assert!(!sidebar_has(&h,"专注") && !sidebar_has(&h,"健康"));
     act(&mut h,"健康","显示入口");
     assert!(!h.app.module_on(WATER_PAGE) && !h.app.settings.hidden_settings_pages[WATER_PAGE]);
-    assert!(sidebar_has(&h,"专注与健康"));
+    assert!(!sidebar_has(&h,"专注") && sidebar_has(&h,"健康"));
 
     h.app.settings.visible_pages.fill(false);
     h.app.set_page_visible(MUSIC_PAGE,true);
@@ -10349,10 +10355,12 @@ fn settings_gallery(){
     let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_SETTINGS_PREVIEW_DIR").expect("需指定预览目录"));
     std::fs::create_dir_all(&dest).unwrap();
     let width:f32=std::env::var("DAOZAI_SETTINGS_WIDTH").ok().and_then(|v|v.parse().ok()).unwrap_or(690.0);
-    let (w,hgt)=(width,2400.0f32);
+    let viewport_height = std::env::var("DAOZAI_SETTINGS_HEIGHT").ok().and_then(|v| v.parse::<f32>().ok());
+    let hgt = viewport_height.unwrap_or(2400.0).clamp(450.0, 4000.0);
+    let w = width;
     let scale=1.5f32;
     for (mode,dark) in [(SettingsTheme::Dark,true),(SettingsTheme::Light,false)] {
-        for tab in [0usize,13,14,10,1,2,4,6,7,8,11,12,9] {
+        for tab in [0usize,13,14,10,crate::extras::SETTINGS_TAB_HOME,1,2,3,4,6,7,8,11,12,9] {
             let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);
             h.quota_accounts(2);
             h.app.settings.settings_theme=mode;h.app.settings_tab=tab;
@@ -10384,7 +10392,8 @@ fn settings_gallery(){
                     let bg=image.get_pixel(((w-20.0)*scale) as u32,((hgt-5.0)*scale) as u32).0;
                     let mut bottom=image.height()-1;
                     'scan: while bottom>200 { for x in (270*scale as u32)..image.width()-10 { if image.get_pixel(x,bottom).0!=bg {break 'scan;} } bottom-=1; }
-                    image::imageops::crop_imm(&image,0,0,image.width(),(bottom+20).min(image.height())).to_image()
+                    let height=if viewport_height.is_some() {image.height()} else {(bottom+20).min(image.height())};
+                    image::imageops::crop_imm(&image,0,0,image.width(),height).to_image()
                         .save(dest.join(format!("settings-{}-{tab:02}.png",if dark{"dark"}else{"light"}))).unwrap();
                 }
                 raster.free_textures(&child.textures_delta);

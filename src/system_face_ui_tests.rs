@@ -10,7 +10,7 @@ fn capsule_desk_v302_notice_actual_system_input_beats_ai_and_charging() {
     assert_eq!(h.app.face_index(), 29);
     h.app.desk.receive(event(Agent::Codex, "foreground", Stage::Running, "工作中").0, false);
     h.frame(vec![]);
-    assert_eq!(h.app.face_index(), 11);
+    assert_eq!(h.app.face_index(), 10);
 
     for (title, body, expected) in [
         ("键盘输入语言", "中文", "思考"), ("键盘输入语言", "英语", "眨眼"),
@@ -32,7 +32,7 @@ fn capsule_desk_v302_notice_actual_system_input_beats_ai_and_charging() {
     assert_eq!(h.app.pet.dabai_face, 26);
     h.t += 3.0;
     for _ in 0..70 { h.frame(vec![]); }
-    assert_eq!(h.app.pet.dabai_face, 11, "restore the running AI session");
+    assert_eq!(h.app.pet.dabai_face, 10, "restore the running AI session");
 }
 
 #[test]
@@ -109,4 +109,55 @@ fn capsule_desk_v302_notice_eyes_are_painted_inside_the_banner_on_all_docks() {
         assert!(eyes >= 2, "{dock:?} should paint both vector eyes inside the leading slot {slot:?}, found {eyes}");
         assert_eq!(h.app.pet.dabai_face, 14);
     }
+}
+
+#[test]
+fn capsule_desk_v303_file_focus_device_and_alert_contexts() {
+    use crate::extras::WirelessEvent;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.frame(vec![]);
+    h.app.drag_hot = true;
+    assert_eq!(h.app.face_index(), 27);
+    h.app.on_drop(vec![crate::model::config_dir().join("nonexistent-drop.txt")]);
+    assert_eq!(h.app.face_index(), 21);
+    let path = crate::model::config_dir().join("expression-transfer.txt");
+    std::fs::write(&path, "sample").unwrap();
+    h.app.on_drop(vec![path.clone()]);
+    assert_eq!(h.app.face_index(), 24);
+    h.app.dabai.reaction=None;
+    h.app.on_drop(vec![path]);
+    assert_ne!(h.app.face_index(), 24, "an existing shelf entry is not a second transfer");
+    h.app.pomo.running = true;
+    h.app.pomo.phase = crate::app::Phase::Focus;
+    h.app.pomo.remaining = 59.;
+    assert_eq!(h.app.face_index(), 28);
+    h.app.pomo.phase = crate::app::Phase::Rest;
+    assert_ne!(h.app.face_index(), 28, "a short break is not a focus sprint");
+    h.app.alert("专注计时", "该休息了", 1, false);
+    h.frame(vec![]);
+    assert_eq!(h.app.face_index(), 22);
+    let alert = h.app.notice.as_mut().unwrap();
+    alert.title = "蓝牙设备".into();
+    alert.bluetooth = Some((crate::bt::DeviceKind::Mouse, WirelessEvent::LowBattery));
+    assert_eq!(h.app.face_index(), 8);
+    h.app.notice.as_mut().unwrap().bluetooth = Some((crate::bt::DeviceKind::Mouse, WirelessEvent::CriticalBattery));
+    assert_eq!(h.app.face_index(), 7);
+    h.app.notice.as_mut().unwrap().bluetooth = Some((crate::bt::DeviceKind::Mouse, WirelessEvent::Full));
+    assert_eq!(h.app.face_index(), 22);
+}
+
+#[test]
+fn capsule_desk_v303_mains_does_not_block_idle_but_new_activity_resumes() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.power = (Some(79),true);
+    h.frame(vec![]);
+    let now=h.app.t;
+    h.app.dabai.gestures.observe(now,crate::dabai_gestures::Surface::Resident,
+        Rect::from_min_size(Pos2::ZERO,egui::vec2(46.,28.)), Some(egui::pos2(20.,12.)),Some((400,20)),1.,false);
+    h.app.t = now+36.;
+    assert_eq!(h.app.face_index(), crate::dabai_face::BORED);
+    h.app.desk.receive(event(Agent::Codex,"new",Stage::Running,"工作中").0,false);
+    assert_eq!(h.app.face_index(), 10);
 }

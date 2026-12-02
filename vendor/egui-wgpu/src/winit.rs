@@ -795,7 +795,14 @@ impl Painter {
 
         let mut capture_buffer = None;
         {
-            let renderer = render_state.renderer.read();
+            let mut renderer = render_state.renderer.write();
+            if viewport_id == ViewportId::ROOT {
+                renderer.prepare_adaptive_ink(&render_state.device, &mut encoder, clipped_primitives, &screen_descriptor,
+                    wgpu::Color { r: clear_color[0] as f64, g: clear_color[1] as f64,
+                        b: clear_color[2] as f64, a: clear_color[3] as f64 });
+            } else {
+                renderer.use_ordinary_text();
+            }
 
             let target_texture = if capture {
                 let capture_state = self.screen_capture_state.get_or_insert_with(|| {

@@ -124,12 +124,24 @@ impl<'a> Card<'a> {
         self.tabular_text(x, center_y, text, theme::size::RESIDENT_VALUE, W::Semibold, color, align);
     }
     pub(crate) fn tabular_text(&self, x:f32, cy:f32, text:&str, size:f32, weight:W, color:Color32, align:H) {
+        self.tabular_text_in(x,cy,text,size,weight,color,align,f32::INFINITY);
+    }
+    /// A fixed points slot keeps neighbouring controls still through 999 → 1k.
+    /// Only a long compact balance needs tighter spacing between glyphs.
+    pub(crate) fn resident_points_value(&self,x:f32,cy:f32,text:&str,color:Color32,width:f32) {
+        self.tabular_text_in(x,cy,text,theme::size::RESIDENT_VALUE,W::Semibold,color,H::Right,width);
+    }
+    fn tabular_text_in(&self,x:f32,cy:f32,text:&str,size:f32,weight:W,color:Color32,align:H,max_width:f32) {
         if text.is_empty() {return;}
         let id=self.font(size,weight);
         let galley=self.ui.fonts(|fonts| {
             let widths=std::array::from_fn::<_,10,_>(|n|fonts.glyph_width(&id,(b'0'+n as u8) as char));
             let widest=widths.into_iter().fold(0.0_f32,f32::max);
-            if widths.iter().all(|w|widest-*w<0.01) {
+            let tracking=if max_width.is_finite(){
+                let full=text.chars().map(|ch|if ch.is_ascii_digit(){widest}else{fonts.glyph_width(&id,ch)}).sum::<f32>();
+                ((max_width*self.s-full)/text.chars().count().saturating_sub(1).max(1) as f32).min(0.)
+            }else{0.};
+            if tracking==0. && widths.iter().all(|w|widest-*w<0.01) {
                 return fonts.layout_no_wrap(text.into(),id,color);
             }
             let mut job=egui::text::LayoutJob::default();
@@ -137,14 +149,16 @@ impl<'a> Card<'a> {
             let mut carry=0.0;
             for (i,ch) in text.char_indices() {
                 let pad=if ch.is_ascii_digit(){(widest-widths[ch as usize-'0' as usize])*0.5}else{0.0};
-                job.append(&text[i..i+ch.len_utf8()],carry+pad,format.clone());
+                job.append(&text[i..i+ch.len_utf8()],carry+pad+if i>0{tracking}else{0.},format.clone());
                 carry=pad;
             }
             fonts.layout_job(job)
         });
         let width=galley.size().x;
         let mut origin=self.pos(x,cy);
-        origin.x-=match align {H::Left=>0.0,H::Center=>width*0.5,H::Right=>width};
+        // Insets in a font's advance box differ across digits and DPI. Anchor
+        // to the last visible glyph, keeping the tabular advances inside it.
+        origin.x-=match align {H::Left=>galley.mesh_bounds.left(),H::Center=>width*0.5,H::Right=>galley.mesh_bounds.right()};
         origin.y-=self.galley("0123456789",size,weight,color).mesh_bounds.center().y;
         self.painter.galley(origin,galley,color);
     }

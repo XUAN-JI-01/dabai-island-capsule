@@ -592,21 +592,24 @@ impl App {
         if !self.quota.config.enabled || !self.quota.config.compact || !self.settings.visible_pages[6] || self.settings.minimal || self.notification_bell().is_some(){return vec![];}
         self.quota.config.pinned_indices()
     }
-    /// 常驻胶囊里每个额度槽的实际宽度：图标右侧跟数字的账号需要额外占位。
-    pub(crate) fn quota_balance_layout(&self,ctx:&egui::Context)->Vec<(usize,f32)>{
+    /// Both layout and paint use the visible ring/logo edge. A points label is
+    /// right-aligned within its own allocation so a shortened value only changes
+    /// whitespace inside the group, never between it and its neighbor.
+    pub(crate) fn fit_resident_quotas(&self,ctx:&egui::Context,layout:&mut crate::bar_layout::Layout){
         let indices=self.quota_bar_indices();
-        let mut widths:Vec<_>=indices.iter().enumerate().filter_map(|(position,index)|{
+        let point_width=crate::paint::resident_width(ctx,"00.0k");
+        for (position,index) in indices.iter().enumerate() {
             let account=&self.quota.config.accounts[*index];
-            let extra=if let Some(text)=self.quota.tail_text(&account.id){crate::paint::resident_width(ctx,&text)+1.0}
-                else if account.provider.balance()&&self.quota.balance_loading(&account.id){22.0}
-                else{return None;};
-            Some((position,extra))
-        }).collect();
-        if self.jimeng_on_bar(){
-            let width=crate::paint::resident_width(ctx,&self.jimeng_short())+1.0;
-            widths.push((indices.len(),width));
+            let icon=if account.provider.balance(){if account.provider==Provider::DeepSeek{17.}else{16.}}else{crate::paint::RESIDENT_RING_SIZE};
+            let tail=if account.provider==Provider::WorkBuddy {3.+point_width}
+            else if let Some(text)=self.quota.tail_text(&account.id) {3.+crate::paint::resident_width(ctx,&text)}
+            else if account.provider.balance() && self.quota.balance_loading(&account.id) {3.+point_width}
+            else {0.};
+            layout.set_quota_width(position,icon+tail);
         }
-        widths
+        if self.jimeng_on_bar(){
+            layout.set_quota_width(indices.len(),18.+3.+point_width);
+        }
     }
     pub(crate) fn draw_quota_bar(&mut self,c:&Card,cx:f32,layout:&crate::bar_layout::Layout){
         let indices=self.quota_bar_indices();let mut chosen=None;
@@ -615,47 +618,50 @@ impl App {
             let Some(center)=layout.x.get(slot).copied().flatten() else{continue;};
             let alpha=layout.pet_clearance(slot);
             let faded=c.faded(alpha);let faded=if alpha<0.8{faded.ghost()}else{faded};let c=&faded;
-            let a=&self.quota.config.accounts[*i];let x=cx+center;
+            let a=&self.quota.config.accounts[*i];
+            let width=layout.widths[slot];
+            let left=cx+center-width/2.;
+            let right=left+width;
             let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
             if a.provider.balance(){
-                let wide=true;let extra=if wide{layout.widths[crate::bar_layout::quota_slot(position)]-27.0}else{0.0};let icon_x=x-extra/2.0;
+                let icon_x=left+if a.provider==Provider::DeepSeek{8.5}else{8.};
                 if a.provider!=Provider::DeepSeek{account_logo(c,a.provider,self.quota.config.relay_icon(a),icon_x,15.0,16.0);}else{deepseek_badge(c,self.quota_badge_skin(),icon_x,15.0,17.0);}
                 let loading=self.quota.balance_loading(&a.id);let stale=self.quota.stale.contains_key(&a.id);
                 if stale||(!loading&&snapshot.is_none()){
                     c.circle(icon_x+9.0,24.0,3.8,Color32::BLACK);
                     c.circle(icon_x+9.0,24.0,2.5,Color32::from_rgb(240,165,84));
                 }
-                if wide{
-                    if let Some(text)=self.quota.resident_balance(&a.id){
+                if let Some(text)=self.quota.resident_balance(&a.id){
                         let wallet=snapshot.and_then(|s|s.wallet.as_ref());
                         let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
-                        c.resident_value(icon_x+11.0,15.0,&text,color,H::Left);
+                        if a.provider==Provider::WorkBuddy {c.resident_points_value(right,crate::paint::RESIDENT_CENTER_Y,&text,color,width-19.);}
+                        else {c.resident_value(right,crate::paint::RESIDENT_CENTER_Y,&text,color,H::Right);}
                     }else if loading{
                         let active=(self.t*3.0) as usize%3;
                         for dot in 0..3{c.circle(icon_x+20.0+dot as f32*5.0,15.0,1.65,theme::GRAY.gamma_multiply(if dot==active{1.0}else{0.35}));}
                         c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
                     }
-                }
-                if c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id)).clicked(){chosen=Some(a.id.clone());}continue;
+                if c.hit(left-2.,1.0,width+4.,28.0,("quota-pin",&a.id)).clicked(){chosen=Some(a.id.clone());}continue;
             }
             // 有具体点数的额度（如 Kiro）在环右侧跟一段剩余点数，与余额类的排布一致。
-            let extra=(layout.widths[crate::bar_layout::quota_slot(position)]-27.0).max(0.0);
-            let x=if extra>0.0{x-extra/2.0}else{x};
             let size=crate::paint::RESIDENT_RING_SIZE;
+            let x=left+size/2.;
             ring(c,a,snapshot,x,15.0,size,accent_colors(&self.quota.config,a));
-            if extra>0.0{let stale=self.quota.stale.contains_key(&a.id);if let Some(text)=self.quota.tail_text(&a.id){c.resident_value(x+11.0,15.0,&text,if stale{theme::GRAY}else{theme::WHITE},H::Left);}}
+            if let Some(text)=self.quota.tail_text(&a.id){let stale=self.quota.stale.contains_key(&a.id);
+                c.resident_value(right,crate::paint::RESIDENT_CENTER_Y,&text,if stale{theme::GRAY}else{theme::WHITE},H::Right);}
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(x+10.0,24.0,4.5,Color32::from_gray(225));c.text(x+10.0,26.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
             let summary=self.quota_ring_summary(a,snapshot);
-            if bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){chosen=Some(a.id.clone());}
+            if bar_tooltip(c.hit(left-2.,1.0,width+4.,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){chosen=Some(a.id.clone());}
         }
         if self.jimeng_on_bar(){
             let slot=crate::bar_layout::quota_slot(indices.len());
             if let Some(center)=layout.x.get(slot).copied().flatten(){
                 let width=layout.widths[slot];let left=cx+center-width/2.0;
-                let icon_x=left+13.5;
-                self.draw_jimeng_pin(c,icon_x,15.0);
-                c.resident_value(icon_x+11.0,15.0,&self.jimeng_short(),theme::WHITE,H::Left);
+                // The dark outer ring of this mark sits outside its visible star.
+                let icon_x=left+6.2;
+                self.draw_jimeng_pin(c,icon_x,crate::paint::RESIDENT_CENTER_Y-0.6);
+                c.resident_points_value(left+width,crate::paint::RESIDENT_CENTER_Y,&self.jimeng_short(),theme::WHITE,width-21.);
                 let tip=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"待更新".into());
                 if bar_tooltip(c.hit(left,1.0,width,28.0,"jimeng-pin"),format!("即梦积分 · {tip}")).clicked(){
                     self.dabai.jimeng.selected=true;self.show_page(6);

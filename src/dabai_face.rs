@@ -1,4 +1,4 @@
-//! Dàbái is drawn at the destination scale. All thirty expressions share two
+//! Dàbái is drawn at the destination scale. The expressions share two
 //! deformable eyes and their thin bridge, from the resident bar to Home.
 use crate::{
     anim::{hash01, lerp, smoothstep},
@@ -10,7 +10,11 @@ use std::time::Duration;
 
 mod marks;
 
-pub(crate) const NAMES: [&str; 30] = [
+pub(crate) const ANGRY: usize = 6;
+pub(crate) const DIZZY: usize = 30;
+pub(crate) const BORED: usize = 31;
+
+pub(crate) const NAMES: [&str; 32] = [
     "平静",
     "开心",
     "脸红",
@@ -41,6 +45,8 @@ pub(crate) const NAMES: [&str; 30] = [
     "搬运文件",
     "专注冲刺",
     "充电中",
+    "晕乎乎",
+    "无聊",
 ];
 
 /// Radii, curvature of the eyelid, slope at the inside corner and eye level.
@@ -123,6 +129,8 @@ const EXPRESSIONS: [Expression; NAMES.len()] = [
     face(STEADY, SOFT, 22.8, 1.3),                        // carrying a folder
     face(STEADY, BRIGHT, 23.0, 0.2),                      // focus sprint
     face(OPEN, SOFT, 23.8, 2.1),                          // charging
+    face(eye(7.3, 5.4, 0.5, -1.8, 2.4), eye(7.5, 6.3, -1.0, 2.0, -2.0), 23.1, 0.6), // dizzy
+    face(eye(8.0, 2.8, 0.1, 0.4, 1.8), eye(7.7, 3.3, -0.3, -0.5, 1.4), 23.8, 1.1), // bored
 ];
 
 fn blink_start(cycle: u64) -> f64 {
@@ -351,7 +359,13 @@ pub(crate) fn on_progress(c: &Card<'_>, rect: Rect, from: usize, to: usize, mix:
     let animate = c.live && crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.;
     let mix = if animate { mix } else { 1. };
     let rest = lerp(u8::from(from == 14) as f32, u8::from(to == 14) as f32, mix);
-    let eye = Eye { height: lerp(OPEN.height, 3.4, rest), ..OPEN };
+    let miniature_eye = |id: usize, side: usize| match id {
+        DIZZY | BORED => EXPRESSIONS[id].eyes[side],
+        14 => Eye { height: 3.4, ..OPEN },
+        _ => OPEN,
+    };
+    let left = miniature_eye(from, 0).blend(miniature_eye(to, 0), mix);
+    let right = miniature_eye(from, 1).blend(miniature_eye(to, 1), mix);
     let scale = (rect.width() / 92.).min(rect.height() / 50.);
     let center = rect.center() + vec2(gaze.x * 6.0, gaze.y * 3.6) * scale;
     let canvas = Canvas {
@@ -361,16 +375,15 @@ pub(crate) fn on_progress(c: &Card<'_>, rect: Rect, from: usize, to: usize, mix:
     let ctx = c.ui.ctx();
     let layer = c.painter.layer_id();
     let start = crate::skin_paint::shape_count(ctx, layer);
-    canvas.quad((-24., 0.), (0., 0.), (24., 0.), 1.75, Color32::from_rgb(54, 61, 63));
-    eye_shape(&canvas, -1., eye, 24., 0.);
-    eye_shape(&canvas, 1., eye, 24., 0.);
-    // A tap lights a small glint; a double tap places a heart beside the eye.
-    // Both accents reuse the gallery artwork, leaving the eyes themselves intact.
+    canvas.quad((-24., left.y), (0., (left.y + right.y) / 2.), (24., right.y), 1.75, Color32::from_rgb(54, 61, 63));
+    eye_shape(&canvas, -1., left, 24., 0.);
+    eye_shape(&canvas, 1., right, 24., 0.);
+    // Compact marks come from the same vector palette. Keep the two dark
+    // disks readable at 1x even when the large portrait uses heart-shaped eyes.
     let accent = |id, opacity| match id {
-        3 => marks::draw(&canvas, 3, opacity),
-        20 => marks::draw(&canvas, 15, opacity),
+        4 => marks::draw(&canvas, 15, opacity),
         22 => marks::draw(&canvas, 19, opacity),
-        _ => {}
+        _ => marks::draw(&canvas, id, opacity),
     };
     if from == to || mix >= 1. { accent(to, 1.); } else {
         accent(from, 1. - smoothstep(0., 0.48, mix));

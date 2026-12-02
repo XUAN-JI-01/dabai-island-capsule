@@ -1,6 +1,41 @@
 use crate::{app::App,dabai::Tab,extras::{setting_row,settings_card,settings_hint,settings_label,settings_segmented}};
 use eframe::egui;
 
+const EXPRESSION_SCENES: [(&str, &str); crate::dabai_face::NAMES.len()] = [
+    ("没有活动时，大白安静地看着桌面。", "At rest between activities."),
+    ("唤醒大白，或在网络恢复连接时遇见它。", "Wake Dabai, or reconnect to the network."),
+    ("靠近它，或轻点和它打招呼。", "Approach or tap gently to say hello."),
+    ("轻点打招呼，或关闭大写锁定。", "Tap gently, or turn Caps Lock off."),
+    ("把鼠标移近，大白偶尔会这样欢迎你。", "One of its greetings as you approach."),
+    ("AI 请求审批时，它会提醒你看一眼。", "An AI action needs your approval."),
+    ("短时间内连续戳几下，它会皱起眼睛。", "Poke several times in quick succession."),
+    ("无线设备电量告急时，它会着急。", "A wireless device is critically low on battery."),
+    ("断网或电量偏低时，它会担心。", "The network drops or the battery runs low."),
+    ("勾掉一条待办，它会为你高兴。", "Check off a task."),
+    ("AI 正在处理主对话中的任务。", "An AI session is working."),
+    ("一个新的 AI 任务开始准备。", "A new AI session gets ready."),
+    ("开始一段番茄专注，它会陪你工作。", "Start a focus session."),
+    ("播放音乐，它会戴上耳机。", "Play music."),
+    ("安静一阵后它会打盹，静音时也会安静下来。", "It dozes after a quiet spell or when muted."),
+    ("偶尔轻点问好，它会回你一个飞吻。", "One of its replies to a gentle tap."),
+    ("轻点打招呼时，偶尔会得到这个调皮的回应。", "Sometimes a gentle tap gets a playful reply."),
+    ("按住主页的大白，或把音量调高。", "Hold the portrait on Home or turn the volume up."),
+    ("靠近大白时，偶尔会看到它害羞。", "Sometimes it gets shy when you approach."),
+    ("确认已经起身，大白会为你得意一下。", "Confirm that you stood up."),
+    ("双击大白，或完成今日饮水目标。", "Double-click Dabai or reach your daily water goal."),
+    ("AI 报错或文件收纳失败时，它会有点沮丧。", "An AI task or file transfer fails."),
+    ("主对话回复完成，或一个专注时段结束。", "An AI reply or a focus session finishes."),
+    ("记下一次喝水时，大白会送出小饼干。", "Log a drink."),
+    ("文件成功放进中转站时，它会送上礼物。", "A file arrives in the shelf."),
+    ("它发现了新的未读消息。", "A new unread message arrives."),
+    ("AI 等你回话，或调整到日常音量。", "An AI session awaits input, or you adjust listening volume."),
+    ("把文件拖向中转站，它会准备接住。", "Drag a file over the shelf."),
+    ("番茄钟进入最后一分钟，或日程、待办到点。", "The final focus minute, a calendar alert or a due task."),
+    ("接通电源或收到无线设备充电提示。", "Connect power or start charging a wireless device."),
+    ("在它眼前快速往返晃动鼠标。", "Shake the pointer back and forth near its eyes."),
+    ("让它安静待一会儿，再靠近看看。", "Leave it alone for a while."),
+];
+
 impl App {
     pub(crate) fn agent_quota_controls(&mut self,ui:&mut egui::Ui) {
         let mut rows:Vec<_>=self.quota.config.accounts.iter().filter(|a|a.enabled).map(|a|(a.id.clone(),if a.alias.is_empty(){a.provider.name().to_owned()}else{a.alias.clone()})).collect();
@@ -135,8 +170,11 @@ impl App {
                     let chosen=self.dabai.reaction.is_some_and(|(face,until)|face==i&&until>self.t);
                     let min=space.min+egui::vec2(col as f32*(cell+gap),0.0);
                     let rect=egui::Rect::from_min_size(min,egui::vec2(cell,height));
+                    let (zh, en) = EXPRESSION_SCENES[i];
+                    let scene = if crate::locale::is_english() { en } else { zh };
                     let response=ui.interact(rect,ui.make_persistent_id(("expression",i)),egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name);
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_ui(|ui| { ui.strong(*name); ui.label(scene); });
                     if chosen || response.hovered() || response.has_focus() {
                         let visuals=ui.style().interact_selectable(&response,chosen);
                         ui.painter().rect_filled(rect,5.,visuals.weak_bg_fill);
@@ -196,8 +234,13 @@ impl App {
                         Tab::Clipboard=>{if crate::extras::switch(ui,&mut self.settings.clipboard_history)&&self.settings.clipboard_history&&!self.module_on(3){self.set_page_visible(3,true);}}
                         Tab::Page(i) if *i<self.settings.page_order.len()=>{
                             let mut on=self.module_on(*i);let initial=on;
-                            ui.add_enabled_ui(!on||self.settings.visible_pages.iter().filter(|x|**x).count()>1,|ui|crate::extras::switch(ui,&mut on));
+                            let can_disable=!on||self.settings.visible_pages.iter().filter(|x|**x).count()>1;
+                            ui.add_enabled_ui(can_disable,|ui|crate::extras::switch(ui,&mut on));
                             if on!=initial{self.set_page_visible(*i,on);}
+                            let hidden=self.settings.hidden_settings_pages[*i];
+                            if crate::extras::page_visibility_action(ui,on,hidden,can_disable) {
+                                self.set_page_settings_hidden(*i,!hidden);
+                            }
                         }
                         Tab::Page(_)=>{}
                     }
@@ -225,7 +268,7 @@ impl App {
                 if let Some(from)=tabs.iter().position(|tab|self.tab_key(tab)==key){self.move_toolbar(tabs,from,to);}
             }
         }
-        if let Some(tab)=jump{match tab{Tab::Home|Tab::Controls=>{self.settings_open=false;self.choose_tab(&tab);self.open=true;self.dabai.home.editing=tab==Tab::Home;self.forced_open_until=self.t+6.0;},Tab::Agent=>self.settings_tab=19,Tab::Messages=>self.settings_tab=6,Tab::Clipboard=>self.settings_tab=4,Tab::Page(i)=>self.open_feature_settings(i)}}
+        if let Some(tab)=jump{match tab{Tab::Home=>self.open_home_shortcut_settings(),Tab::Controls=>{self.settings_open=false;self.choose_tab(&tab);self.open=true;self.forced_open_until=self.t+6.0;},Tab::Agent=>self.settings_tab=19,Tab::Messages=>self.settings_tab=6,Tab::Clipboard=>self.settings_tab=4,Tab::Page(i)=>self.open_feature_settings(i)}}
     }
     pub(crate) fn move_toolbar(&mut self,mut tabs:Vec<Tab>,from:usize,to:usize){
         if from==to||from>=tabs.len()||to>=tabs.len(){return;}

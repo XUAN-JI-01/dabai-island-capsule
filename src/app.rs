@@ -2152,7 +2152,7 @@ impl App {
     pub fn is_editing(&self) -> bool {
         #[cfg(feature="sdk-js")]
         if self.plugin_form_focused { return true; }
-        (self.desk.view==crate::capsule_desk::View::Home && self.dabai.home.editing) || (self.desk.view==crate::capsule_desk::View::Agent && self.desk.composer.is_some() && self.desk.sending.is_none()) || self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
+        (self.desk.view==crate::capsule_desk::View::Agent && self.desk.composer.is_some() && self.desk.sending.is_none()) || self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
     }
 
     pub fn foreground_changed(&mut self,ctx:&egui::Context) {
@@ -2214,7 +2214,6 @@ impl App {
         #[cfg(feature="sdk-js")]
         {self.plugin_form_focused=false;}
         self.settings_editing=false;
-        self.dabai.home.editing=false;
         self.adding = false;
         self.editing = None;
         self.todo_choosing = false;
@@ -2564,7 +2563,7 @@ impl App {
         self.tick_payroll(&ctx);
         if self.payroll_pinned(){let width=self.payroll_pin_width(&ctx);layout.append_slot(bar::PAYROLL,width);}
         if performance_bar {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order));}
-        for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
+        self.fit_resident_quotas(&ctx,&mut layout);
         let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
             chrono::NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").ok()
                 .and_then(|today|ResidentDay::new(self.settings.resident_date,today))
@@ -2573,8 +2572,7 @@ impl App {
             let clock=self.settings.show_clock.then(||self.settings.clock_text(&env.clock));
             layout.set_clock_width(day.group_width(&ctx,clock.as_deref()));
         }else {
-            if self.settings.clock_period!=0 {layout.widen_clock(40.0);}
-            if self.settings.clock_seconds {layout.widen_clock(24.0);}
+            layout.set_clock_width(paint::resident_clock_width(&ctx,&self.settings.clock_text(&env.clock)));
         }
         if let Some(extra)=self.weather_pill_extra(&ctx){ layout.widen(bar::WEATHER,extra); }
         if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
@@ -2756,6 +2754,23 @@ impl App {
             && !env.screen_locked && !env.fullscreen_hidden && self.position_drag.is_none())
             .then(||ctx.read_response(egui::Id::new(("card",true,pet_id)))).flatten().map(|r|r.rect);
         let over_pet=pet_target.zip(env.cursor).is_some_and(|(r,p)|r.contains(p));
+        let gesture_motion = bar::animations_enabled() && ctx.style().animation_time > 0.0;
+        let face_surface = if self.open && self.desk.view == crate::capsule_desk::View::Home && !self.desk.overflow {
+            ctx.read_response(egui::Id::new(("card-drag",true,"home-dabai"))).map(|r|(crate::dabai_gestures::Surface::Home,r.rect))
+        } else if self.open && self.desk.view == crate::capsule_desk::View::Original && self.page == PAYROLL_PAGE && !self.desk.overflow {
+            ctx.read_response(egui::Id::new(("card",true,"payroll-dabai"))).map(|r|(crate::dabai_gestures::Surface::Payroll,r.rect))
+        } else { pet_target.map(|r|(crate::dabai_gestures::Surface::Resident,r)) };
+        let can_sense = gesture_motion && !env.screen_locked && !env.fullscreen_hidden && self.position_drag.is_none()
+            && self.drag_glide.is_none() && !self.pull.settling() && !self.drag_hot && self.notice.is_none()
+            && self.hud_alpha < 0.01 && self.dabai.peek.is_none();
+        if !gesture_motion {
+            self.dabai.gestures.reduce_motion();
+        } else if let Some((surface,rect)) = face_surface.filter(|(_,r)| can_sense && r.is_positive()) {
+            self.dabai.gestures.observe(env.t,surface,rect,env.cursor,env.desktop_cursor,ctx.pixels_per_point(),
+                primary_down || ctx.input(|i| i.pointer.any_down()));
+        } else {
+            self.dabai.gestures.suspend();
+        }
         // Keep the target of the original press. Moving six points transfers ownership to
         // positioning, while a short press/release remains a greeting even if the resident
         // row or its clipped egui response was rebuilt between those two frames.
@@ -3063,9 +3078,10 @@ impl App {
         let mut origin = self.content_origin(win)+offset;
         if bottom {origin.y=panel.top();}
         let clip = panel.intersect(win);
-        let face_pointer = crate::dabai_gestures::FramePointer::new(
+        let mut face_pointer = crate::dabai_gestures::FramePointer::new(
             env.cursor.or_else(|| ctx.pointer_hover_pos()).filter(|_| !env.screen_locked && !env.fullscreen_hidden)
         );
+        face_pointer.sense_gestures = can_sense && face_surface.is_some();
         let mut base = Card::new(ui, origin, clip);
         base.face_pointer = Some(&face_pointer);
         self.cursor_local = env.cursor.map(|p| base.to_local(p));
@@ -3254,7 +3270,10 @@ impl App {
             for (from,to) in keep_colors {if from>at {ranges.push((at,from));} at=at.max(to);}
             if end>at {ranges.push((at,end));}
             crate::skin_paint::recolor_layer(&ctx,layer,&ranges,&palette);
-            if self.effective_skin()==model::Skin::Liquid {crate::skin_paint::protect_glass_text(&ctx,layer,&ranges);}
+        }
+        #[cfg(all(windows, feature = "sdk-material"))]
+        if env.material_active && self.effective_skin() == model::Skin::Liquid {
+            crate::skin_paint::mark_liquid_text(&ctx, layer, content_from);
         }
         // 原生裁剪还需包含悬停提示；只扩大绘制区域，保持桌面点击穿透。
         let mut tooltips=Vec::new();
@@ -4466,7 +4485,7 @@ impl App {
         self.pet.last_idle = idle;
         self.pet.hovered = env.cursor.is_some_and(|p| (p.x-cx).abs() <= BAR_W/2.0+24.0 && (top..top+70.0).contains(&p.y));
         self.pet.worried = self.settings.show_battery && env.battery.is_some_and(|v|v<=20) && !env.charging || env.network == Some(false);
-        let home_visible = self.open && self.desk.view == crate::capsule_desk::View::Home && !self.dabai.home.editing;
+        let home_visible = self.open && self.desk.view == crate::capsule_desk::View::Home;
         let resident_enabled = self.settings.pet && !self.effective_minimal();
         if !resident_enabled && !home_visible { self.pet.reaction = None; self.pet.waking_until = 0.0; self.pet.expressions.clear(); }
         let available = self.pet_enabled() && !self.open && !self.drag_hot;
@@ -5206,8 +5225,9 @@ impl App {
             parts.join("，")
         };
         self.say(message);
+        if failed>0 {self.react_face(if added==0 {21} else {8});}
         if added>0 {
-            self.react_face(24);
+            if failed==0 {self.react_face(24);}
             self.pet.react(PetState::Happy);
             self.shelf_first = self.shelf.items.len().saturating_sub(5);
         }

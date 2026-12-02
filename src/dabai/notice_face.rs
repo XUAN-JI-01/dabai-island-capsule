@@ -7,6 +7,7 @@ enum Cue {
     Happy = 1,
     Wink = 3,
     Alert = 5,
+    Crying = 7,
     Worried = 8,
     Thinking = 10,
     Idea = 11,
@@ -61,7 +62,8 @@ impl Alert {
             Some(SystemHud::Bluetooth) => match self.bluetooth {
                 Some((_, WirelessEvent::Charging)) => Cue::Charging,
                 Some((_, WirelessEvent::Full)) => Cue::Celebrate,
-                Some((_, WirelessEvent::LowBattery | WirelessEvent::CriticalBattery)) => Cue::Worried,
+                Some((_, WirelessEvent::CriticalBattery)) => Cue::Crying,
+                Some((_, WirelessEvent::LowBattery)) => Cue::Worried,
                 Some((_, WirelessEvent::Disconnected)) => Cue::Disappointed,
                 Some((kind, WirelessEvent::Connected)) if kind.is_audio() => Cue::Listen,
                 None if self.body.ends_with("已断开") || self.body == "已断开连接" => Cue::Disappointed,
@@ -70,7 +72,9 @@ impl Alert {
             None => match self.title.as_str() {
                 "电量偏低" => Cue::Worried,
                 "新邮件" => Cue::Mail,
-                "会议提醒" | "待办到时间了" | "专注计时" => Cue::Timer,
+                "会议提醒" | "待办到时间了" => Cue::Timer,
+                "专注计时" if matches!(self.body.as_str(), "该休息了" | "Time for a break") => Cue::Celebrate,
+                "专注计时" => Cue::Focus,
                 "喝水时间到了" | crate::app::SIT_TITLE => Cue::Alert,
                 "今日饮水目标达成" => Cue::Heart,
                 "下班啦" => Cue::Celebrate,

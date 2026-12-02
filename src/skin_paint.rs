@@ -302,34 +302,44 @@ pub fn recolor_layer(ctx: &egui::Context, layer: egui::LayerId, ranges: &[(usize
     });
 }
 
-/// A one-physical-pixel keyline stays attached to glyphs on patterned desktops.
-pub(crate) fn protect_glass_text(ctx: &egui::Context, layer: egui::LayerId, ranges: &[(usize,usize)]) {
-    let px = ctx.pixels_per_point().recip().max(0.75);
+/// Mark only actual font quads. Atlas coordinates are nonnegative; the WGPU
+/// text pass unwraps this sign before sampling the same atlas at the same DPI.
+#[cfg(all(windows, feature = "sdk-material"))]
+pub(crate) fn mark_liquid_text(ctx: &egui::Context, layer: egui::LayerId, from: usize) {
+    let illustrations = toned_spans(ctx, layer);
+    fn mark(shape: &mut Shape, clip: egui::Rect, bounds: &mut egui::Rect) {
+        match shape {
+            Shape::Vec(children) => children.iter_mut().for_each(|child| mark(child, clip, bounds)),
+            Shape::Text(text) if text.opacity_factor > 0.0 => {
+                // A font can also draw a brand glyph or a pictogram. These, and
+                // geometric/icon shapes, retain their original paint.
+                if !text.galley.job.text.chars().any(|c| c.is_alphanumeric()
+                    || matches!(c, '%' | '¥' | '$' | '€' | '£')) { return; }
+                let visible = text.visual_bounding_rect().intersect(clip);
+                if !visible.is_positive() { return; }
+                *bounds = bounds.union(visible);
+                let galley = std::sync::Arc::make_mut(&mut text.galley);
+                for row in &mut galley.rows {
+                    for vertex in &mut row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()] {
+                        vertex.uv.x = -vertex.uv.x;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let screen = ctx.screen_rect();
     ctx.graphics_mut(|graphics| {
         let list = graphics.entry(layer);
-        for &(from,to) in ranges {
-            for i in from..to.min(list.next_idx().0) {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
-                    let Shape::Text(text) = &entry.shape else { return };
-                    let ink = text.override_text_color.or_else(||text.galley.rows.iter()
-                        .find_map(|r|r.visuals.mesh.vertices.first().map(|v|v.color)))
-                        .filter(|c|*c!=Color32::PLACEHOLDER).unwrap_or(text.fallback_color);
-                    if ink.a()<12 || text.opacity_factor<0.05 {return;}
-                    let [r,g,b,_]=ink.to_srgba_unmultiplied();
-                    let light = u32::from(r)*21+u32::from(g)*72+u32::from(b)*7 < 12_800;
-                    let halo=if light {Color32::from_white_alpha(ink.a().min(174))} else {Color32::from_black_alpha(ink.a().min(170))};
-                    let mut layers=Vec::with_capacity(5);
-                    for (x,y) in [(-px,0.),(px,0.),(0.,-px),(0.,px)] {
-                        let mut shadow=text.clone();
-                        shadow.pos+=egui::vec2(x,y);
-                        shadow.override_text_color=Some(halo);
-                        layers.push(Shape::Text(shadow));
-                    }
-                    layers.push(std::mem::replace(&mut entry.shape,Shape::Noop));
-                    entry.shape=Shape::Vec(layers);
-                });
+        let mut bounds = egui::Rect::NOTHING;
+        for index in from..list.next_idx().0 {
+            if !illustrations.iter().any(|&(start, end, _)| (start..end).contains(&index)) {
+                list.mutate_shape(egui::layers::ShapeIdx(index), |shape| mark(&mut shape.shape, shape.clip_rect, &mut bounds));
             }
         }
+        list.add(screen, Shape::Callback(egui::PaintCallback {
+            rect: screen, callback: std::sync::Arc::new(eframe::egui_wgpu::AdaptiveInkRegion(bounds)),
+        }));
     });
 }
 
@@ -342,36 +352,6 @@ pub fn shape_count(ctx: &egui::Context, layer: egui::LayerId) -> usize {
 mod tests {
     use super::*;
 
-    #[test]
-    fn capsule_desk_liquid_text_keyline_follows_ink_at_multiple_dpi() {
-        for scale in [1.0,1.5,2.0] {
-            let ctx=egui::Context::default();ctx.set_pixels_per_point(scale);
-            let output=ctx.run(Default::default(),|ctx| {
-                egui::CentralPanel::default().show(ctx,|ui|{
-                    let panel=ui.painter().layer_id();let start=shape_count(ctx,panel);
-                    for (i,ink) in [Color32::from_gray(22),Color32::from_gray(244)].into_iter().enumerate(){
-                        ui.painter().text(egui::pos2(100.,35.+25.*i as f32),egui::Align2::CENTER_CENTER,"85%",egui::FontId::proportional(12.),ink);
-                    }
-                    let end=shape_count(ctx,panel);protect_glass_text(ctx,panel,&[(start,end)]);
-                });
-            });
-            let mut outlines=0;
-            for s in output.shapes {
-                let egui::Shape::Vec(layers)=s.shape else{continue};
-                let Some(egui::Shape::Text(ink))=layers.last() else{continue};
-                assert_eq!(layers.len(),5);
-                for s in &layers[..4] {
-                    let egui::Shape::Text(edge)=s else {panic!("expected outline glyph");};
-                    assert!(std::sync::Arc::ptr_eq(&ink.galley,&edge.galley));
-                    assert!((edge.pos.distance(ink.pos)-scale.recip().max(0.75)).abs()<0.01);
-                    let rgba=edge.override_text_color.unwrap();assert!(rgba.a()>=160);
-                    assert_ne!(rgba.to_srgba_unmultiplied()[0]>128,ink.fallback_color.r()>128);
-                }
-                outlines+=1;
-            }
-            assert_eq!(outlines,2);
-        }
-    }
     #[test]
     fn neutrals_swap_lightness_and_keep_alpha() {
         assert_eq!(map_color(Color32::WHITE, &CREAM), Color32::from_rgb(46, 32, 22));

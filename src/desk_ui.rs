@@ -165,6 +165,11 @@ impl App {
         if !quiet && self.jimeng_on_bar() && self.dabai.jimeng.last.is_none_or(|at|at.elapsed()>=std::time::Duration::from_secs(300)){self.refresh_jimeng(ctx);}
         let previous_approval=self.desk.approval;
         self.desk.poll_enabled(quiet,&self.settings.dabai);
+        if quiet {
+            self.desk.face_event = None;
+        } else if let Some(delay)=self.desk.face_deadline(&self.settings.dabai) {
+            ctx.request_repaint_after(delay);
+        }
         if !self.settings.dabai.agent && self.desk.view==View::Agent{self.desk.view=View::Messages;self.desk.selected=None;}
         if let Some((_,until))=self.dabai.peek {
             if env.t>=until||quiet||!self.settings.notifications{self.dabai.peek=None;self.desk.message_focus=None;}
@@ -284,7 +289,7 @@ impl App {
         if tabs.len()>slots&&icon_button(c,"ellipsis","更多功能","desk-more",18.0+slots as f32*(342.0/(slots+1) as f32).min(32.0),self.desk.overflow,ACCENT){self.desk.overflow=!self.desk.overflow;}
         if self.desk.view!=View::Original && icon_button(c,"settings","设置","desk-settings",380.0,false,theme::GRAY){
             match self.desk.view {
-                View::Home=>self.dabai.home.editing=!self.dabai.home.editing,
+                View::Home=>self.open_home_shortcut_settings(),
                 View::Controls=>self.pending.push(Cmd::Open("ms-settings:".into())),
                 _=>{self.settings_tab=if self.desk.view==View::Messages{6}else{19};self.open_settings();}
             }

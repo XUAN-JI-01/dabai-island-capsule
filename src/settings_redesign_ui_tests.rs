@@ -200,11 +200,95 @@ fn merged_mail_switch_keeps_last_page_behavior(){
 #[test]
 fn settings_old_tab_numbers_open_merged_pages(){
     use crate::extras::settings_tab_group_for_tests as group;
-    assert_eq!(group(2),"专注与健康");assert_eq!(group(3),"专注与健康");
+    assert_eq!(group(2),"专注");assert_eq!(group(3),"健康");
+    assert_eq!(group(crate::extras::SETTINGS_TAB_HOME),"主页");
     assert_eq!(group(4),"待办与中转站");assert_eq!(group(5),"待办与中转站");
     assert_eq!(group(6),"消息提醒");assert_eq!(group(7),"消息提醒");assert_eq!(group(8),"日程");
     assert_eq!(group(0),"通用");assert_eq!(group(13),"外观");assert_eq!(group(14),"位置");
     assert_eq!(group(10),"页面管理");assert_eq!(group(9),"关于");
+}
+
+#[test]
+fn focus_and_health_have_independent_settings_controls_and_routes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.ctx.set_embed_viewports(false);
+    h.app.settings.focus_minutes = 47;
+    h.app.settings.sit_minutes = 64;
+    h.app.open_feature_settings(crate::app::FOCUS_PAGE);
+    for _ in 0..3 { draw_page_management(&mut h, vec![]); }
+    assert_eq!(h.app.settings_tab, 2);
+    let visible = |h: &H, label: &str| page_management_text_rects(h, label).next().is_some();
+    assert!(visible(&h, "番茄钟与休息计时") && visible(&h, "47 分钟"));
+    assert!(!visible(&h, "喝水提醒") && !visible(&h, "久坐提醒"));
+    let health = page_management_text_rects(&h, "健康").find(|r| r.left()<190.0).unwrap().center();
+    click_page_management(&mut h, health);
+    draw_page_management(&mut h, vec![]);
+    assert_eq!(h.app.settings_tab, 3);
+    assert!(visible(&h, "喝水提醒") && visible(&h, "久坐提醒"));
+    assert!(!visible(&h, "番茄钟与休息计时") && !visible(&h, "47 分钟"));
+    h.app.settings_open = false;
+    h.app.open_feature_settings(crate::app::WATER_PAGE);
+    assert!(h.app.settings_open && h.app.settings_tab == 3);
+    assert_eq!((h.app.settings.focus_minutes, h.app.settings.sit_minutes), (47,64));
+}
+
+#[test]
+fn home_shortcut_settings_gear_edit_order_remove_and_reopen() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.dabai.auto_edge = false;
+    h.app.settings.island_shape = crate::model::IslandShape::Pill;
+    for _ in 0..75 { h.frame(vec![]); }
+    let face = h.region.center() + egui::vec2(h.app.resident.position(crate::bar_layout::PET), 0.0);
+    h.hover(face, 1.5);
+    assert!(h.app.open && h.app.desk.view == crate::capsule_desk::View::Home);
+    h.app.forced_open_until = h.t + 15.0;
+    h.hover(H::local(310.0,74.0), 0.4);
+    let gear = h.ctx.read_response(egui::Id::new(("card",true,"desk-settings"))).unwrap().rect.center();
+    h.hover(gear, 0.25);
+    h.click(gear);
+    assert!(h.app.settings_open, "gear at {gear:?}, shell {:?}, view {:?}",h.region,h.app.desk.view);
+    assert_eq!(h.app.settings_tab, crate::extras::SETTINGS_TAB_HOME);
+    assert_eq!(h.app.desk.view, crate::capsule_desk::View::Home);
+    let target = std::env::temp_dir().join("Island launcher.LNK");
+    let other = std::env::temp_dir().join("another folder").join("Island launcher.LNK");
+    h.app.settings.dabai.home_apps.clear();
+    h.app.add_home_shortcuts(vec![target.clone(), target.clone(), target.with_extension("txt"), other.clone()]);
+    assert_eq!(h.app.settings.dabai.home_apps.len(), 2);
+    h.app.settings.dabai.home_apps[1].label = "第二个应用".into();
+    h.ctx.set_embed_viewports(false);
+    for _ in 0..3 { draw_page_management(&mut h, vec![]); }
+    let controls: Vec<_> = page_management_text_rects(&h, "\u{e74d}")
+        .chain(page_management_text_rects(&h, "×")).collect();
+    assert_eq!(controls.len(), 2);
+    assert!((controls[0].right()-controls[1].right()).abs()<1.0, "Shortcut row actions should share a right edge");
+    let click_action = |h: &mut H, glyph: &str, fallback: &str, row: usize| {
+        let pos = page_management_text_rects(h, glyph).nth(row)
+            .or_else(||page_management_text_rects(h, fallback).nth(row)).unwrap().center();
+        click_page_management(h, pos);
+        draw_page_management(h, vec![]);
+    };
+    click_action(&mut h, "\u{e74b}", "↓", 0);
+    assert_eq!(h.app.settings.dabai.home_apps[0].target, other);
+    click_action(&mut h, "\u{e70f}", "✎", 0);
+    let key = |key, modifiers| egui::Event::Key {key, physical_key:None, pressed:true, repeat:false, modifiers};
+    draw_page_management(&mut h, vec![key(egui::Key::A,egui::Modifiers::COMMAND), egui::Event::Text("写作".into())]);
+    draw_page_management(&mut h, vec![key(egui::Key::Enter,egui::Modifiers::NONE)]);
+    draw_page_management(&mut h, vec![]);
+    assert_eq!(h.app.settings.dabai.home_apps[0].label, "写作");
+    click_action(&mut h, "\u{e74d}", "×", 1);
+    let stored = crate::model::Settings::load().dabai.home_apps;
+    assert_eq!(stored.len(), 1);
+    assert_eq!((&stored[0].target, stored[0].label.as_str()), (&other, "写作"));
+    h.app.settings_open = false;
+    for _ in 0..3 { h.frame(vec![]); }
+    h.click_text("写作");
+    assert!(h.cmds.iter().any(|c|matches!(c,crate::app::Cmd::Open(path) if path==&other)));
+    h.app.settings.dabai.home_apps.clear();
+    h.frame(vec![]);
+    h.click_text("＋ 添加快捷应用");
+    assert!(h.app.settings_open && h.app.settings_tab == crate::extras::SETTINGS_TAB_HOME);
 }
 
 /// 每个分页都能正常绘制（含功能关闭时的提示），不会因为挪动布局而崩溃。
@@ -215,7 +299,7 @@ fn settings_every_tab_renders_with_modules_on_and_off(){
         let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(true);
         if !on {for page in 0..9 {if page!=crate::app::MUSIC_PAGE {h.app.settings.visible_pages[page]=false;}}}
         if on {h.app.set_page_visible(crate::app::PERFORMANCE_PAGE,true);}
-        for tab in 0..=16 {
+        for tab in (0..=16).chain([19, 20, crate::extras::SETTINGS_TAB_HOME]) {
             h.app.settings_tab=tab;
             for _ in 0..2 {let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));}
             assert_eq!(h.app.settings_tab,tab,"绘制分页 {tab} 不应自行跳转");

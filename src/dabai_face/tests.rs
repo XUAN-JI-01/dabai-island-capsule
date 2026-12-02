@@ -160,3 +160,30 @@ fn capsule_desk_dabai_face_schedules_only_visible_blink_frames() {
     }
     assert!(blinked && asleep > 500);
 }
+
+#[test]
+fn capsule_desk_v303_gesture_faces_read_on_the_payroll_marker_at_one_x() {
+    let size = vec2(38., 20.);
+    let rect = Rect::from_min_size(Pos2::ZERO, size);
+    let render = |id| {
+        let ctx = egui::Context::default();
+        let frame = ctx.run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                // The reduced-motion pose should convey the entire expression in one frame.
+                ui.style_mut().animation_time = 0.;
+                on_progress(&Card::new(ui, Pos2::ZERO, rect), rect, id, id, 1., 0., Vec2::ZERO);
+            });
+        });
+        rasterize(&ctx, frame, size, 1.)
+    };
+    let neutral = render(0);
+    let mut previous = Vec::new();
+    for id in [ANGRY, DIZZY, BORED, 14] {
+        let portrait = render(id);
+        let difference = |other: &RgbaImage| portrait.pixels().zip(other.pixels()).filter(|(a,b)| {
+            a.0.iter().zip(&b.0).any(|(a,b)| a.abs_diff(*b)>26)
+        }).count();
+        assert!(difference(&neutral)>5 && previous.iter().all(|other| difference(other)>5), "unreadable {}", NAMES[id]);
+        previous.push(portrait);
+    }
+}

@@ -163,7 +163,10 @@ pub(super) fn draw(c: &Canvas<'_>, face: usize, opacity: f32) {
             c.path(&[(30., -13.), (32., -17.)], 2.15, honey);
             c.path(&[(34., -10.7), (38., -12.5)], 1.8, honey);
         }
-        6 => c.quad((-29., -9.), (-26., -11.3), (-21.5, -8.8), 1.8, rose),
+        super::ANGRY => {
+            c.quad((-30., -10.2), (-26., -9.6), (-20.1, -6.6), 1.85, rose);
+            c.quad((30., -10.2), (26., -9.6), (20.1, -6.6), 1.85, rose);
+        }
         7 => {
             c.tear(28., 10.2, 4.8, rain);
             if detail {
@@ -264,6 +267,19 @@ pub(super) fn draw(c: &Canvas<'_>, face: usize, opacity: f32) {
             &[(34.6, -19.), (27.6, -10.7), (31.5, -10.7), (29.5, -5.3), (37., -14.), (33.1, -14.)],
             mint,
         ),
+        super::DIZZY => {
+            // A single level-changing orbit reads even when motion is reduced.
+            c.quad((-17., -9.8), (-9., -17.6), (10., -15.9), 1.65, honey);
+            c.quad((10., -15.9), (22., -14.5), (16., -10.4), 1.6, honey);
+            c.sparkle(-17.5, -9.6, 2.7, honey);
+            if detail { c.dot((20., -16.9), 1.15, mint); }
+        }
+        super::BORED => {
+            // A quiet, level gaze and a trailing ellipsis, distinct from sleep.
+            c.dot((31.4, -8.6), 1.65, rain);
+            c.dot((35.9, -9.1), 1.32, rain);
+            if detail { c.dot((39.7, -9.4), 1.02, rain); }
+        }
         _ => {}
     }
 }

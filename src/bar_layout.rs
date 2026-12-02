@@ -20,7 +20,7 @@ pub(crate) const PERFORMANCE: usize = 10;
 pub(crate) const BLUETOOTH:usize=11;
 pub(crate) const AGENT_TITLE:usize=12;
 pub(crate) const PAYROLL:usize=13;
-const WIDTHS: [f32; 14] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,32.0,0.0,0.0,0.0,0.0];
+const WIDTHS: [f32; 14] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,34.0,0.0,0.0,0.0,0.0];
 
 pub(crate) const DEFAULT_ORDER: [usize;9]=[BATTERY,PET,CLOCK,WEATHER,QUOTA,MUSIC,FOCUS,PERFORMANCE,BLUETOOTH];
 
@@ -195,7 +195,13 @@ impl Layout {
     pub(crate) fn set_clock_width(&mut self,width:f32){
         self.resize(CLOCK,width-self.widths[CLOCK]);
     }
+    pub(crate) fn set_quota_width(&mut self,position:usize,width:f32) {
+        let slot=quota_slot(position);
+        self.resize(slot,width-self.widths[slot]);
+    }
+    #[cfg(test)]
     pub fn balance_tail(&mut self,position:usize,extra:f32){self.widen(quota_slot(position),extra);}
+    #[cfg(test)]
     pub fn widen_clock(&mut self, extra:f32) {self.widen(CLOCK,extra);}
     pub fn hide_clock(&mut self) {
         let Some(center)=self.x[CLOCK].take() else{return;};

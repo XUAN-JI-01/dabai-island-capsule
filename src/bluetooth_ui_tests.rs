@@ -113,7 +113,7 @@ fn capsule_desk_v302_notice_wireless_events_reach_the_native_face() {
     check(&mut h, WirelessEvent::Full, 22);
     h.bt[0].reading.as_mut().unwrap().charging = Some(false);
     set_level(&mut h.bt[0], 8);
-    check(&mut h, WirelessEvent::CriticalBattery, 8);
+    check(&mut h, WirelessEvent::CriticalBattery, 7);
     h.bt[0].connected = false;
     check(&mut h, WirelessEvent::Disconnected, 21);
 }

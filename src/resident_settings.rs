@@ -54,7 +54,7 @@ impl crate::app::App {
             Some((index, slot))
         }).collect();
         layout.reorder(&entries.iter().map(|&(_,slot)| slot).collect::<Vec<_>>());
-        for (position,extra) in self.quota_balance_layout(ui.ctx()){layout.balance_tail(position,extra);}
+        self.fit_resident_quotas(ui.ctx(),&mut layout);
         let now=chrono::Local::now();
         let clock_text=self.settings.clock_text(&now.format("%H:%M:%S").to_string());
         let clock=self.settings.show_clock.then_some(clock_text.as_str());
@@ -62,8 +62,7 @@ impl crate::app::App {
         if let Some(day)=&day {
             layout.set_clock_width(day.group_width(ui.ctx(),clock));
         }else{
-            if self.settings.clock_period!=0 { layout.widen_clock(40.0); }
-            if self.settings.clock_seconds { layout.widen_clock(24.0); }
+            layout.set_clock_width(paint::resident_clock_width(ui.ctx(),&clock_text));
         }
         if let Some(extra)=self.weather_pill_extra(ui.ctx()){layout.widen(WEATHER,extra);}
         let strip_id=ui.id();

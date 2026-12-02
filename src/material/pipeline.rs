@@ -478,6 +478,14 @@ mod tests {
         capture: egui::Rect,
         shape: egui::Shape,
     ) -> Vec<u8> {
+        let primitive = match shape {
+            egui::Shape::Callback(callback) => egui::epaint::Primitive::Callback(callback),
+            _ => unreachable!(),
+        };
+        render_scene(state, capture, &[egui::ClippedPrimitive { clip_rect: capture, primitive }])
+    }
+
+    fn render_scene(state: &egui_wgpu::RenderState, capture: egui::Rect, paint: &[egui::ClippedPrimitive]) -> Vec<u8> {
         let width = capture.width().round() as u32;
         let height = capture.height().round() as u32;
         assert_eq!((width * 4) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
@@ -505,20 +513,13 @@ mod tests {
         });
 
         let mut encoder = state.device.create_command_encoder(&Default::default());
-        // 让 egui 的实际 paint 回调负责设置 viewport、绑定和绘制。
-        let paint = [egui::ClippedPrimitive {
-            clip_rect: capture,
-            primitive: match shape {
-                egui::Shape::Callback(callback) => egui::epaint::Primitive::Callback(callback),
-                _ => unreachable!(),
-            },
-        }];
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [width, height],
             pixels_per_point: 1.0,
         };
         let mut renderer = state.renderer.write();
-        renderer.update_buffers(&state.device, &state.queue, &mut encoder, &paint, &screen);
+        renderer.update_buffers(&state.device, &state.queue, &mut encoder, paint, &screen);
+        renderer.prepare_adaptive_ink(&state.device, &mut encoder, paint, &screen, wgpu::Color::TRANSPARENT);
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
@@ -530,7 +531,7 @@ mod tests {
             })],
             ..Default::default()
         });
-        renderer.render(&mut pass.forget_lifetime(), &paint, &screen);
+        renderer.render(&mut pass.forget_lifetime(), paint, &screen);
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -554,6 +555,84 @@ mod tests {
         let pixels = slice.get_mapped_range().to_vec();
         staging.unmap();
         pixels
+    }
+
+    #[test]
+    #[ignore = "Requires a Direct3D 12 device"]
+    fn liquid_ink_resolves_split_desktop_and_translucent_rows_on_the_same_frame() {
+        use egui::{Color32, pos2, vec2};
+        let state = dx12_state();
+        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::load_fonts(&ctx);
+        let (width, height) = (512u32, 144u32);
+        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width as f32, height as f32));
+        let body = capture.shrink(6.0);
+        let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
+        for reverse in [false, true] {
+            let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+            for _ in 0..height { for x in 0..width {
+                let v = if (x < width / 2) != reverse { 245 } else { 15 };
+                bgra.extend_from_slice(&[v, v, v, 255]);
+            }}
+            let plate = CleanPlate { geometry, bgra, brightness: 0.5, revision: if reverse { 2 } else { 1 } };
+            let frame = Frame { capture: [0.,0.,width as f32,height as f32], body: geometry.body,
+                shape: [18.,1.,-1.,-1.], env: [0.,0.5,1.,1.], ..Default::default() };
+            let mut paint_frame = |labels: bool| {
+                let material = glass.callback(capture, frame, &plate, Dock::Top).unwrap();
+                let raw = egui::RawInput { screen_rect: Some(capture), ..Default::default() };
+                let output = ctx.run(raw, |ctx| {
+                    let layer = egui::LayerId::background(); let painter = ctx.layer_painter(layer);
+                    painter.add(material.clone());
+                    let from = crate::skin_paint::shape_count(ctx, layer);
+                    // Both translucent rows intentionally invert the local desktop polarity.
+                    for (left, dark) in [(18., !reverse), (274., reverse)] {
+                        let row = egui::Rect::from_min_size(pos2(left,78.),vec2(213.,40.));
+                        let fill = if dark {Color32::from_black_alpha(200)} else {Color32::from_white_alpha(215)};
+                        painter.rect_filled(row,8.,fill);
+                        if labels {
+                            painter.text(pos2(left+14.,98.),egui::Align2::LEFT_CENTER,"新消息  ·  83%",
+                                egui::FontId::proportional(19.),Color32::from_rgb(34,181,121));
+                            painter.text(pos2(left+14.,48.),egui::Align2::LEFT_CENTER,"文件名 report.pdf",
+                                egui::FontId::proportional(19.),Color32::WHITE);
+                        }
+                    }
+                    painter.circle_filled(pos2(255.,71.),5.,Color32::from_rgb(17,128,236));
+                    if labels { crate::skin_paint::mark_liquid_text(ctx, layer, from); }
+                });
+                for (id, delta) in &output.textures_delta.set {
+                    state.renderer.write().update_texture(&state.device, &state.queue, *id, delta);
+                }
+                render_scene(&state, capture, &ctx.tessellate(output.shapes,1.0))
+            };
+            let base = paint_frame(false);
+            let visible = paint_frame(true);
+            let pixel = |x:u32,y:u32| ((y*width+x)*4) as usize;
+            for (x, light_desktop) in [(32, !reverse), (288, reverse)] {
+                for (y, dark_ink) in [(35,light_desktop),(85,!light_desktop)] {
+                    let mut strong = 0;
+                    let mut inverse = 0;
+                    for yy in y..y+25 { for xx in x..x+174 {
+                        let n = pixel(xx,yy);
+                        let delta = i32::from(visible[n+1]) - i32::from(base[n+1]);
+                        let correct = if dark_ink {-delta} else {delta};
+                        strong += usize::from(correct > 95);
+                        inverse += usize::from(correct < -10);
+                    }}
+                    assert!(strong > 100 && inverse == 0, "x={x} y={y} reverse={reverse}, right/opposite polarity {strong}/{inverse}");
+                }
+            }
+            for y in 64..78 { for x in 248..263 {
+                let n = pixel(x,y);
+                assert_eq!(&visible[n..n+4], &base[n..n+4], "vector icon got recolored");
+            }}
+            if let Some(where_to) = std::env::var_os("DABAI_INK_SHOTS") {
+                let dir = std::path::PathBuf::from(where_to);
+                let name = if reverse {"right-light"} else {"left-light"};
+                image::save_buffer(dir.join(format!("{name}.png")), &visible, width, height, image::ColorType::Rgba8).unwrap();
+                image::save_buffer(dir.join(format!("{name}-surface.png")), &base, width, height, image::ColorType::Rgba8).unwrap();
+            }
+        }
     }
 
     #[test]

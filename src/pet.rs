@@ -389,9 +389,9 @@ impl Pet {
             let held = down && (!animate || i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14));
             (down, held)
         });
-        let look = if self.dabai_face != 14 {
-            crate::dabai_gestures::look_at(c, rect)
-        } else { egui::Vec2::ZERO };
+        // Resting eyes still register a wake region with the native pointer watcher.
+        let direction = crate::dabai_gestures::look_at(c, rect);
+        let look = if self.dabai_face == 14 { egui::Vec2::ZERO } else { direction };
         let target = if held { 17 } else { self.dabai_face };
         let pose = self.portrait.sample(t, target, look, down, animate);
         crate::dabai_face::in_rect(c, rect, pose.from, pose.face, pose.mix,

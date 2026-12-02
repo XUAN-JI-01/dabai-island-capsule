@@ -358,7 +358,7 @@ fn plugin_page_order_drag_persists_across_restart_and_visibility() {
     let assert_sidebar_sorted = |output: &egui::FullOutput| {
         let music = sidebar_y(output, "音乐").expect("左栏应显示音乐");
         let plugin = sidebar_y(output, name).expect("左栏应显示已启用的插件");
-        let focus = sidebar_y(output, "专注与健康").expect("左栏应显示专注与健康");
+        let focus = sidebar_y(output, "专注").expect("左栏应显示专注");
         assert!(music < plugin && plugin < focus, "左栏应与页面管理使用同一顺序");
     };
     let original = render_settings(&mut h, size, vec![]);
