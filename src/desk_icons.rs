@@ -1,6 +1,8 @@
 // Lucide SVGs. The original license is included with the artwork.
 pub(crate) fn svg(key: &str) -> (&'static str, &'static [u8]) {
     match key {
+        "check-check" => ("check-check", include_bytes!("../assets/desk-lucide/check-check.svg")),
+        "trash-2" => ("trash-2", include_bytes!("../assets/desk-lucide/trash-2.svg")),
         "house" => ("house", include_bytes!("../assets/desk-lucide/house.svg")),
         "bot" => ("bot", include_bytes!("../assets/desk-lucide/bot.svg")),
         "messages-square" => ("messages-square", include_bytes!("../assets/desk-lucide/messages-square.svg")),
@@ -33,5 +35,22 @@ pub(crate) fn svg(key: &str) -> (&'static str, &'static [u8]) {
         "settings-2" => ("settings-2", include_bytes!("../assets/desk-lucide/settings-2.svg")),
         "info" => ("info", include_bytes!("../assets/desk-lucide/info.svg")),
         _ => ("blocks", include_bytes!("../assets/desk-lucide/blocks.svg")),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn toolbar_house_raster_accepts_the_same_tint_as_the_other_tabs() {
+    for size in [15, 19, 23, 30] {
+        for key in ["house", "settings-2", "bot"] {
+            let mask = egui_extras::image::load_svg_bytes_with_size(
+                svg(key).1, Some(eframe::egui::load::SizeHint::Width(size)),
+            ).unwrap();
+            // The SVG loader premultiplies its antialiased boundary a second time.
+            // Solid strokes must be bright neutral masks or the toolbar cannot tint them.
+            assert!(mask.pixels.iter().all(|p| p.r() == p.g() && p.g() == p.b()));
+            assert!(mask.pixels.iter().any(|p| p.a() > 200 && p.r() > 185),
+                "{key} at {size} cannot take the toolbar tint");
+        }
     }
 }

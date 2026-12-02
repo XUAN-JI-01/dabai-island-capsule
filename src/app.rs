@@ -99,8 +99,9 @@ pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
 pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,20];
 
 // ---------- 动效参数 ----------
-/// 悬停意图缓冲：光标停留这么久才真正展开（期间药丸轻微胀大作为反馈），防误触。
-const HOVER_INTENT: f64 = 0.20;
+/// 非常驻控件自身的悬停缓冲；常驻胶囊使用用户设置的停留时间。
+const AUXILIARY_HOVER_DELAY: f64 = 0.20;
+const HOVER_SLOP: f32 = 4.0;
 /// A brush against the screen edge should not uncover the resident capsule.
 const STRIP_CONTACT: f64 = 0.12;
 
@@ -881,6 +882,7 @@ pub struct App {
     /// 顶栏为图钉让位的动画进度。
     pub(crate) hold_slot: f32,
     hover_since: Option<f64>,
+    hover_anchor: Option<(Pos2, bool)>,
     leave_since: Option<f64>,
     /// 本次展开前的悬停范围，以画布中心为原点。
     hover_open_area: Option<Rect>,
@@ -1165,6 +1167,7 @@ impl App {
             page_height: Spring::new(PH, OPEN_H.0, OPEN_H.1),
             open: false,
             hover_since: None,
+            hover_anchor: None,
             leave_since: None,
             hover_open_area: None,
             hover_lock: false,
@@ -2435,7 +2438,7 @@ impl App {
         #[cfg(windows)]
         if self.plugin_notice_detail_open() { return crate::plugin_notice_ui::DETAIL_HEIGHT; }
         if self.desk.overflow{return 190.0;}
-        if self.desk.view!=crate::capsule_desk::View::Original{return self.desk.height(self.settings.notification_preview);}
+        if self.desk.view!=crate::capsule_desk::View::Original{return self.desk.height();}
         self.page_content_height() + crate::desk_ui::HEADER
     }
 
@@ -2728,7 +2731,8 @@ impl App {
             self.resident_press = ctx.input(|i|i.pointer.press_origin())
                 .filter(|p|raw_panel.translate(offset).contains(*p)).zip(env.screen);
         }
-        if !env.primary_down.unwrap_or_else(||ctx.input(|i|i.pointer.primary_down())) || env.screen_locked || env.fullscreen_hidden {
+        let primary_down = env.primary_down.unwrap_or_else(|| ctx.input(|i| i.pointer.primary_down()));
+        if !primary_down || env.screen_locked || env.fullscreen_hidden {
             self.resident_press = None;
         }
         if let Some((start, screen)) = self.resident_press {
@@ -2777,7 +2781,7 @@ impl App {
         if self.resident_pet_press.is_some(){ self.dabai.pet_gesture_until=env.t+2.0; }
         if ctx.input(|i|i.pointer.button_released(primary)) && self.resident_pet_press.take().is_some()
             && over_pet && ctx.input(|i|i.pointer.button_clicked(primary)) {
-            self.touch_dabai(ctx.input(|i|i.pointer.button_double_clicked(primary)));
+            self.touch_dabai(crate::dabai_gestures::paired_tap(&ctx,egui::Id::new(("card",true,pet_id))));
         }
         let pet_handling_tap=over_pet && env.t<self.dabai.pet_gesture_until;
         let page_hover=inside && !pet_handling_tap || self.page_scroll_area.is_some();
@@ -2888,7 +2892,8 @@ impl App {
         if opening_area_hovered && !page_hover && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.hover_lock = true;
         }
-        let hover_wants_open = (page_hover || self.open && opening_area_hovered) && !self.hover_lock && (self.dabai.peek.is_none() || self.open)
+        let hover_wants_open = can_keep_hover && (self.open || !primary_down)
+            && (page_hover || self.open && opening_area_hovered) && !self.hover_lock && (self.dabai.peek.is_none() || self.open)
             && (self.compact_notices() || self.notice.is_none() || self.open);
         let want = plugin_notice_detail || self.hold_open || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || (self.is_editing() && self.open);
         #[cfg(feature="sdk-js")]
@@ -2900,9 +2905,24 @@ impl App {
             && self.position_drag.is_none() && ctx.input(|i|i.pointer.button_clicked(egui::PointerButton::Primary));
         let waking = self.wait_for_resident(&ctx, inside && can_keep_hover, grip_press || capsule_click, env.t);
         let explicit_open = capsule_click && self.strip_wake.is_none();
-        if explicit_open {self.hover_lock=false;self.hover_since=Some(env.t-3.0);}
+        if explicit_open { self.hover_lock = false; }
         let want = explicit_open || self.resident_press.is_none() && want && (!waking || self.drag_hot || self.hold_open || plugin_drop_hovered || plugin_notice_detail);
-        self.morph(want, inside, env.t, dt, over_pet);
+        let tracking = !self.open && want && hover_wants_open && !explicit_open && !waking && !self.drag_hot;
+        if let Some(cursor) = env.cursor.filter(|_| tracking) {
+            // Compare with the first sample, so even a slow sweep across the row restarts the dwell.
+            if self.hover_since.is_none() || self.hover_anchor.is_none_or(|(anchor, pet)| {
+                anchor.distance_sq(cursor) > HOVER_SLOP * HOVER_SLOP || pet != over_pet
+            }) {
+                self.hover_anchor = Some((cursor, over_pet));
+                self.hover_since = Some(env.t);
+            }
+        } else {
+            self.hover_anchor = None;
+        }
+        let intent = if tracking || matches!(self.strip_wake, Some(StripWake::Resident)) {
+            f64::from(self.settings.dabai.dwell.clamp(0.1, 2.0))
+        } else { AUXILIARY_HOVER_DELAY };
+        self.morph(want, inside, env.t, dt, intent, explicit_open);
         if self.position_drag.is_some() && (!bar::animations_enabled() || ctx.style().animation_time<=0.0) {
             self.w.snap(self.w.target);
             self.h.snap(self.h.target);
@@ -2940,7 +2960,7 @@ impl App {
         let (offset,messenger_rect,notice_rect)=self.bar_parts(win,panel);
         let panel=panel.translate(offset);
         let cx=panel.center().x;
-        self.update_pet(env,cx,panel.top());
+        self.update_pet(env, cx, panel.top(), elapsed);
         let appear=self.messenger_appear();
         let outside_badge=messenger_rect.filter(|_|appear>0.02);
         let pc = anim::clamp01(p);
@@ -2974,8 +2994,7 @@ impl App {
         let skin_shadow = if !self.effective_skin().is_glass() {1.0} else if env.glass_blur {0.75} else {0.7};
         #[cfg(all(windows, feature = "sdk-material"))]
         let skin_shadow = self.material_appearance.shadow.unwrap_or(skin_shadow);
-        let strand = if self.effective_skin()==model::Skin::Liquid && (self.position_drag.is_some() || self.pull.settling()
-            || pill && !self.open && !minimal_pill && pc<0.01) {
+        let strand = if self.effective_skin() == model::Skin::Liquid && (self.position_drag.is_some() || self.pull.settling()) {
             let gap = match dock {
                 model::Dock::Top => body.top() - canvas_win.top(),
                 model::Dock::Bottom => canvas_win.bottom() - body.bottom(),
@@ -3156,7 +3175,7 @@ impl App {
                 self.face_proximity(env.cursor.is_some_and(|p|face_card.rect(pet_x-24.0,0.,48.,31.).expand(8.).contains(p)));
                 if tap.clicked() && ctx.input(|i|i.key_pressed(egui::Key::Space)||i.key_pressed(egui::Key::Enter)){self.touch_dabai(false);}
             }
-            self.pet.select_face(self.face_index(),self.t);
+            self.pet.dabai_face = self.face_index();
             self.pet.draw(&face_card.faded(pet_alpha),pet_x,self.t,palette);
         }
         let previous_scroll=self.content_scroll.take();
@@ -3279,12 +3298,10 @@ impl App {
             && (self.water_view_t.target != self.water_view as f32 || !self.water_view_t.settled(1.0));
         let scrolling=previous_scroll.zip(self.content_scroll).is_some_and(|((old_id,old_y),(id,y))| old_id==id && old_y!=y);
         let resizing=!self.w.settled(PW) || !self.h.settled(self.expanded_height());
-        let waiting_on_resident = !self.open && matches!(self.strip_wake, Some(StripWake::Resident));
-        if let Some(since) = self.hover_since.filter(|_| waiting_on_resident) {
-            let remaining = since + f64::from(self.settings.dabai.dwell.clamp(0.1, 2.0)) - env.t;
+        if let Some(since) = self.hover_since.filter(|_| !self.open) {
+            let remaining = since + intent - env.t;
             if remaining > 0.0 { ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining)); }
         }
-        let hover_animating = self.hover_since.is_some() && !self.open && !waiting_on_resident;
         let shelf_scrolling=self.open && self.page==3 && self.shelf_tab==0 && !self.shelf.items.is_empty()
             && (self.shelf_scroll.target!=self.shelf_first as f32 || !self.shelf_scroll.settled(1.0)
                 || self.shelf_x.values().any(|s|!s.settled(68.0)));
@@ -3296,7 +3313,6 @@ impl App {
             || self.center_guide>0.002 || self.center_lock_a>0.002 || self.t-self.center_lock_at<CENTER_SWEEP
             || self.page_e() < 0.7
             || self.dots.iter().any(|d| !d.settled(16.0))
-            || hover_animating
             || self.leave_since.is_some()
             || (self.drag_a > 0.001 && self.drag_a < 0.999)
             || self.drag_hot
@@ -3307,6 +3323,7 @@ impl App {
             || self.notice.as_ref().is_some_and(|a|a.source!=crate::extras::AlertSource::Internal&&self.t-a.at<0.95)
             || self.hud_alpha > 0.003 && self.hud_alpha < 0.997
             || !self.notice_width.settled(1.0);
+        #[cfg(feature="sdk-js")]
         let pet_visible=self.pet_a>0.01 && !self.open && !minimal_pill;
         let ambient=!self.glassy() && self.effective_skin()==model::Skin::Fluid && self.fluid.animating() || self.pomo.running && (self.open && self.page==1 || !self.open && !minimal_pill && self.notice.is_none() && bar::animations_enabled())
             || self.media.playing && (self.open && self.page==0 || !self.open && !minimal_pill && self.notice.is_none() && self.media.is_music())
@@ -3327,9 +3344,9 @@ impl App {
         };
         #[cfg(not(feature="sdk-js"))]
         let (pinned_repaint, pinned_animating, pinned_animation_ended) = (None,false,false);
-        let animating=transitioning || ambient || canvas_animating || pinned_animating || pet_visible && self.pet.state!=PetState::Sleeping;
-        // 交互形变保持 60 帧，媒体 30 帧；小表情 20 帧，睡眠 10 帧，静态界面每秒核对提醒。
-        let repaint_after=std::time::Duration::from_secs_f64(if transitioning{1.0/60.0}else if ambient{1.0/30.0}else if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0})
+        let animating=transitioning || ambient || canvas_animating || pinned_animating;
+        // 表情自身按眨眼和手势的时间点请求绘制，静止时随其余常驻信息每秒刷新。
+        let repaint_after=std::time::Duration::from_secs_f64(if transitioning{1.0/60.0}else if ambient{1.0/30.0}else{1.0})
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
         #[cfg(feature="sdk-js")]
@@ -3364,7 +3381,7 @@ impl App {
             || !self.notice_width.settled(1.0) || !self.resident.settled()
             || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
             || self.position_drag.is_some() || self.pull.settling() || self.drag_glide.is_some() || self.drag_hot
-            || hover_animating || self.leave_since.is_some() || page_transition;
+            || self.leave_since.is_some() || page_transition;
         let editing = self.is_editing();
         #[cfg(feature="sdk-js")]
         let editing = editing || self.plugin_keyboard.is_some() && self.open;
@@ -4135,7 +4152,7 @@ impl App {
     }
 
     /// 悬停状态机：意图缓冲 → 弹簧展开 → 离开延迟 → 临界阻尼收起；全程可打断。
-    fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32, over_pet:bool) {
+    fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32, intent: f64, clicked: bool) {
         let (bw, bh) = self.base_size();
         if self.position_drag.is_some() {
             // 拿起后面板快速收成常驻形态；放大效果由 `drag_scale` 叠加在外形上。
@@ -4151,10 +4168,7 @@ impl App {
         } else if want {
             self.leave_since = None;
             let since = *self.hover_since.get_or_insert(t);
-            let intent = if matches!(self.strip_wake, Some(StripWake::Resident)) {
-                self.settings.dabai.dwell.clamp(0.1, 2.0) as f64
-            } else if over_pet { 0.75 } else { HOVER_INTENT };
-            if !self.open && (self.drag_hot || t - since >= intent) {
+            if !self.open && (clicked || self.drag_hot || t - since >= intent) {
                 if !self.drag_hot {
                     self.open_context_page();
                     self.desk.overflow=false;self.desk.feedback.clear();
@@ -4463,7 +4477,7 @@ impl App {
         if reveal>0.004 {self.shared_header(&base.faded(reveal),base.origin.x+PW/2.0,1.0,reveal,env,None);}
     }
 
-    fn update_pet(&mut self, env: &Env, cx: f32, top:f32) {
+    fn update_pet(&mut self, env: &Env, cx: f32, top: f32, elapsed: f32) {
         let cx=cx+self.resident.position(bar::PET);
         let idle = self.idle_for();
         if self.pet.last_idle >= self.opts.pet_idle && idle < 1.0
@@ -4473,13 +4487,15 @@ impl App {
         self.pet.last_idle = idle;
         self.pet.hovered = env.cursor.is_some_and(|p| (p.x-cx).abs() <= BAR_W/2.0+24.0 && (top..top+70.0).contains(&p.y));
         self.pet.worried = self.settings.show_battery && env.battery.is_some_and(|v|v<=20) && !env.charging || env.network == Some(false);
-        let allowed = self.pet_enabled();
-        if !allowed { self.pet.reaction = None; self.pet.waking_until = 0.0; self.pet.expressions.clear(); }
-        let available = allowed && !self.open && !self.drag_hot;
+        let home_visible = self.open && self.desk.view == crate::capsule_desk::View::Home && !self.dabai.home.editing;
+        let resident_enabled = self.settings.pet && !self.effective_minimal();
+        if !resident_enabled && !home_visible { self.pet.reaction = None; self.pet.waking_until = 0.0; self.pet.expressions.clear(); }
+        let available = self.pet_enabled() && !self.open && !self.drag_hot;
         let shown = available;
         self.pet_a = anim::approach(self.pet_a, if shown {1.0}else{0.0}, 9.0, self.dt);
         let visible = available && self.pet_a > 0.7 && self.progress() < 0.1;
-        self.pet.advance(self.dt, visible);
+        let side_visible = resident_enabled && self.side() && !self.open && !self.drag_hot;
+        self.pet.advance(elapsed.min(1.0), visible || side_visible || home_visible);
         let state = self.pet_state();
         let gaze = env.cursor.map(|p| [((p.x-cx)/28.0).clamp(-3.0,3.0), ((p.y-top-15.0)/40.0).clamp(-1.0,1.5)])
             .unwrap_or([(self.t as f32 * 0.35).sin()*0.8, 0.0]);

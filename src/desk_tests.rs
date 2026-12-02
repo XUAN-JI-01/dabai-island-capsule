@@ -1,12 +1,15 @@
 use super::*;
 include!("revision_tests.rs");
 include!("v3_ui_tests.rs");
+include!("home_display_tests.rs");
+include!("inbox_toolbar_tests.rs");
+include!("payroll_ui_tests.rs");
 use crate::{agent_bridge::{Agent,Delivery,Event,Stage},capsule_desk::{Desk,Target,View}};
 use std::{sync::{atomic::AtomicBool,mpsc,Arc},time::Instant};
 
 fn event(agent:Agent,session:&str,stage:Stage,activity:&str)->(Delivery,mpsc::Receiver<u8>){
     let (tx,rx)=mpsc::sync_channel(1);
-    (Delivery{event:Event{agent,session:session.into(),workspace:"大白的岛".into(),origin:Default::default(),stage,activity:activity.into(),
+    (Delivery{event:Event{agent,session:session.into(),workspace:"大白的岛".into(),origin:Default::default(),produced_at:None,stage,activity:activity.into(),
         reply:None,details:if stage==Stage::Approval{"{\n  \"command\": \"cargo check --offline\"\n}".into()}else{String::new()}},
         reply:(stage==Stage::Approval).then_some(tx),expires:Instant::now()+crate::agent_bridge::WAIT,alive:Arc::new(AtomicBool::new(true))},rx)
 }
@@ -32,8 +35,7 @@ fn capsule_desk_muted_mentions_privacy_and_long_reading(){
     d.add("飞书","测试群","[@所有人] 今晚审核",target(),false);assert!(d.pending.is_none());
     let full="[有人@我] 请核对第三项。\n".repeat(65)+"最后一行";
     d.add("飞书","测试群",&full,target(),false);let id=d.pending.take().unwrap().0;d.select_message(id);
-    assert_eq!(d.height(true),155.0);assert!(d.inbox[0].mentioned);
-    assert_eq!(d.height(false),155.0);
+    assert_eq!(d.height(),155.0);assert!(d.inbox[0].mentioned);
     d.add("飞书","测试群","私密内容",target(),false);assert!(d.inbox[0].quiet);
 }
 #[test]
@@ -88,7 +90,7 @@ fn capsule_desk_one_click_connections_show_actual_first_session(){
     assert!(h.app.desk.connection_feedback.contains("/hooks"));
     assert!(!profile.join(".codebuddy").exists()&&!profile.join(".kimi-code").exists());
     let labels=|h:&H|h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_owned()),_=>None}).collect::<Vec<_>>();
-    capture(&mut h,&mut raster,"agent-waiting.png");assert!(labels(&h).iter().any(|s|s=="等待新会话"));
+    capture(&mut h,&mut raster,"agent-waiting.png");assert!(labels(&h).iter().any(|s|s=="等待最终答复"));
     h.app.desk.receive(event(Agent::Claude,"real-hook",Stage::Running,"检查音乐界面").0,false);
     capture(&mut h,&mut raster,"agent-connected.png");h.click_text("接入工具");
     capture(&mut h,&mut raster,"agent-connections.png");
@@ -277,7 +279,7 @@ fn capsule_desk_dabai_settings_window_pages() {
     let mut raster=crate::preview_raster::Raster::new(720,620);
     for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","会话来源"]),
         (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
-        (14,crate::settings_theme::SettingsTheme::Dark,vec!["贴边隐藏","永不自动贴边","闲置时贴边","仅点击唤出"]),
+        (14,crate::settings_theme::SettingsTheme::Dark,vec!["悬停展开延迟","贴边隐藏","永不自动贴边","闲置时贴边"]),
         (6,crate::settings_theme::SettingsTheme::Dark,vec!["通知来源","提醒总开关"]),
         (20,crate::settings_theme::SettingsTheme::Dark,vec!["实时工资","月薪"]),
         (10,crate::settings_theme::SettingsTheme::Light,vec!["页面管理","功能页面","展开时显示功能图标"])]{
@@ -295,6 +297,19 @@ fn capsule_desk_dabai_settings_window_pages() {
                 }
             }
             raster.free_textures(&world.textures_delta);raster.free_textures(&child.textures_delta);
+        }
+        if tab==14 {
+            let cursor=egui::pos2(560.0,540.0);
+            let mut found=false;
+            for _ in 0..24 {
+                *events.lock().unwrap()=vec![egui::Event::PointerMoved(cursor),egui::Event::MouseWheel {
+                    unit:egui::MouseWheelUnit::Point, delta:egui::vec2(0.,-22.), modifiers:Default::default()
+                }];
+                let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+                let frame=output.lock().unwrap().take().unwrap();
+                if frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="仅点击唤出")) {found=true;break;}
+            }
+            assert!(found,"click-only wake should be reachable by scrolling the position page");
         }
     }
     h.app.settings_tab=6;

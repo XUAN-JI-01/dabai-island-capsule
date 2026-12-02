@@ -62,15 +62,20 @@ impl App {
         settings_card(ui,|ui|{
             let prefs=&mut self.settings.dabai;
             let mut sort=if prefs.first_seen_sort{2}else if prefs.status_first{0}else{1};
-            ui.label("排序");settings_segmented(ui,&mut sort,&[(0,"状态优先"),(1,"最近活动"),(2,"首次出现")],75.0);
+            ui.label("排序");settings_segmented(ui,&mut sort,&[(0,"未读优先"),(1,"最近答复"),(2,"首次出现")],75.0);
             prefs.first_seen_sort=sort==2;prefs.status_first=sort==0;
             ui.label("分组");settings_segmented(ui,&mut prefs.group_sessions,&[(0,"不分组"),(1,"按工具"),(2,"按项目")],75.0);
         });
         settings_label(ui,"弹出提醒");
         settings_card(ui,|ui|{
-            setting_row(ui,"新回复自动弹出","收到 AI 回复时展开正文卡片。内容隐身时需手动查看。",&mut self.settings.dabai.reply_popup);
-            setting_row(ui,"等待确认或回答时展开","",&mut self.settings.dabai.popup_wait);
-            setting_row(ui,"会话完成或出错时展开","",&mut self.settings.dabai.popup_done);
+            let mut on_reply=self.settings.dabai.reply_popup||self.settings.dabai.popup_done;
+            let previous=on_reply;
+            setting_row(ui,"主对话最终答复时展开","回答完毕后，在岛上展示答复正文。",&mut on_reply);
+            if previous!=on_reply {
+                self.settings.dabai.reply_popup=on_reply;
+                self.settings.dabai.popup_done=false;
+            }
+            setting_row(ui,"收到授权请求时展开","可在岛上允许或拒绝原工具的请求。",&mut self.settings.dabai.popup_wait);
             setting_row(ui,"会话提示音","",&mut self.settings.dabai.agent_sound);
         });
         settings_label(ui,"在岛上审批");
@@ -90,6 +95,14 @@ impl App {
                 setting_row(ui,"定位","蓝色",&mut p.location_light);
             });
         });
+        settings_label(ui,"悬停与拖动");
+        settings_card(ui,|ui|{
+            ui.horizontal(|ui|{
+                ui.label("悬停展开延迟");
+                ui.add(egui::Slider::new(&mut self.settings.dabai.dwell,0.1..=2.0).fixed_decimals(2).suffix(" 秒"));
+            });
+            settings_hint(ui,"鼠标停稳后展开卡片。按住胶囊并移动即可拖动。");
+        });
         settings_label(ui,"贴边隐藏");
         settings_card(ui,|ui|{
             settings_segmented(ui,&mut self.settings.dabai.auto_edge,&[(false,"永不自动贴边"),(true,"闲置时贴边")],92.0);
@@ -97,7 +110,6 @@ impl App {
                 ui.add_space(5.0);
                 ui.horizontal(|ui|{ui.label("闲置时间");ui.add(egui::Slider::new(&mut self.settings.dabai.edge_delay,5..=300).suffix(" 秒"));});
                 setting_row(ui,"仅点击唤出","开启后，经过屏幕边缘时继续保持收起",&mut self.settings.dabai.click_only);
-                if !self.settings.dabai.click_only{ui.horizontal(|ui|{ui.label("悬停唤出");ui.add(egui::Slider::new(&mut self.settings.dabai.dwell,0.1..=2.0).fixed_decimals(2).suffix(" 秒"));});}
                 ui.separator();settings_hint(ui,"以下活动期间保持显示");
                 for (label,value) in [("AI 会话进行中",&mut self.settings.dabai.keep_agent),("媒体播放中",&mut self.settings.dabai.keep_music),
                     ("专注计时中",&mut self.settings.dabai.keep_timer)]{setting_row(ui,label,"",value);}
@@ -112,14 +124,15 @@ impl App {
             let gap=6.0;
             let art_width=(cell-8.0).clamp(1.0,65.0);
             let height=(art_width*40.0/67.0+10.0).max(34.0);
+            let preview_id = ui.make_persistent_id("dabai-gallery-preview");
+            let preview = ui.data(|data| data.get_temp::<(usize, f64)>(preview_id));
+            let now = ui.input(|i| i.time);
+            let animate = crate::bar_layout::animations_enabled() && ui.style().animation_time > 0.0;
             for (row,names) in crate::dabai_face::NAMES.chunks(columns).enumerate(){
                 let (space,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());
                 for (col,name) in names.iter().enumerate(){
                     let i=row*columns+col;
                     let chosen=self.dabai.reaction.is_some_and(|(face,until)|face==i&&until>self.t);
-                    let blink=chosen&&ui.input(|s|s.time%1.8>1.62);
-                    let image=crate::dabai_face::image(i,blink,!ui.visuals().dark_mode)
-                        .fit_to_exact_size(egui::vec2(art_width,art_width*40.0/67.0));
                     let min=space.min+egui::vec2(col as f32*(cell+gap),0.0);
                     let rect=egui::Rect::from_min_size(min,egui::vec2(cell,height));
                     let response=ui.interact(rect,ui.make_persistent_id(("expression",i)),egui::Sense::click())
@@ -129,10 +142,27 @@ impl App {
                         ui.painter().rect_filled(rect,5.,visuals.weak_bg_fill);
                         if response.has_focus(){ui.painter().rect_stroke(rect,5.,ui.visuals().selection.stroke,egui::StrokeKind::Inside);}
                     }
-                    image.paint_at(ui,egui::Rect::from_center_size(rect.center(),egui::vec2(art_width,art_width*40./67.)));
+                    let art = egui::Rect::from_center_size(rect.center(), egui::vec2(art_width, art_width*40.0/67.0));
+                    if ui.is_rect_visible(art) {
+                        let blink = preview.filter(|(id, _)| *id == i && animate)
+                            .map(|(_, start)| ((now - start) / 0.18) as f32)
+                            .filter(|phase| (0.0..1.0).contains(phase));
+                        if blink.is_some() {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                        let painter = ui.painter().with_clip_rect(art.intersect(ui.clip_rect()));
+                        crate::dabai_face::preview(&painter, art, i, !ui.visuals().dark_mode,
+                            blink.map_or(0.0, |phase| (phase * std::f32::consts::PI).sin()));
+                    }
                     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,*name));
-                    if response.clicked(){self.react_face(i);}
-                    if chosen{ui.ctx().request_repaint_after(std::time::Duration::from_millis(105));}
+                    if response.clicked() {
+                        self.react_face(i);
+                        ui.data_mut(|data| data.insert_temp(preview_id, (i, now)));
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some((_, until)) = self.dabai.reaction.filter(|(face, until)| *face == i && *until > self.t) {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - self.t));
+                    }
                 }
             }
         });

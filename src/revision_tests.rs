@@ -61,7 +61,7 @@ fn capsule_desk_release_source_circles_and_privacy_grip() {
     assert!(grip.source_hits.is_empty());assert!(!h.app.open);
     let before=crate::activity_indicators::lights(grip.hit,win,crate::model::Dock::Top,true,true,true,7);
     assert_eq!(before.len(),4);
-    h.app.desk.source=None;h.app.desk.read_filter();
+    h.app.desk.source=None;h.app.desk.read_all_messages();
     assert!(h.app.desk.unread_sources().is_empty());
     assert_eq!(crate::activity_indicators::lights(grip.hit,win,crate::model::Dock::Top,true,true,false,7).len(),3);
 }
@@ -343,7 +343,7 @@ fn capsule_desk_old_page_order_recovers_one_wireless_page() {
 }
 
 #[test]
-fn capsule_desk_new_reply_opens_readable_card_and_respects_privacy() {
+fn capsule_desk_new_reply_reads_ai_content_independently_of_chat_privacy() {
     use crate::{agent_reply::ReplyText, dabai::Tab};
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
@@ -370,18 +370,16 @@ fn capsule_desk_new_reply_opens_readable_card_and_respects_privacy() {
     assert!(h.app.desk.reply_queue.is_empty());
     h.click_text("‹ 会话");h.frame(vec![]);
     assert!(h.app.desk.reply_selected.is_none());
-    h.click_text("大白的岛 · review");h.frame(vec![]);
+    h.click_text("大白的岛");h.frame(vec![]);
     assert_eq!(h.app.desk.test_jump.take(),Some((Agent::Codex,"example-review".into())));
     assert!(h.app.desk.reply_selected.is_none());
     h.click_text("1 条回复");h.frame(vec![]);
     assert!(painted(&h,"新增日程在右侧"));
     h.app.choose_tab(&Tab::Page(1));
     h.app.settings.notification_preview=false;
-    send(&mut h,"本条示例正文只在本人点击后可见。","second");
+    send(&mut h,"示例主对话的最终答复可以直接阅读。","second");
     capture(&mut h,&mut raster,"");
-    assert!(painted(&h,"收到一条 AI 回复")&&!painted(&h,"本条示例正文"));
-    h.click_text("查看本条回复");h.frame(vec![]);
-    assert!(painted(&h,"本条示例正文"));
+    assert!(painted(&h,"最终答复可以直接阅读"));
     h.app.choose_tab(&Tab::Page(1));
     h.app.settings.dabai.reply_popup=false;
     send(&mut h,"保存在会话里的第三条回复。","third");

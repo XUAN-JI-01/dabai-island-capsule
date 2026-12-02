@@ -22,8 +22,7 @@ if ($adapter.VersionInfo.FileVersion -ne $resource.FileVersion) {
 }
 $product='大白的岛-灵动胶囊'
 $payload=Join-Path $root "dist/$product"
-$files=@("$product.exe",'daozai-codex-adapter.exe','使用说明.md','会话与消息.md','CHANGELOG.md','LICENSE','PRIVACY.md','THIRD_PARTY_NOTICES.txt',
-    'assets/dabai.ico','assets/dabai-mark.png','assets/desk-lucide/LICENSE','assets/device-icons/LICENSE.txt','integrations/doubao/README.md','integrations/doubao/island_events.py')
+$files = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $root 'installer/payload.txt')
 foreach ($file in $files) {
     $source=switch($file) {
         "$product.exe" {Join-Path $CompiledDirectory 'daozai.exe'}

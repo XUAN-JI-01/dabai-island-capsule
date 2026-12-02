@@ -72,6 +72,19 @@ pub(crate) fn glyph(ui:&mut egui::Ui,source:Option<Source>,name:&str,size:f32){
     resp.on_hover_text(name);
 }
 
+pub(crate) fn text_filter(ui: &mut egui::Ui, name: &str, selected: bool) -> bool {
+    use crate::theme::{self, W};
+    let font = theme::font(10.5, W::Semibold);
+    let width = ui.fonts(|f| f.layout_no_wrap(name.to_owned(), font.clone(), theme::WHITE).size().x);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width + 12.0, 25.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name));
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 7.0, Color32::from_white_alpha(if selected { 29 } else { 15 }));
+    }
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, name, font, if selected { theme::WHITE } else { theme::GRAY });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 pub(crate) fn filter_button(ui:&mut egui::Ui,source:Source,unread:usize,selected:bool)->bool{
     use crate::theme::{self,W};
     let name=source.label();

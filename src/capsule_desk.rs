@@ -1,5 +1,5 @@
 use crate::{agent_bridge::{Agent,Delivery,Event,Stage},messenger::Unread};
-use std::{collections::{HashSet,VecDeque},sync::{atomic::Ordering,mpsc},time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet,VecDeque},sync::{atomic::Ordering,mpsc},time::{Duration,Instant}};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub(crate) enum View { #[default] Agent, Messages, Home, Controls, Original }
@@ -31,13 +31,12 @@ pub(crate) struct SourceBadge {
 pub(crate) struct Session {pub event:Event, pub seen:Instant, pub first:Instant, pub at:i64}
 pub(crate) struct AgentReply {
     pub id:u64,pub agent:Agent,pub session:String,pub workspace:String,pub at:i64,
-    pub text:String,pub summary:String,pub asks:bool,turn:String,
+    pub text:String,pub summary:String,pub asks:bool,turn:String,message_id:bool,alternate_id:String,
 }
 pub(crate) struct Approval {pub id:u64,pub delivery:Delivery}
 #[derive(Default)]
 pub(crate) struct Desk {
     pub replies:VecDeque<AgentReply>,pub reply_queue:VecDeque<u64>,pub reply_selected:Option<u64>,
-    pub reveal_reply:bool,
     pub view:View, pub inbox:VecDeque<Message>, pub sessions:VecDeque<Session>, pub approvals:Vec<Approval>,
     pub selected:Option<u64>, pub source:Option<String>, pub approval:Option<u64>,
     pub composer: Option<crate::island_reply::Composer>,
@@ -164,12 +163,43 @@ impl Desk {
         self.message_focus=None;
         self.pending=None;
     }
-    pub fn read_filter(&mut self){
-        for m in &mut self.inbox{
-            if self.source.as_ref().is_none_or(|name|name==&m.source){m.unread=false;}
+    pub fn read_all_messages(&mut self) {
+        for message in &mut self.inbox { message.unread = false; }
+        self.pending = None;
+        self.message_focus = None;
+    }
+    pub(crate) fn read_agent_thread(&mut self, agent: Agent, id: &str) {
+        if let Some(at) = self.replies.iter().filter(|r| r.agent == agent && r.session == id).map(|r| r.at).max() {
+            self.dismissed.read_thread(agent, id, at);
         }
-        if self.pending.is_some_and(|(id,_)|self.inbox.iter().any(|m|m.id==id&&!m.unread)){self.pending=None;}
-        if self.message_focus.is_some_and(|id|self.inbox.iter().any(|m|m.id==id&&!m.unread)){self.message_focus=None;}
+        self.reply_queue.retain(|queued| !self.replies.iter().any(|r| r.id == *queued && r.agent == agent && r.session == id));
+    }
+    pub(crate) fn answered_sessions(&self) -> impl Iterator<Item = (&Session, &AgentReply, usize)> {
+        let mut answers = HashMap::new();
+        for reply in &self.replies {
+            let (latest, count) = answers.entry((reply.agent.key(), reply.session.as_str())).or_insert((reply, 0));
+            if reply.at > latest.at { *latest = reply; }
+            *count += 1;
+        }
+        self.sessions.iter().filter_map(move |session| {
+            let (latest, count) = answers.get(&(session.event.agent.key(),session.event.session.as_str()))?;
+            Some((session, *latest, *count))
+        })
+    }
+    pub(crate) fn read_all_agents(&mut self, clear: bool) {
+        // A global watermark also covers older results delivered by a rescan after this click.
+        let through = self.replies.iter().map(|r| r.at).max().unwrap_or_default()
+            .max(chrono::Utc::now().timestamp_millis());
+        self.dismissed.read_all(through, clear);
+        self.reply_queue.clear();
+        if self.approvals.is_empty() { self.activity_alert = None; }
+        if clear {
+            self.sessions.retain(|s| self.approvals.iter().any(|a| {
+                a.delivery.event.agent == s.event.agent && a.delivery.event.session == s.event.session
+            }));
+            self.replies.clear();
+            self.reply_selected = None;
+        }
     }
     fn note_activity(&mut self,stage:Stage){
         let priority=|s|match s {Stage::Approval=>4,Stage::Waiting=>3,Stage::Failed|Stage::Complete=>2,Stage::Running=>1,_=>0};
@@ -179,28 +209,36 @@ impl Desk {
         let Some(reply)=event.reply.take() else{return};
         if self.dismissed.thread(event.agent,&event.session,at)||self.dismissed.message(event.agent,&event.session,&reply.turn,&reply.text,at){return;}
         let duplicate=self.replies.iter_mut().find(|r|r.agent==event.agent && r.session==event.session && r.text==reply.text &&
-            (r.at==at || !r.turn.is_empty() && r.turn==reply.turn ||
-             (r.turn.is_empty()||reply.turn.is_empty()) && r.at.abs_diff(at)<=15_000));
+            (!reply.turn.is_empty() && (r.turn==reply.turn || r.alternate_id==reply.turn) ||
+             (r.turn.is_empty()||reply.turn.is_empty()) && r.at.abs_diff(at)<=15_000 ||
+             r.message_id!=reply.message_id && r.alternate_id.is_empty() && r.at.abs_diff(at)<=30_000));
         if let Some(previous)=duplicate{
-            if previous.turn.is_empty(){previous.turn=reply.turn;}
+            if previous.turn.is_empty(){previous.turn=reply.turn;previous.message_id=reply.message_id;}
+            else if previous.turn!=reply.turn && previous.message_id!=reply.message_id && previous.alternate_id.is_empty(){
+                previous.alternate_id=reply.turn;
+            }
             if previous.workspace.is_empty(){previous.workspace=event.workspace.clone();}
             return;
         }
         let id=self.next();
         let item=AgentReply{id,agent:event.agent,session:event.session.clone(),workspace:event.workspace.clone(),at,
-            summary:reply.preview(),asks:reply.asks_user(),text:reply.text,turn:reply.turn};
+            summary:reply.preview(),asks:reply.asks_user(),text:reply.text,turn:reply.turn,message_id:reply.message_id,alternate_id:String::new()};
         let position=self.replies.partition_point(|r|r.at>at);
         self.replies.insert(position,item);
-        if notify{self.reply_queue.retain(|old|!self.replies.iter().any(|r|r.id==*old && r.agent==event.agent && r.session==event.session));self.reply_queue.push_back(id);}
+        if notify && self.dismissed.unread(event.agent,&event.session,at) {
+            self.reply_queue.retain(|old|!self.replies.iter().any(|r|r.id==*old && r.agent==event.agent && r.session==event.session));
+            self.reply_queue.push_back(id);
+            self.note_activity(Stage::Complete);
+        }
         while self.replies.len()>96 {
             let old=self.replies.pop_back().unwrap().id;
             self.reply_queue.retain(|&queued|queued!=old);
-            if self.reply_selected==Some(old){self.reply_selected=None;self.reveal_reply=false;}
+            if self.reply_selected==Some(old){self.reply_selected=None;}
         }
     }
     pub(crate) fn select_reply(&mut self,id:u64){
         self.view=View::Agent;self.setup=false;self.overflow=false;
-        self.reply_selected=Some(id);self.reveal_reply=false;
+        self.reply_selected=Some(id);
         self.reply_queue.retain(|&other|other!=id);
     }
     fn enrich_session(&mut self,event:&mut Event){
@@ -224,6 +262,7 @@ impl Desk {
         let Some(i)=self.replies.iter().position(|r|r.id==id)else{return};
         let r=self.replies.remove(i).unwrap();
         self.dismissed.hide(r.agent,&r.session,Some((&r.turn,&r.text,r.at)));
+        if !r.alternate_id.is_empty(){self.dismissed.hide(r.agent,&r.session,Some((&r.alternate_id,&r.text,r.at)));}
         self.reply_queue.retain(|item|*item!=id);
         if self.reply_selected==Some(id){self.reply_selected=self.replies.iter().find(|n|n.agent==r.agent&&n.session==r.session).map(|n|n.id);}
     }
@@ -266,18 +305,27 @@ impl Desk {
     }
     pub fn receive(&mut self,mut d:Delivery,locked:bool) {
         let now=chrono::Utc::now().timestamp_millis();
+        let at=d.event.produced_at.unwrap_or(now).clamp(0,now);
         self.enrich_session(&mut d.event);
-        self.remember_reply(&mut d.event,now,!locked);
+        let approval=d.event.stage==Stage::Approval && d.reply.is_some();
+        if !approval && self.dismissed.thread(d.event.agent,&d.event.session,at){return;}
+        if d.event.stage==Stage::Complete {
+            let latest=self.replies.iter().find(|r|r.agent==d.event.agent && r.session==d.event.session);
+            let notify=!locked && now.saturating_sub(at)<120_000 && latest.is_none_or(|r|r.at<=at);
+            self.remember_reply(&mut d.event,at,notify);
+        }
+        else {d.event.reply=None;}
         let event=d.event.clone();let id=self.next();
         if !self.hook_sources.contains(&event.agent){self.hook_sources.push(event.agent);}
         let previous=self.sessions.iter().find(|s|s.event.agent==event.agent&&s.event.session==event.session);
+        if !approval && previous.is_some_and(|s|s.at>at){return;}
         let first=previous.map(|s|s.first).unwrap_or_else(Instant::now);
-        if !locked && previous.is_none_or(|s|s.event.stage!=event.stage){self.note_activity(event.stage);}
+        if !locked && approval {self.note_activity(Stage::Approval);}
         self.sessions.retain(|s|!(s.event.agent==event.agent&&s.event.session==event.session));
         if matches!(event.stage,Stage::Closed|Stage::Failed|Stage::Complete){
             self.approvals.retain(|r|r.delivery.event.agent!=event.agent||r.delivery.event.session!=event.session);
         }
-        self.sessions.push_front(Session{event,seen:Instant::now(),first,at:chrono::Utc::now().timestamp_millis()}); self.sessions.truncate(128);
+        self.sessions.push_front(Session{event,seen:Instant::now(),first,at}); self.sessions.truncate(128);
         if d.reply.is_some()&&!locked {
             if self.view==View::Agent {self.setup=false;}
             self.approvals.push(Approval{id,delivery:d});
@@ -305,7 +353,6 @@ impl Desk {
                 let elapsed=chrono::Utc::now().timestamp_millis().saturating_sub(sample.at).clamp(0,86_400_000) as u64;
                 let seen=now.checked_sub(Duration::from_millis(elapsed)).unwrap_or(now);
                 let previous=prior.and_then(|i|self.sessions.remove(i));
-                if sample.notify&&previous.as_ref().is_none_or(|s|s.event.stage!=e.stage){self.note_activity(e.stage);}
                 let first=previous.map_or(seen,|s|s.first.min(seen));
                 self.sessions.push_front(Session{event:e,seen,first,at:sample.at});
             }
@@ -347,15 +394,19 @@ impl Desk {
         }
         self.approval=self.approvals.first().map(|a|a.id);
     }
-    pub fn height(&self,preview:bool)->f32 {
+    pub fn height(&self)->f32 {
         match self.view {
             View::Agent if self.setup=>312.0,
             View::Agent if self.composer.is_some()=>228.0,
             View::Agent if !self.approvals.is_empty()=>278.0,
             View::Agent if self.reply_selected.is_some()=>self.replies.iter().find(|r|Some(r.id)==self.reply_selected)
-                .map_or(176.0,|r|if preview||self.reveal_reply{(142.0+17.0*r.text.lines().map(|l|l.chars().count().max(1).div_ceil(28).min(16)).take(18).sum::<usize>() as f32).clamp(174.0,330.0)}else{165.0}),
-            View::Agent if self.sessions.is_empty()=>196.0,
-            View::Agent=> (119.0+59.0*self.sessions.len() as f32+if self.jump_feedback.is_empty(){0.0}else{30.0}).clamp(180.0,330.0),
+                .map_or(176.0,|r|(142.0+17.0*r.text.lines().map(|l|l.chars().count().max(1).div_ceil(28).min(16)).take(18).sum::<usize>() as f32).clamp(174.0,330.0)),
+            View::Agent => {
+                let count = self.answered_sessions().count();
+                if count == 0 { 196.0 } else {
+                    (119.0 + 59.0 * count as f32 + if self.jump_feedback.is_empty() {0.0} else {30.0}).clamp(180.0,330.0)
+                }
+            },
             View::Messages=>if self.selected.is_some(){155.0}else{(90.0+48.0*self.inbox.len().max(1) as f32).clamp(145.0,322.0)},
             View::Home=>224.0,View::Controls=>248.0,View::Original=>0.0,
         }

@@ -27,6 +27,74 @@ fn capsule_desk_v3_face_opens_home_and_launches_the_selected_app() {
 }
 
 #[test]
+fn capsule_desk_v301_home_face_on_glass_and_gestures() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.preview_textures = Some(Default::default());
+    h.app.settings.skin = crate::model::Skin::GlassDark;
+    h.app.settings.island_shape = crate::model::IslandShape::Pill;
+    h.app.settings.dabai.auto_edge = false;
+    h.app.show_page(1);
+    h.app.choose_tab(&crate::dabai::Tab::Home);
+    h.app.forced_open_until = 25.0;
+    for _ in 0..75 { h.frame(Vec::new()); }
+    let hit = h.ctx.read_response(egui::Id::new(("card-drag", true, "home-dabai"))).unwrap().rect;
+    let mut painted = Rect::NOTHING;
+    for item in &h.shapes {
+        let bounds = item.shape.visual_bounding_rect();
+        if !bounds.is_positive() || !hit.contains_rect(bounds) { continue; }
+        assert!(!matches!(&item.shape, egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default()),
+            "the portrait must scale as geometry");
+        assert!(!matches!(&item.shape, egui::Shape::Rect(r) if r.rect.width() > 90.0 && r.rect.height() > 42.0),
+            "the portrait must sit directly on the glass");
+        painted = painted.union(bounds);
+    }
+    assert!(painted.width() > 100.0 && (painted.center().x - hit.center().x).abs() < 12.0,
+        "the eyes should be large and centered, got {painted:?} within {hit:?}");
+    let mut raster = crate::preview_raster::Raster::new(WIN_W as usize, WIN_H as usize);
+    let save = |h: &mut H, raster: &mut crate::preview_raster::Raster, name: &str| {
+        let Some(dir) = std::env::var_os("CAPSULE_DESK_SHOTS") else { return };
+        raster.update_textures(&std::mem::take(h.preview_textures.as_mut().unwrap()));
+        raster.buf.fill([0.0; 4]);
+        raster.draw(&h.ctx.tessellate(h.shapes.clone(), 1.0), 1.0);
+        let image = image::RgbaImage::from_raw(WIN_W as u32, WIN_H as u32, transparent_rgba(raster)).unwrap();
+        let left = ((WIN_W - crate::app::PW) / 2.0 - 9.0) as u32;
+        let shot = image::imageops::crop_imm(&image, left, 0, crate::app::PW as u32 + 18,
+            h.app.expanded_height() as u32 + 12).to_image();
+        shot.save(std::path::Path::new(&dir).join(name)).unwrap();
+    };
+    save(&mut h, &mut raster, "v301-home-idle.png");
+    let point = hit.center() + egui::vec2(34.0, -5.0);
+    h.hover(point, 0.35);
+    let greeting = h.app.dabai.home.greeting_face().expect("approach the portrait");
+    h.hover(point, 1.5);
+    assert_eq!(h.app.dabai.home.greeting_face(), Some(greeting));
+    h.hover(egui::pos2(hit.left() - 12.0, point.y), 0.25);
+    assert_eq!(h.app.dabai.home.greeting_face(), None);
+    h.hover(point, 0.35);
+    h.click(point);
+    assert_eq!(h.app.face_index(), 3, "one tap winks");
+    h.hover(point, 0.5);
+    save(&mut h, &mut raster, "v301-home-tap.png");
+    // A new double tap after the earlier single still pairs its two releases.
+    h.click(point);
+    h.click(point);
+    assert_eq!(h.app.face_index(), 20, "a double tap hugs the heart");
+    h.hover(point, 0.5);
+    save(&mut h, &mut raster, "v301-home-heart.png");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: point, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+    };
+    h.frame(vec![button(true)]);
+    h.hover(point, 0.55);
+    save(&mut h, &mut raster, "v301-home-press.png");
+    h.frame(vec![button(false)]);
+    assert!(h.app.open && !h.app.dragging_position());
+    h.app.choose_tab(&crate::dabai::Tab::Controls);
+    assert!(h.app.dabai.home.greeting_face().is_none());
+}
+
+#[test]
 fn capsule_desk_v3_jimeng_collapses_to_a_stable_device_pixel() {
     let _lock=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for scale in [1.0,1.25,1.5,2.0] {
@@ -96,11 +164,17 @@ fn capsule_desk_v3_expression_gallery_reflows_its_actual_artwork() {
         },|ctx|{egui::CentralPanel::default().show(ctx,|ui|h.app.expression_gallery(ui));});
         let _=draw(&mut h);
         let output=draw(&mut h);
-        let art:Vec<_>=output.shapes.iter().filter_map(|s|match &s.shape{
-            egui::Shape::Mesh(m) if m.texture_id!=egui::TextureId::Managed(0)=>Some(m.calc_bounds()),
-            egui::Shape::Rect(r) if r.brush.is_some()=>Some(r.rect),
-            _=>None
-        }).filter(|r|r.width()>30.&&(r.aspect_ratio()-67./40.).abs()<0.10).collect();
+        let mut art = Vec::new();
+        for item in &output.shapes {
+            let tile = item.clip_rect;
+            if !(30.0..=65.1).contains(&tile.width()) || (tile.aspect_ratio()-67./40.).abs() >= 0.10
+                || !tile.intersects(item.shape.visual_bounding_rect()) {
+                continue;
+            }
+            assert!(!matches!(&item.shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()));
+            assert!(!matches!(&item.shape, egui::Shape::Rect(rect) if rect.brush.is_some()));
+            if !art.contains(&tile) { art.push(tile); }
+        }
         assert_eq!(art.len(),30,"faces at width {width}");
         let row:Vec<_>=art.iter().filter(|r|(r.center().y-art[0].center().y).abs()<2.).collect();
         assert!((width-row.last().unwrap().right()-row[0].left()).abs()<6.,"unequal outside margins at {width}");

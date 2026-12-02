@@ -119,21 +119,14 @@ pub(crate) fn reply_item(ui:&mut egui::Ui,r:&AgentReply)->bool{
     delete
 }
 
-pub(crate) fn row(ui:&mut egui::Ui,session:&Session,latest:Option<&AgentReply>,count:usize,preview:bool)->Option<Action>{
+pub(crate) fn row(ui:&mut egui::Ui,session:&Session,latest:&AgentReply,count:usize,unread:bool)->Option<Action>{
     let e=&session.event;
-    let clock=time(session.at);
-    let status=e.stage.label();
+    let clock=time(latest.at);
     let source=e.agent.name();
-    let fallback;
-    let title=if !preview{"AI 会话"}else if !e.origin.title.is_empty(){&e.origin.title}
-        else {
-            let workspace=if e.workspace.is_empty(){"未命名会话"}else{&e.workspace};
-            let end=e.session.char_indices().rev().nth(5).map_or(0,|(i,_)|i);
-            fallback=format!("{workspace} · {}",&e.session[end..]);
-            &fallback
-        };
-    let snippet=if !preview{if latest.is_some(){"收到一条 AI 回复"}else{status}}
-        else{latest.map_or_else(||if e.activity.is_empty(){status}else{e.activity.as_str()},|r|r.summary.as_str())};
+    let unnamed=format!("{source} 对话");
+    let title=[e.origin.title.as_str(),e.workspace.as_str()].into_iter()
+        .map(str::trim).find(|value|!value.is_empty()).unwrap_or(&unnamed);
+    let snippet=latest.summary.as_str();
     let (area,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),50.),Sense::hover());
     let main_id=ui.id().with((e.agent.key(),e.session.as_str(),"open"));
     let (area,deleted,swiped)=swipe(ui,area,main_id);
@@ -153,35 +146,30 @@ pub(crate) fn row(ui:&mut egui::Ui,session:&Session,latest:Option<&AgentReply>,c
     ui.painter().text(reply_box.center(),egui::Align2::CENTER_CENTER,"回复",theme::font(11.,W::Semibold),super::ACCENT);
     if reply.clicked()&&!swiped{return Some(Action::Reply);}
     main.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,format!("在 {source} 打开{title}")));
-    let history_btn=latest.map(|r|{
-        let response=ui.interact(history,main_id.with("replies"),Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("在岛内查看回复历史");
-        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,format!("{count} 条回复")));
-        (response,r.id)
-    });
-    let over_history=history_btn.as_ref().is_some_and(|(r,_)|r.hovered());
-    if main.hovered()&&!over_history || main.has_focus(){ui.painter().rect_filled(area,7.,Color32::from_white_alpha(13));}
+    let history_btn=ui.interact(history,main_id.with("replies"),Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("在岛内查看最终答复");
+    history_btn.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,format!("{count} 条回复")));
+    if main.hovered()&&!history_btn.hovered() || main.has_focus(){ui.painter().rect_filled(area,7.,Color32::from_white_alpha(13));}
     source_badge(ui,egui::pos2(area.left()+15.,area.center().y),e.agent,27.);
+    if unread { ui.painter().circle_filled(egui::pos2(area.left()+25.,area.center().y-9.),2.8,super::ACCENT); }
     let x=area.left()+36.;
     let t=area.top();
     let bounds=|left,right,top,bottom|Rect::from_min_max(egui::pos2(left,t+top),egui::pos2(right,t+bottom));
     let right=area.right()-4.;
-    let status_text=format!("{status} · {clock}");
+    let status_text=format!("已回复 · {clock}");
     let status_width=ui.fonts(|f|f.layout_no_wrap(status_text.clone(),theme::font(10.,W::Regular),theme::GRAY).size().x);
     let sx=right-status_width;
     label(ui,bounds(x,sx-15.,3.,25.),title,13.,W::Semibold,theme::WHITE);
-    ui.painter().circle_filled(egui::pos2(sx-6.,t+14.),2.4,super::stage_color(e.stage));
+    ui.painter().circle_filled(egui::pos2(sx-6.,t+14.),2.4,theme::GRAY);
     label(ui,bounds(sx,right+1.,4.,24.),&status_text,10.,W::Regular,theme::GRAY);
     let source_width=ui.fonts(|f|f.layout_no_wrap(source.to_owned(),theme::font(11.,W::Semibold),theme::WHITE).size().x);
     label(ui,bounds(x,x+source_width+1.,23.,45.),source,11.,W::Semibold,theme::WHITE);
-    let end=if latest.is_some(){history.left()-5.}else{reply_box.left()-5.};
+    let end=history.left()-5.;
     label(ui,bounds(x+source_width+5.,end,23.,45.),snippet,11.,W::Regular,theme::GRAY);
     ui.painter().hline(x..=right,area.bottom()-0.5,egui::Stroke::new(0.55,Color32::from_white_alpha(23)));
-    if let Some((button,id))=history_btn{
-        let rect=history.shrink2(egui::vec2(1.,3.));
-        if button.hovered()||button.has_focus(){ui.painter().rect_filled(rect,5.,Color32::from_white_alpha(23));}
-        ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,format!("{count} 条回复"),theme::font(10.5,W::Regular),super::ACCENT);
-        if button.clicked()&&!swiped{return Some(Action::History(id));}
-    }
+    let rect=history.shrink2(egui::vec2(1.,3.));
+    if history_btn.hovered()||history_btn.has_focus(){ui.painter().rect_filled(rect,5.,Color32::from_white_alpha(23));}
+    ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,format!("{count} 条回复"),theme::font(10.5,W::Regular),super::ACCENT);
+    if history_btn.clicked()&&!swiped{return Some(Action::History(latest.id));}
     if !swiped && main.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("在 {source} 打开这条会话")).clicked(){Some(Action::Open)}else{None}
 }

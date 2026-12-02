@@ -1735,7 +1735,7 @@ fn run() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    daozai::model::prepare_capsule_profile();
+    daozai::model::prepare_capsule_profile().map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
     diagnostics::startup("初始化图形窗口");
     let viewport = egui::ViewportBuilder::default()
         .with_title("大白的岛-灵动胶囊").with_icon(daozai::theme::app_icon())

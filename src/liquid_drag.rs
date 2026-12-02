@@ -118,7 +118,8 @@ impl Pull {
     }
 
     pub(crate) fn strand(&self, dock: Dock, body: Rect, gap: f32, anchored_shear: f32) -> Option<Strand> {
-        if self.broken || gap < 0.6 || gap > REACH + crate::app::PILL_GAP + 1.0 {
+        let displacement = self.normal.hypot(self.shear * 0.75);
+        if self.broken || displacement < 0.5 || gap < 0.6 || gap > REACH + crate::app::PILL_GAP + 1.0 {
             return None;
         }
         let face = match dock {
@@ -137,8 +138,8 @@ impl Pull {
         if length < 14.0 {
             return None;
         }
-        let tension = (self.normal.hypot(self.shear * 0.75) / REACH).min(1.0);
-        let shoulder = (length * 0.10).clamp(6.0, 19.0);
+        let tension = (displacement / REACH).min(1.0);
+        let shoulder = (length * 0.10).clamp(6.0, 19.0) * (displacement / 5.0).min(1.0);
         let waist = shoulder * (0.48 * (1.0 - tension) + 0.045);
         let root = face - axis * gap + along * anchored_shear;
         let mut rows = [(Pos2::ZERO, Pos2::ZERO); 13];
@@ -165,6 +166,7 @@ mod tests {
         let body = Rect::from_min_size(pos2(100., 100.), vec2(90., 68.));
         for dock in Dock::ALL {
             let mut pull = Pull::default();
+            assert!(pull.strand(dock, body, crate::app::PILL_GAP, 0.).is_none());
             pull.follow(38., 0., -11., false);
             let neck = pull.strand(dock, body, 44., -11.).unwrap();
             assert!(
@@ -182,8 +184,10 @@ mod tests {
             pull.follow(4., 0., 0., false);
             assert!(pull.strand(dock, body, 10., 0.).is_none());
             pull.release(true);
-            pull.advance(0.20);
-            assert!(pull.strand(dock, body, 6.1, 0.).is_some());
+            pull.advance(0.04);
+            assert!(pull.strand(dock, body, 8.3, 0.).is_some());
+            pull.advance(0.16);
+            assert!(pull.strand(dock, body, 6.1, 0.).is_none());
             pull.advance(0.05);
             assert!(!pull.settling());
             assert_eq!(pull.local_offset(dock), Vec2::ZERO);

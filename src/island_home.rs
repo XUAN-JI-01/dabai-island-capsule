@@ -2,6 +2,9 @@ use crate::{app::{App, Cmd}, paint::{Card,H}, theme::{self,W}};
 use eframe::egui::{self,Color32};
 use serde::{Deserialize,Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::dabai_gestures as gestures;
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub(crate) struct Shortcut { pub label:String, pub target:PathBuf }
@@ -19,39 +22,68 @@ pub(crate) struct State{
     selected:Option<usize>,
     draft:String,
     feedback:String,
-    near:bool,
-    arrivals:u64,
+    greeting: gestures::Greeting,
+    portrait: Option<gestures::Portrait>,
 }
 
-impl App{
-    /// React once on entry. A stationary pointer should never reshuffle expressions.
-    pub(crate) fn face_proximity(&mut self,near:bool){
-        if near&&!self.dabai.home.near && self.t>=self.dabai.pet_gesture_until {
-            let n=self.dabai.home.arrivals.wrapping_add(1);
-            self.dabai.home.arrivals=n;
-            let gentle=[1,2,3,9,10,15,16,19];
-            let seed=(self.t*1000.0) as u64 ^ n.wrapping_mul(0x9e3779b9);
-            let i=(crate::anim::hash01(seed)*gentle.len() as f32) as usize;
-            self.react_face(gentle[i.min(gentle.len()-1)]);
-        }
-        self.dabai.home.near=near;
+impl State {
+    pub(crate) fn greeting_face(&self) -> Option<usize> {
+        self.greeting.face()
     }
+
+    pub(crate) fn leave_face(&mut self, now: f64) {
+        self.greeting.enter_or_leave(false, now);
+        self.portrait = None;
+    }
+}
+
+impl App {
+    pub(crate) fn face_proximity(&mut self, near: bool) {
+        let can_greet = self.t >= self.dabai.pet_gesture_until && !self.tracking_position_pointer();
+        self.dabai.home.greeting.enter_or_leave(near && can_greet, self.t);
+    }
+
+    fn home_portrait(&mut self, c: &Card, mid: f32) {
+        let rect = c.rect(mid - 110.0, 37.0, 220.0, 104.0);
+        let face_button = c.hit_drag(mid - 110.0, 37.0, 220.0, 104.0, "home-dabai")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        face_button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, c.live, "与大白互动"));
+        let live = c.live && self.open;
+        let held = live && face_button.is_pointer_button_down_on();
+        if live {
+            self.face_proximity(face_button.hovered() || held);
+            if face_button.clicked() {
+                self.touch_dabai(gestures::paired_tap(c.ui.ctx(), face_button.id));
+            }
+        }
+        let pointer = c.ui.ctx().input(|i| i.pointer.hover_pos())
+            .filter(|p| live && c.painter.clip_rect().contains(*p));
+        let look = pointer.map_or(egui::Vec2::ZERO, |p| {
+            let delta = (p - rect.center()) / c.s;
+            egui::vec2((delta.x / 100.0).clamp(-1.0, 1.0), (delta.y / 60.0).clamp(-1.0, 1.0))
+        });
+        let animate = live && crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.0;
+        let sustained_press = held && (!animate || c.ui.input(|i| {
+            i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14)
+        }));
+        let face = if sustained_press { 17 } else { self.face_index() };
+        let pose = self.dabai.home.portrait.get_or_insert_with(Default::default)
+            .sample(self.t, face, look, held, animate);
+        let dark_ink = self.island_palette().is_some_and(|palette| palette.ink[0] < 128);
+        crate::dabai_face::in_rect(c, rect, pose.from, pose.face, pose.mix, self.t, dark_ink, pose.gaze, pose.press);
+        if pose.moving {
+            c.ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
     pub(crate) fn draw_home(&mut self,c:&Card,cmds:&mut Vec<Cmd>){
-        if self.dabai.home.editing {self.edit_shortcuts(c);return;}
+        if self.dabai.home.editing {
+            self.dabai.home.leave_face(self.t);
+            self.edit_shortcuts(c);
+            return;
+        }
         let mid=209.5;
-        let eyes=c.hit_drag(mid-60.,44.,120.,91.,"home-dabai").on_hover_cursor(egui::CursorIcon::PointingHand);
-        eyes.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,c.live,"与大白互动"));
-        self.face_proximity(eyes.hovered()||eyes.is_pointer_button_down_on());
-        if eyes.clicked(){self.touch_dabai(eyes.double_clicked());}
-        let (_,press)=c.hover_t(&eyes);
-        let face=self.face_index();
-        let dark=self.island_palette().is_some_and(|p|p.ink[0]<128);
-        let lift=if crate::bar_layout::animations_enabled(){press}else{0.};
-        let bed=c.scaled(mid,89.,1.-0.045*lift);
-        bed.fill(mid-54.,63.,108.,54.,26.,Color32::from_black_alpha(if dark{27}else{86}));
-        bed.stroke(mid-54.,63.,108.,54.,26.,0.8,Color32::from_white_alpha(33));
-        let canvas=bed.shifted(mid,89.).scaled(0.,0.,2.20).shifted(0.,-15.5);
-        crate::dabai_face::interactive(&canvas,0.,face,self.t,dark,press);
+        self.home_portrait(c, mid);
         c.seg((44.,144.),(375.,144.),0.75,Color32::from_white_alpha(24));
         let count=self.settings.dabai.home_apps.len();
         if count==0{

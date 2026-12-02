@@ -237,9 +237,13 @@ pub(crate) fn dispatch(
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct Dismissed {
     threads: BTreeMap<String, i64>,
     messages: BTreeMap<String, i64>,
+    read_threads: BTreeMap<String, i64>,
+    read_through: i64,
+    cleared_through: i64,
 }
 fn fingerprint(agent: Agent, id: &str, turn: &str, text: &str) -> String {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
@@ -264,7 +268,7 @@ impl Dismissed {
             .unwrap_or_default()
     }
     pub fn thread(&self, agent: Agent, id: &str, at: i64) -> bool {
-        self.threads
+        at <= self.cleared_through || self.threads
             .get(&fingerprint(agent, id, "", ""))
             .is_some_and(|&cutoff| at <= cutoff)
     }
@@ -300,6 +304,28 @@ impl Dismissed {
                 table.remove(&old);
             }
         }
+        self.save();
+    }
+    pub fn unread(&self, agent: Agent, id: &str, at: i64) -> bool {
+        at > self.read_through && (self.read_threads.is_empty() || self.read_threads.get(&fingerprint(agent, id, "", "")).is_none_or(|time| at > *time))
+    }
+    pub fn read_thread(&mut self, agent: Agent, id: &str, at: i64) {
+        if !self.unread(agent, id, at) { return; }
+        self.read_threads.insert(fingerprint(agent, id, "", ""), at);
+        if self.read_threads.len() > 2048 {
+            if let Some(key) = self.read_threads.iter().min_by_key(|(_, time)| **time).map(|(key, _)| key.clone()) {
+                self.read_threads.remove(&key);
+            }
+        }
+        self.save();
+    }
+    pub fn read_all(&mut self, at: i64, clear: bool) {
+        self.read_through = self.read_through.max(at);
+        self.read_threads.retain(|_, time| *time > self.read_through);
+        if clear { self.cleared_through = self.cleared_through.max(at); }
+        self.save();
+    }
+    fn save(&self) {
         if !cfg!(test) {
             if let Ok(bytes) = serde_json::to_vec(&self) {
                 let _ = crate::model::atomic_write(

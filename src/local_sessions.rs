@@ -104,6 +104,7 @@ fn event(agent: Agent, id: &str, cwd: &str, stage: Stage) -> Event {
         session: id.into(),
         workspace: workspace(cwd),
         origin: crate::agent_conversation::Origin::new(cwd,""),
+        produced_at:None,
         stage,
         activity: stage.label().into(),
         details: String::new(),
@@ -167,14 +168,108 @@ fn rollout_stage(line: &[u8]) -> Option<(i64, Stage)> {
     ))
 }
 
+/// Thread source and spawn relationships exist independently of the transcript. Account
+/// for old indexes that lack one or both fields, and keep filtered IDs out of disk fallback.
+fn codex_hidden(db: &Path, only: Option<&str>) -> std::collections::HashSet<String> {
+    let fields = metadata::<1>(db, c"SELECT name FROM pragma_table_info('threads')").unwrap_or_default();
+    let has = |s:&str| fields.iter().any(|f| f[0] == s);
+    if !has("id") { return Default::default(); }
+    let get = |key:&str| if has(key) { format!("coalesce({key},'')") } else { "''".into() };
+    let relation = metadata::<1>(db,c"SELECT name FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'")
+        .is_some_and(|r| !r.is_empty());
+    let related = if relation { "EXISTS(SELECT 1 FROM thread_spawn_edges e WHERE e.child_thread_id=threads.id)" } else { "0" };
+    let filter = match only {
+        Some(id) => format!("id='{}'", id.replace('\'', "''")),
+        None => "updated_at >= strftime('%s','now')-86400".to_owned(),
+    };
+    let sql = format!("SELECT id,{},{},{},{},{},{},{} FROM threads WHERE {filter}",
+        get("source"),get("thread_source"),get("agent_nickname"),get("agent_role"),
+        get("parent_thread_id"),get("archived"),related);
+    let rows= CString::new(sql).ok().and_then(|sql|metadata::<8>(db,&sql)).unwrap_or_default();
+    rows.into_iter().filter_map(|[id,source,thread,nick,role,parent,archived,spawn]| {
+        let source=serde_json::Value::String(source);
+        (crate::agent_visibility::internal_source(&source) || crate::agent_visibility::internal_thread_source(&thread)
+            || !nick.is_empty() || !role.is_empty() || !parent.is_empty() || archived=="1" || spawn=="1")
+            .then_some(id)
+    }).collect()
+}
+
+fn workbuddy_hidden(db:&Path, only:Option<&str>) -> std::collections::HashSet<String> {
+    let fields=metadata::<1>(db,c"SELECT name FROM pragma_table_info('sessions')").unwrap_or_default();
+    let has=|name:&str|fields.iter().any(|f|f[0]==name);
+    let mut hidden=Vec::new();
+    for key in ["parent_session_id","parent_conversation_id","parent_thread_id","parent_tool_use_id"] {
+        if has(key){hidden.push(format!("coalesce({key},'')<>''"));}
+    }
+    for key in ["is_sidechain","is_subagent","is_background"] {
+        if has(key){hidden.push(format!("coalesce({key},0)<>0"));}
+    }
+    if has("deleted_at"){hidden.push("deleted_at IS NOT NULL".into());}
+    if hidden.is_empty(){return Default::default();}
+    let filter=only.map_or_else(||"updated_at >= (strftime('%s','now')-86400)*1000".into(),|s|format!("id='{}'",s.replace('\'',"''")));
+    let sql=format!("SELECT id FROM sessions WHERE {filter} AND ({})",hidden.join(" OR "));
+    CString::new(sql).ok().and_then(|s|metadata::<1>(db,&s))
+        .unwrap_or_default().into_iter().map(|[id]|id).collect()
+}
+
+/// A hook can be sent by a child before the desktop monitor has seen its file.
+pub(crate) fn hook_visible(agent: Agent, id:&str, record:&serde_json::Value, root:&Path, produced_at:&mut Option<i64>) -> bool {
+    let codex_db=root.join("state_5.sqlite");
+    if agent == Agent::Codex && codex_hidden(&codex_db,Some(id)).contains(id) { return false; }
+    if agent == Agent::WorkBuddy && workbuddy_hidden(&root.join("workbuddy.db"),Some(id)).contains(id) {return false;}
+    let terminal=matches!(record["hook_event_name"].as_str(),Some("Stop"|"AfterAgent"));
+    let identified=record["thread_source"]=="user" || record["threadSource"]=="user"
+        || record["source"].as_str().is_some_and(|s|matches!(s,"cli"|"vscode"|"mcp"|"exec"));
+    let fallback=agent!=Agent::Codex || !terminal || identified;
+    let indexed = if agent==Agent::Codex && record["transcript_path"].is_null() && record["transcriptPath"].is_null() {
+        let q=format!("SELECT rollout_path FROM threads WHERE id='{}' LIMIT 1",id.replace('\'',"''"));
+        CString::new(q).ok().and_then(|s|metadata::<1>(&codex_db,&s))
+            .and_then(|rows|rows.into_iter().next()).map(|[path]|path)
+    }else{None};
+    let transcript = record["transcript_path"].as_str().or_else(|| record["transcriptPath"].as_str()).or(indexed.as_deref());
+    let Some(transcript) = transcript else { return fallback; };
+    let allowed = root.join(if agent == Agent::Codex { "sessions" } else { "projects" });
+    let (Ok(path),Ok(allowed)) = (Path::new(transcript).canonicalize(),allowed.canonicalize()) else { return fallback; };
+    let Ok(relative)=path.strip_prefix(&allowed) else { return fallback; };
+    if relative.components().any(|c|c.as_os_str().eq_ignore_ascii_case("subagents")) { return false; }
+    if path.extension().is_none_or(|s|s!="jsonl") { return fallback; }
+    let Ok(mut handle)=File::open(path) else {return fallback;};
+    if agent == Agent::Codex {
+        if crate::agent_conversation::rollout_origin(&mut Default::default(),&mut handle)!=Some(true) {return false;}
+        if let Some(reply)=crate::agent_reply::from_hook(record) {
+            let size=handle.metadata().map_or(0,|m|m.len());
+            if handle.seek(SeekFrom::Start(size.saturating_sub(192*1024))).is_err() {return false;}
+            let mut bytes=Vec::new();
+            if handle.take(192*1024).read_to_end(&mut bytes).is_err(){return false;}
+            let mut turn=crate::agent_reply::CodexTurn::default();
+            for line in bytes.split(|&b|b==b'\n') {
+                if let Ok(r)=serde_json::from_slice(line) {
+                    if turn.reply(&r).is_some_and(|candidate|candidate.text==reply.text &&
+                        (reply.turn.is_empty() || candidate.turn.is_empty() || candidate.turn==reply.turn)){
+                        if let Some(at)=crate::agent_reply::timestamp(&r){*produced_at=Some(at);}
+                    }
+                }
+            }
+            if turn.suppress_hook(&reply.text){return false;}
+        }
+        return true;
+    }
+    reply_files::main_transcript(agent, &mut handle)
+}
+
 fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 6]> {
-    let sql=c"SELECT id,cwd,rollout_path,updated_at FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400 ORDER BY updated_at DESC LIMIT 24";
     let db=root.join("state_5.sqlite");
-    let current=c"SELECT id,cwd,rollout_path,updated_at,coalesce(nullif(name,''),title,''),coalesce(originator,'') FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400 ORDER BY updated_at DESC LIMIT 24";
-    let older=c"SELECT id,cwd,rollout_path,updated_at,title,'' FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400 ORDER BY updated_at DESC LIMIT 24";
-    let mut rows=metadata::<6>(&db,current).or_else(|| metadata::<6>(&db,older))
-        .unwrap_or_else(|| metadata::<4>(&db,sql).unwrap_or_default().into_iter()
-            .map(|[id,cwd,file,at]| [id,cwd,file,at,String::new(),String::new()]).collect());
+    let hidden=codex_hidden(&db,None);
+    let without_hidden=if hidden.is_empty() {String::new()} else {
+        let ids=hidden.iter().map(|id|format!("'{}'",id.replace('\'',"''"))).collect::<Vec<_>>().join(",");
+        format!(" AND id NOT IN ({ids})")
+    };
+    let query=|extra:&str| {
+        let sql=format!("SELECT id,cwd,rollout_path,updated_at,{extra} FROM threads WHERE archived=0 AND updated_at >= strftime('%s','now')-86400{without_hidden} ORDER BY updated_at DESC LIMIT 32");
+        CString::new(sql).ok().and_then(|s|metadata::<6>(&db,&s))
+    };
+    let mut rows=query("coalesce(nullif(name,''),title,''),coalesce(originator,'')")
+        .or_else(||query("title,''")).or_else(||query("'',''")).unwrap_or_default();
     // Some CLI installations have rollouts without a state database. A newly created
     // thread may also start writing its first events before the index is committed.
     let Some(day) = chrono::DateTime::from_timestamp_millis(now) else {
@@ -211,7 +306,7 @@ fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 6]> {
                         b.is_ascii_hexdigit()
                     }
                 })
-                || rows.iter().any(|r| r[0] == id)
+                || hidden.contains(id) || rows.iter().any(|r| r[0] == id)
             {
                 continue;
             }
@@ -230,7 +325,6 @@ fn codex_sessions(root: &Path, now: i64) -> Vec<[String; 6]> {
         }
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r[3].parse::<i64>().unwrap_or_default()));
-    rows.truncate(32);
     rows
 }
 
@@ -240,6 +334,8 @@ pub(crate) struct Scan {
     buddy_files:reply_files::Transcripts,
     // Per file, start the next read at the end of the last complete line.
     cursors: HashMap<PathBuf, (u64, u64, Option<std::time::SystemTime>)>,
+    codex_origins: HashMap<PathBuf, Option<crate::agent_conversation::Origin>>,
+    codex_turns: HashMap<PathBuf, crate::agent_reply::CodexTurn>,
     work_times: HashMap<String, (i64, Stage)>,
 }
 impl Scan {
@@ -252,9 +348,10 @@ impl Scan {
     ) -> Vec<Observation> {
         let mut activity = Vec::new();
         if let Some(root) = buddy {
-            self.buddy_files.read(root,Agent::WorkBuddy,now,notify,&mut activity);
             let sql=c"SELECT id,cwd,status,updated_at FROM sessions WHERE deleted_at IS NULL AND updated_at >= (strftime('%s','now')-86400)*1000 ORDER BY updated_at DESC LIMIT 32";
             let db=root.join("workbuddy.db");
+            let hidden=workbuddy_hidden(&db,None);
+            self.buddy_files.read(root,Agent::WorkBuddy,now,notify,&hidden,&mut activity);
             let titled=c"SELECT id,cwd,status,updated_at,coalesce(nullif(custom_title,''),title,'') FROM sessions WHERE deleted_at IS NULL AND updated_at >= (strftime('%s','now')-86400)*1000 ORDER BY updated_at DESC LIMIT 32";
             let rows=metadata::<5>(&db,titled).unwrap_or_else(|| {
                 metadata::<4>(&db,sql).unwrap_or_default().into_iter()
@@ -264,8 +361,11 @@ impl Scan {
                 let (Some(stage), Ok(at)) = (workbuddy_stage(&status), date.parse::<i64>()) else {
                     continue;
                 };
-                if id.is_empty() || id.len() > 180 {
+                if id.is_empty() || id.len() > 180 || hidden.contains(&id) {
                     continue;
+                }
+                if stage==Stage::Complete {
+                    self.buddy_files.completed(&id,at,notify && now.abs_diff(at)<120_000,&mut activity);
                 }
                 if self.work_times.insert(id.clone(), (at, stage)) == Some((at, stage)) {
                     continue;
@@ -284,7 +384,9 @@ impl Scan {
             let rows = codex_sessions(root, now);
             if let Ok(allowed) = root.join("sessions").canonicalize() {
                 let mut keep = Vec::new();
+                let mut main_count=0;
                 for [id, cwd, file, _, title, host] in rows {
+                    if main_count>=32 {break;}
                     if id.is_empty() || id.len() > 180 {
                         continue;
                     }
@@ -305,16 +407,29 @@ impl Scan {
                     let (len, modified) = (meta.len(), meta.modified().ok());
                     let prev = self.cursors.get(&path).copied();
                     if prev.is_some_and(|(_, size, mtime)| size == len && mtime == modified) {
+                        if self.codex_origins.get(&path).is_some_and(Option::is_some){main_count+=1;}
                         continue;
                     }
                     let Ok(mut handle) = File::open(&path) else {
                         continue;
                     };
-                    let mut origin=crate::agent_conversation::Origin::new(&cwd,&host);
-                    origin.set_title(&title,3);
-                    if origin.host.is_empty()||origin.cwd.is_empty()||origin.title.is_empty(){
-                        crate::agent_conversation::rollout_origin(&mut origin,&mut handle);
+                    if prev.is_none_or(|(_,size,_)|size >= len) {
+                        self.codex_origins.remove(&path);
+                        self.codex_turns.remove(&path);
                     }
+                    if !self.codex_origins.contains_key(&path) {
+                        let mut origin=crate::agent_conversation::Origin::new(&cwd,&host);
+                        origin.set_title(&title,3);
+                        if let Some(main)=crate::agent_conversation::rollout_origin(&mut origin,&mut handle) {
+                            self.codex_origins.insert(path.clone(),main.then_some(origin));
+                        }
+                    }
+                    let Some(origin)=self.codex_origins.get_mut(&path).and_then(Option::as_mut) else {
+                        self.cursors.insert(path,(0,len,modified));
+                        continue;
+                    };
+                    main_count+=1;
+                    origin.set_title(&title,3);
                     let make_event=|stage|{let mut e=event(Agent::Codex,&id,&origin.cwd,stage);e.origin=origin.clone();e};
                     const LIMIT: u64 = 192 * 1024;
                     let saved = prev
@@ -338,19 +453,18 @@ impl Scan {
                     } else {
                         0
                     };
-                    self.cursors
-                        .insert(path, (from + end as u64, len, modified));
+                    let turn=self.codex_turns.entry(path.clone()).or_default();
+                    self.cursors.insert(path, (from + end as u64, len, modified));
                     let mut replies=Vec::new();
                     for line in bytes[skip..end].split(|&c|c==b'\n'){
-                        if !line.windows(7).any(|s|s==b"message"){continue;}
                         let Ok(record)=serde_json::from_slice::<serde_json::Value>(line) else{continue};
-                        let Some(reply)=crate::agent_reply::from_record(Agent::Codex,&record) else{continue};
+                        let Some(reply)=turn.reply(&record) else{continue};
                         let Some(at)=crate::agent_reply::timestamp(&record) else{continue};
                         if now.saturating_sub(at)>=86_400_000{continue;}
                         let mut e=make_event(Stage::Complete);e.reply=Some(reply);
                         replies.push(Observation{event:e,at,notify:notify && now.abs_diff(at)<120_000});
                     }
-                    let skip=if notify{0}else{replies.len().saturating_sub(12)};activity.extend(replies.into_iter().skip(skip));
+                    let old_replies=if notify{0}else{replies.len().saturating_sub(12)};activity.extend(replies.into_iter().skip(old_replies));
                     if let Some((at, stage)) = bytes[skip..end]
                         .rsplit(|b| *b == b'\n')
                         .find_map(rollout_stage)
@@ -365,6 +479,8 @@ impl Scan {
                     }
                 }
                 self.cursors.retain(|key, _| keep.contains(key));
+                self.codex_origins.retain(|key, _| keep.contains(key));
+                self.codex_turns.retain(|key, _| keep.contains(key));
             }
         }
         activity.sort_by_key(|e| e.at);
@@ -400,7 +516,7 @@ impl Monitor {
                     now,
                     notify,
                 );
-                if mask.2{scan.claude_files.read(&claude,Agent::Claude,now,notify,&mut next);next.sort_by_key(|o|o.at);}
+                if mask.2{scan.claude_files.read(&claude,Agent::Claude,now,notify,&Default::default(),&mut next);next.sort_by_key(|o|o.at);}
                 if !next.is_empty() {
                     if output.send(next).is_err() {
                         break;
@@ -428,6 +544,7 @@ impl Monitor {
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+    include!("agent_visibility_tests.rs");
 
     #[test]
     fn capsule_desk_visible_replies_from_local_files_restore_silently_then_notify() {
@@ -446,7 +563,7 @@ mod tests {
         let mut scan=Scan::default();
         let history=scan.read(Some(&root),Some(&root),time,false);
         assert!(history.iter().any(|o|!o.notify && o.event.reply.as_ref().is_some_and(|r|r.text=="历史回复")));
-        let live=serde_json::json!({"timestamp":time,"type":"message","sessionId":id,"id":"turn-1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"积分已更新"},{"type":"reasoning","text":"私有内容"}]});
+        let live=serde_json::json!({"timestamp":time,"type":"message","sessionId":id,"id":"turn-1","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"积分已更新"},{"type":"reasoning","text":"私有内容"}]});
         fs::write(&buddy,live.to_string()).unwrap();
         assert!(scan.read(Some(&root),Some(&root),time+100,true).is_empty());
         writeln!(fs::OpenOptions::new().append(true).open(&buddy).unwrap()).unwrap();
@@ -456,10 +573,10 @@ mod tests {
             assert!(batch.iter().any(|o|o.notify && o.event.agent==agent && o.event.session==id && o.event.reply.as_ref().is_some_and(|r|r.text==body)));
         }
         assert!(scan.read(Some(&root),Some(&root),time+600,true).is_empty());
-        let claude=serde_json::json!({"timestamp":now.to_rfc3339(),"sessionId":id,"type":"assistant","message":{"id":"turn","content":[{"type":"thinking","thinking":"内部内容"},{"type":"text","text":"这是给用户的答复。"}]}});
+        let claude=serde_json::json!({"timestamp":now.to_rfc3339(),"sessionId":id,"type":"assistant","message":{"id":"turn","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"内部内容"},{"type":"text","text":"这是给用户的答复。"}]}});
         fs::write(&buddy,format!("{claude}\n")).unwrap();
         let mut samples=Vec::new();
-        scan.claude_files.read(&root,Agent::Claude,time+800,false,&mut samples);
+        scan.claude_files.read(&root,Agent::Claude,time+800,false,&Default::default(),&mut samples);
         assert_eq!(samples[0].event.reply.as_ref().unwrap().text,"这是给用户的答复。");
         assert!(!samples[0].notify);
     }

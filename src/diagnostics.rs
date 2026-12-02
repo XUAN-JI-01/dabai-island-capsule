@@ -75,6 +75,7 @@ pub fn spawn_replacement() -> bool {
 pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
+    daozai::model::inherit_profile(&mut command);
     command.arg("--restart-after").arg(std::process::id().to_string()).args(args).env_remove("DAOZAI_TEST_CRASH");
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) { command.current_dir(dir); }
     command.spawn().is_ok()

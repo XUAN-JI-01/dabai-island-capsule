@@ -213,8 +213,7 @@ impl Eye {
 pub(crate) struct Pet {
     pub state: PetState,
     pub(crate) dabai_face:usize,
-    previous_face:usize,
-    face_changed_at:Option<f64>,
+    portrait: crate::dabai_gestures::Portrait,
     pub reaction: Option<(PetState, f32)>,
     pub waking_until: f64,
     pub last_idle: f64,
@@ -234,7 +233,7 @@ pub(crate) struct Pet {
 
 impl Default for Pet {
     fn default() -> Self {
-        Self { dabai_face:0,previous_face:0,face_changed_at:None,
+        Self { dabai_face:0,portrait:Default::default(),
             state: PetState::Awake, reaction: None, waking_until: 0.0, last_idle: 0.0,
             hovered: false, worried: false, expressions:Default::default(), age: 0.0, music_age:0.0, eyes: [Eye::open(4.4); 2], gaze: [0.0; 2], y: 0.0,
             #[cfg(feature="sdk-js")]
@@ -368,9 +367,6 @@ impl Pet {
         crate::dabai_face::paint(c,cx,self.dabai_face,self.age as f64,dark_ink);
     }
 
-    pub(crate) fn select_face(&mut self,face:usize,t:f64){
-        if self.dabai_face!=face{self.previous_face=self.dabai_face;self.dabai_face=face;self.face_changed_at=Some(t);}
-    }
     pub fn draw(&mut self, c: &Card, cx: f32, t: f64, palette:Option<crate::skin_paint::Palette>) {
         #[cfg(feature="sdk-js")]
         if let Some(body) = &self.body {
@@ -379,26 +375,30 @@ impl Pet {
                 return;
             }
         }
-        let down=c.ui.ctx().input(|i|i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|p|c.rect(cx-23.5,0.,47.,31.).contains(p)));
-        let press=c.ui.ctx().animate_bool_with_time(egui::Id::new("resident-dabai-press"),down,0.10);
-        let ink=palette.is_some_and(|p|p.ink[0]<128);
-        let follow=crate::bar_layout::animations_enabled();
-        let drift=if follow && self.hovered && !matches!(self.state,PetState::Sleeping|PetState::Dozing){
-            [self.gaze[0].clamp(-2.0,2.0),self.gaze[1].clamp(-1.0,1.0)]
-        }else{[0.0,0.0]};
-        let beat=if follow && self.state==PetState::Music{
+        let rect = c.rect(cx - 23.5, 1.5, 47.0, 28.0);
+        let animate = crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.0;
+        let (pointer, down, held) = c.ui.input(|i| {
+            let down = c.live && i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|p| rect.contains(p));
+            let held = down && (!animate || i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14));
+            (i.pointer.hover_pos(), down, held)
+        });
+        let look = pointer.filter(|_| c.live && !matches!(self.state, PetState::Dozing | PetState::Sleeping))
+            .map(|p| (p - rect.center()) / c.s)
+            .filter(|delta| delta.x.abs() < 92.0 && delta.y.abs() < 62.0)
+            .map_or(egui::Vec2::ZERO, |delta| egui::vec2((delta.x / 34.0).clamp(-1.0, 1.0),
+                (delta.y / 24.0).clamp(-1.0, 1.0)));
+        let target = if held { 17 } else { self.dabai_face };
+        let pose = self.portrait.sample(t, target, look, down, animate);
+        let beat=if animate && self.state==PetState::Music{
             let phase=self.music_age*3.0;
-            [phase.sin()*0.75,-(phase*0.5).sin().abs()*1.15]
-        }else{[0.0,0.0]};
-        let card=c.shifted(drift[0]+beat[0],drift[1]+beat[1]);
-        let c=&card;
-        if let Some(age)=self.face_changed_at.map(|start|(t-start).max(0.0) as f32).filter(|age|*age<0.22 && crate::bar_layout::animations_enabled()){
-            let p=age/0.22;
-            let face=if p<0.42{self.previous_face}else{self.dabai_face};
-            let scale=if p<0.42{1.0-0.14*(p/0.42)}else{let q=(p-0.42)/0.58;0.86+0.14*q+0.105*(std::f32::consts::PI*q).sin()};
-            crate::dabai_face::interactive(&c.scaled(cx,15.0,scale),cx,face,t,ink,press);
-            c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(20));
-        }else{crate::dabai_face::interactive(c,cx,self.dabai_face,t,ink,press);}
+            egui::vec2(phase.sin()*0.75,-(phase*0.5).sin().abs()*1.15)
+        }else{egui::Vec2::ZERO};
+        let ink = palette.is_some_and(|p| p.ink[0] < 128);
+        crate::dabai_face::in_rect(c, rect.translate(beat * c.s), pose.from, pose.face, pose.mix,
+            t, ink, pose.gaze, pose.press);
+        if pose.moving {
+            c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     fn draw_music(&self,c:&Card,cx:f32,pose:MusicPose){

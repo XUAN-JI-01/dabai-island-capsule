@@ -182,7 +182,7 @@ impl App {
                         if hit.clicked() && c.ui.input(|i|i.key_pressed(egui::Key::Space)||i.key_pressed(egui::Key::Enter)){self.touch_dabai(false);}
                     }
                     let palette=self.island_palette();
-                    self.pet.select_face(self.face_index(),self.t);
+                    self.pet.dabai_face = self.face_index();
                     self.pet.draw(&face,cx,self.t,palette);
                 }
                 SideItem::Clock => {

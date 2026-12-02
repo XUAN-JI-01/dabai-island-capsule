@@ -1642,6 +1642,64 @@ fn island_drag_header(h:&mut H,bounds:crate::display_layout::Bounds,ppp:f32)->Po
 }
 
 #[test]
+fn resident_hover_requires_a_pause_and_primary_press_takes_priority() {
+    use crate::{display_layout::Bounds, model::{IslandShape, Skin}};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bounds = Bounds { left: 0, top: 0, right: 1920, bottom: 1080 };
+    for skin in Skin::ALL {
+        let mut h = H::new();
+        h.app.settings.skin = skin;
+        h.app.settings.island_shape = IslandShape::Pill;
+        h.app.settings.pet = false;
+        h.app.settings.minimal = false;
+        h.app.settings.dabai.auto_edge = false;
+        let mut screen = Rect::NOTHING;
+        for _ in 0..75 { screen = island_drag_frame(&mut h, bounds, 1.0, None, None); }
+        let center = h.hit.center() - screen.min.to_vec2();
+        // Traverse one logical pixel each frame for longer than the default dwell.
+        for x in -28..=28 {
+            island_drag_frame(&mut h, bounds, 1.0, Some(center + Vec2::new(x as f32, 0.0)), None);
+            assert!(!h.app.open, "a moving pointer opened {skin:?}");
+        }
+        for _ in 0..25 { island_drag_frame(&mut h, bounds, 1.0, Some(center), None); }
+        assert!(!h.app.open);
+        island_drag_frame(&mut h, bounds, 1.0, Some(center), Some(true));
+        for _ in 0..65 { island_drag_frame(&mut h, bounds, 1.0, Some(center), None); }
+        assert!(!h.app.open, "holding must reserve the drag gesture");
+        let moved = center + Vec2::new(24.0, 6.0);
+        for _ in 0..8 { island_drag_frame(&mut h, bounds, 1.0, Some(moved), None); }
+        assert!(h.app.dragging_position() && !h.app.open);
+        island_drag_frame(&mut h, bounds, 1.0, Some(moved), Some(false));
+        assert!(!h.app.dragging_position() && !h.app.open);
+        // Return from outside and remain nearly still, with normal one-pixel hand jitter.
+        for _ in 0..70 { screen = island_drag_frame(&mut h, bounds, 1.0, None, None); }
+        let center = h.hit.center() - screen.min.to_vec2();
+        for tick in 0..30 {
+            let pointer = center + Vec2::new((tick % 2) as f32, 0.0);
+            island_drag_frame(&mut h, bounds, 1.0, Some(pointer), None);
+        }
+        assert!(!h.app.open);
+        for _ in 0..15 { island_drag_frame(&mut h, bounds, 1.0, Some(center), None); }
+        assert!(h.app.open, "deliberate dwell should open {skin:?}");
+    }
+}
+
+#[test]
+fn resident_click_opens_before_the_configured_hover_delay() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.minimal = false;
+    h.app.settings.pet = false;
+    h.app.settings.dabai.dwell = 1.8;
+    for _ in 0..65 { h.frame(vec![]); }
+    let center = h.hit.center();
+    h.hover(center, 1.05);
+    assert!(!h.app.open, "ordinary hover should honor the saved delay");
+    h.click(center);
+    assert!(h.app.open, "a deliberate click opens immediately");
+}
+
+#[test]
 fn liquid_drag_resident_pulls_detaches_and_lands_on_nearest_edge_from_mid_screen() {
     use crate::{display_layout::Bounds, model::{Dock, IslandShape}};
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1654,8 +1712,12 @@ fn liquid_drag_resident_pulls_detaches_and_lands_on_nearest_edge_from_mid_screen
         h.app.settings.dock=Dock::Top;
         let mut screen=Rect::NOTHING;
         for _ in 0..60 {screen=island_drag_frame(&mut h,bounds,scale,None,None);}
+        let has_neck = |h:&H| h.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Mesh(m) if m.vertices.len()==26 && m.indices.len()==72));
+        assert!(!has_neck(&h), "idle pill must have a clean rim at {scale}×");
         let start=h.hit.center()-screen.min.to_vec2();
         island_drag_frame(&mut h,bounds,scale,Some(start),Some(true));
+        assert!(!has_neck(&h), "pressing without pulling should leave the rim clear");
         let short=start+Vec2::new(10.,32.);
         for _ in 0..12 {screen=island_drag_frame(&mut h,bounds,scale,Some(short),None);}
         assert!(h.app.dragging_position(),"resident press must pick up the capsule");
@@ -1682,6 +1744,7 @@ fn liquid_drag_resident_pulls_detaches_and_lands_on_nearest_edge_from_mid_screen
         for _ in 0..50 {screen=island_drag_frame(&mut h,bounds,scale,None,None);}
         assert_eq!(h.app.drag_window_offset(),Vec2::ZERO);
         assert!((h.hit.bottom()-screen.bottom()).abs()<1.);
+        assert!(!has_neck(&h), "the bottom edge must also clear the strand after settling");
     }
 }
 
@@ -3093,7 +3156,7 @@ fn hover_expands_with_overshoot_and_leave_collapses() {
     }
     assert!(peak > 1.01 && peak < 1.12, "展开应有轻微过冲, peak={peak}");
     assert!((h.app.progress() - 1.0).abs() < 0.02);
-    h.cursor = Some(Pos2::new(WIN_W / 2.0, PH + 30.0));
+    h.cursor = Some(h.hit.center_bottom() + Vec2::new(0.0, 24.0));
     for _ in 0..40 {
         h.frame(vec![]);
     }
@@ -8570,7 +8633,7 @@ fn about_shows_capsule_identity_and_local_data() {
         let id = viewport.ids.this;
         let input = egui::RawInput {
             viewport_id: id,
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 450.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 800.0))),
             viewports: std::iter::once((id, egui::ViewportInfo { native_pixels_per_point: Some(1.0), ..Default::default() })).collect(),
             ..Default::default()
         };

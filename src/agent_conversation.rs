@@ -52,22 +52,36 @@ pub(crate) fn normalize_id(id: &mut str) {
     }) { id.make_ascii_lowercase(); }
 }
 
-pub(crate) fn rollout_origin(origin: &mut Origin, file: &mut std::fs::File) {
-    use std::io::Read;
-    let mut bytes=Vec::new();
-    if file.take(64*1024).read_to_end(&mut bytes).is_err() { return; }
-    for line in bytes.split(|b|*b==b'\n') {
-        let Ok(record)=serde_json::from_slice::<serde_json::Value>(line) else { continue };
+/// Source metadata is in the first line, which can also contain long system instructions.
+/// A truncated metadata line must not turn an unidentified worker into a main conversation.
+pub(crate) fn rollout_origin(origin: &mut Origin, file: &mut std::fs::File) -> Option<bool> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut read = 0;
+    loop {
+        line.clear();
+        let Ok(n) = (&mut reader).take(if read == 0 { 4 * 1024 * 1024 } else { 64 * 1024 })
+            .read_until(b'\n', &mut line) else { return None };
+        if n == 0 { if read == 0 {return None;} break; }
+        let first = read == 0;
+        read += n;
+        let Ok(record)=serde_json::from_slice::<serde_json::Value>(&line) else {
+            if first { return None; }
+            break;
+        };
         let payload=&record["payload"];
         if record["type"]=="session_meta" {
+            if crate::agent_visibility::internal(Agent::Codex, &record) { return Some(false); }
             if origin.host.is_empty(){origin.host=payload["originator"].as_str().unwrap_or("").chars().take(96).collect();}
             if origin.cwd.is_empty(){origin.cwd=payload["cwd"].as_str().unwrap_or("").chars().take(4096).collect();}
         } else if record["type"]=="event_msg" && payload["type"]=="user_message" {
             if let Some(text)=payload["message"].as_str(){origin.set_prompt(text);}
             break;
         }
-        if !origin.title.is_empty() && !origin.host.is_empty() && !origin.cwd.is_empty(){break;}
+        if read >= 64 * 1024 || (!origin.title.is_empty() && !origin.host.is_empty() && !origin.cwd.is_empty()){break;}
     }
+    Some(true)
 }
 
 #[derive(Debug,PartialEq,Eq)]

@@ -3,6 +3,7 @@ use std::path::{Path,PathBuf};
 
 pub(crate) fn ark_event(v:&serde_json::Value)->Option<Event>{
     let response=v.get("response")?;
+    if crate::agent_visibility::internal(Agent::Doubao,response){return None;}
     let stage=match v.get("type")?.as_str()? {
         "response.created"|"response.in_progress"=>Stage::Running,
         "response.completed"=>Stage::Complete,
@@ -14,7 +15,7 @@ pub(crate) fn ark_event(v:&serde_json::Value)->Option<Event>{
         .or_else(||v.get("session_id").and_then(|s|s.as_str()))
         .or_else(||response.get("id").and_then(|s|s.as_str()))?;
     if id.is_empty()||id.len()>180||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b"_-.".contains(&b)){return None;}
-    Some(Event{agent:Agent::Doubao,session:id.into(),workspace:"火山方舟".into(),origin:Default::default(),stage,activity:response.get("model").and_then(|s|s.as_str()).unwrap_or("").chars().filter(|c|!c.is_control()).take(80).collect(),details:String::new(),reply:if stage==Stage::Complete{crate::agent_reply::from_ark(response)}else{None}})
+    Some(Event{agent:Agent::Doubao,session:id.into(),workspace:"火山方舟".into(),origin:Default::default(),produced_at:crate::agent_reply::timestamp(v),stage,activity:response.get("model").and_then(|s|s.as_str()).unwrap_or("").chars().filter(|c|!c.is_control()).take(80).collect(),details:String::new(),reply:if stage==Stage::Complete{crate::agent_reply::from_ark(response)}else{None}})
 }
 
 const BEGIN:&str="# BEGIN dabai-island Kimi hooks";

@@ -75,10 +75,44 @@ Function un.onInit
   SetShellVarContext current
 FunctionEnd
 
+; Windows version resources identify a portable copy even before an uninstaller exists.
+Function IsDabaiPortable
+  StrCpy $6 0
+  IfFileExists "$INSTDIR\${PRODUCT}.exe" 0 portableDone
+  System::Call 'version::GetFileVersionInfoSizeW(w "$INSTDIR\${PRODUCT}.exe", *i .r0)i.r1'
+  StrCmp $1 0 portableDone
+  System::Alloc $1
+  Pop $3
+  StrCmp $3 0 portableDone
+  System::Call 'version::GetFileVersionInfoW(w "$INSTDIR\${PRODUCT}.exe", i 0, i r1, p r3)i.r0'
+  StrCmp $0 0 portableFree
+  System::Call 'version::VerQueryValueW(p r3, w "\StringFileInfo\080404b0\InternalName", *p .r4, *i .r5)i.r0'
+  StrCmp $0 0 portableFree
+  System::Call 'kernel32::lstrcmpW(p r4, w "DabaiIsland")i.r0'
+  StrCmp $0 0 0 portableFree
+  System::Call 'version::VerQueryValueW(p r3, w "\StringFileInfo\080404b0\ProductName", *p .r4, *i .r5)i.r0'
+  StrCmp $0 0 portableFree
+  System::Call 'kernel32::lstrcmpW(p r4, w "${PRODUCT}")i.r0'
+  StrCmp $0 0 0 portableFree
+  StrCpy $6 1
+  portableFree:
+  System::Free $3
+  portableDone:
+FunctionEnd
+
 ; Refuse nonempty unrelated directories, including when installing silently.
 Function CheckFolder
   StrCpy $2 1
-  IfFileExists "$INSTDIR\${UNEXE}" done
+  Call IsDabaiPortable
+  StrCmp $6 1 done
+  ; A damaged registered installation may be missing its main executable.
+  IfFileExists "$INSTDIR\${UNEXE}" 0 checkContents
+  ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+  StrCmp $0 "" checkContents
+  GetFullPathName $0 "$0"
+  GetFullPathName $1 "$INSTDIR"
+  StrCmp $0 $1 done
+  checkContents:
   ClearErrors
   FindFirst $0 $1 "$INSTDIR\*"
   IfErrors done

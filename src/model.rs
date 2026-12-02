@@ -1,14 +1,10 @@
 //! 持久化与状态模型。
 //!
-//! 文件布局与原工具同名同结构（原工具字符串中可见的路径与键名），但默认目录
-//! 用独立的 `%APPDATA%\Daozai`，避免与原工具的 `%APPDATA%\Nusa` 互相覆盖：
-//!   %APPDATA%\Daozai\settings.txt   -> pet=0/1, minimal=0/1
-//!   %APPDATA%\Daozai\todo.txt
-//!   %APPDATA%\Daozai\water.txt      -> bottle=<ml> / goal=<ml> / start=YYYY-MM-DD
-//!   %APPDATA%\Daozai\shelf.txt      -> 置物清单（每行一个绝对路径）
-//!
-//! 设置环境变量 `DAOZAI_DATA_DIR` 可把以上目录整体改到别处（用于与已安装的
-//! 原工具并存、或跑测试时不碰真实数据）。
+//! 安装版与便携包共享当前账户的 %LOCALAPPDATA%\WorkIsland.Daozai，
+//! 设置 DAOZAI_DATA_DIR 可使用独立的配置目录。
+
+#[path = "capsule_profile.rs"]
+mod capsule_profile;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,37 +67,24 @@ impl WechatWakeShortcut {
     }
 }
 
-fn env_dir(key: &str) -> PathBuf {
-    PathBuf::from(std::env::var(key).unwrap_or_else(|_| ".".into()))
+pub fn config_dir() -> PathBuf { capsule_profile::root() }
+pub(crate) fn local_user_data() -> PathBuf { capsule_profile::local_user_data() }
+pub fn prepare_capsule_profile() -> std::io::Result<()> { capsule_profile::prepare() }
+
+/// Preserve an explicitly relative profile when the replacement starts in a different directory.
+pub fn inherit_profile(command: &mut std::process::Command) {
+    if let Some(dir) = capsule_profile::explicit_root() { command.env("DAOZAI_DATA_DIR", dir); }
 }
 
-pub fn config_dir() -> PathBuf {
-    if let Ok(root) = std::env::var("DAOZAI_DATA_DIR") {
-        return PathBuf::from(root);
-    }
-    env_dir("LOCALAPPDATA").join("WorkIsland.Daozai")
-}
-
-/// Seed only fresh profiles. Persisted choices and previously collected data take precedence.
-pub fn prepare_capsule_profile() {
-    use std::io::Write;
-    let profile = config_dir();
-    if fs::create_dir_all(&profile).is_err() { return; }
-    let Ok(mut settings) = fs::OpenOptions::new().write(true).create_new(true)
-        .open(profile.join("settings.txt")) else { return };
-    if settings.write_all(include_bytes!("../assets/capsule-defaults.txt")).is_err() { return; }
+fn parse_kv(text: &str) -> Vec<(String, String)> {
+    text.trim_start_matches('\u{feff}').lines().filter_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        Some((key.trim().to_owned(), value.trim().to_owned()))
+    }).collect()
 }
 
 fn read_kv(path: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Ok(text) = fs::read_to_string(path) {
-        for line in text.trim_start_matches('\u{feff}').lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                out.push((k.trim().to_string(), v.trim().to_string()));
-            }
-        }
-    }
-    out
+    fs::read_to_string(path).map_or_else(|_| Vec::new(), |text| parse_kv(&text))
 }
 
 fn write_kv(path: &Path, pairs: &[(String, String)]) -> std::io::Result<()> {
@@ -442,6 +425,52 @@ impl Default for Settings {
     }
 }
 
+/// One incompatible nested setting must not discard the other modules' preferences.
+fn read_dabai_preferences(text: &str) -> Option<crate::dabai::Preferences> {
+    if let Ok(all) = serde_json::from_str(text) { return Some(all); }
+    let saved = serde_json::from_str(text).ok()?;
+    let mut recovered = serde_json::to_value(crate::dabai::Preferences::default()).ok()?;
+    recover_preference(&mut recovered, "", &saved);
+    serde_json::from_value(recovered).ok()
+}
+
+/// An obsolete field type may sit inside another preference (for example a pay schedule).
+/// Deserialize the intact subtree first, then recover its independent children if necessary.
+fn recover_preference(settings: &mut serde_json::Value, path: &str, saved: &serde_json::Value) {
+    use serde_json::Value;
+    let Some(slot) = settings.pointer_mut(path) else { return };
+    let previous = std::mem::replace(slot, saved.clone());
+    if serde_json::from_value::<crate::dabai::Preferences>(settings.clone()).is_ok() { return }
+    *settings.pointer_mut(path).unwrap() = previous;
+    match saved {
+        Value::Object(fields) => {
+            for (name, val) in fields {
+                let key = name.replace('~', "~0").replace('/', "~1");
+                recover_preference(settings, &format!("{path}/{key}"), val);
+            }
+        }
+        Value::Array(values) if settings.pointer(path).is_some_and(Value::is_array) => {
+            let original = settings.pointer(path).cloned().unwrap();
+            *settings.pointer_mut(path).unwrap() = Value::Array(Vec::new());
+            if serde_json::from_value::<crate::dabai::Preferences>(settings.clone()).is_err() {
+                // Fixed-size arrays must keep all slots, even if one slot has the wrong type.
+                *settings.pointer_mut(path).unwrap() = original;
+                for (index, val) in values.iter().enumerate() {
+                    recover_preference(settings, &format!("{path}/{index}"), val);
+                }
+            } else {
+                for val in values {
+                    settings.pointer_mut(path).unwrap().as_array_mut().unwrap().push(val.clone());
+                    if serde_json::from_value::<crate::dabai::Preferences>(settings.clone()).is_err() {
+                        settings.pointer_mut(path).unwrap().as_array_mut().unwrap().pop();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Settings {
     pub fn avoids_top_bar(&self) -> bool { self.avoid_top_bar && !self.top_bar_on_top }
 
@@ -489,10 +518,10 @@ impl Settings {
         let mut s = Self::default();
         let mut resident_custom_seen=false;let mut has_dabai_preferences=false;
         let mut performance_temperature = None;
-        for (k, v) in read_kv(&config_dir().join("settings.txt")) {
+        for (k, v) in capsule_profile::preferences(&config_dir()) {
             match k.as_str() {
                 "language" => s.language = Language::parse(&v),
-                "dabai" => if let Ok(prefs)=serde_json::from_str(&v){s.dabai=prefs;has_dabai_preferences=true;},
+                "dabai" => if let Some(prefs) = read_dabai_preferences(&v) {s.dabai=prefs;has_dabai_preferences=true;},
                 "settings_theme" => s.settings_theme=crate::settings_theme::SettingsTheme::parse(&v),
                 "display_id" => s.display_id = v,
                 "skin" => {
@@ -641,8 +670,8 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        let _ = write_kv(
-            &config_dir().join("settings.txt"),
+        let _ = capsule_profile::save_preferences(
+            &config_dir(),
             &[
                 ("language".into(),self.language.key().into()),
                 ("display_id".into(),self.display_id.clone()),

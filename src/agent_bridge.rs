@@ -23,6 +23,7 @@ impl Stage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Event {
     pub agent: Agent, pub session: String, pub workspace: String, pub stage: Stage,
+    #[serde(default, skip_serializing_if="Option::is_none")] pub produced_at:Option<i64>,
     pub activity: String, pub details: String,
     #[serde(default)] pub origin: crate::agent_conversation::Origin,
     #[serde(default,skip_serializing_if="Option::is_none")] pub reply:Option<crate::agent_reply::ReplyText>,
@@ -30,25 +31,21 @@ pub(crate) struct Event {
 fn plain(text:&str, max:usize)->String {
     text.chars().filter(|ch|!ch.is_control() && !matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(max).collect()
 }
-fn parse(agent:Agent, v:&Value)->Option<Event>{
+pub(crate) fn parse(agent:Agent, v:&Value)->Option<Event>{
     let get=|key:&str|v.get(key).and_then(Value::as_str).unwrap_or("");
+    if crate::agent_visibility::internal(agent,v) {return None;}
     if agent==Agent::Doubao{return crate::agent_sources::ark_event(v);}
-    let identifiers:&[&str]=match agent {
-        Agent::Codex=>&["thread_id","threadId","conversation_id","session_id","sessionId"],
-        Agent::WorkBuddy=>&["conversation_id","conversationId","chat_id","thread_id","session_id","sessionId"],
-        _=>&["session_id","sessionId","thread_id","threadId"],
-    };
-    let session=identifiers.iter().map(|key|get(key)).find(|s|!s.is_empty())?;
+    let session=crate::agent_visibility::conversation_id(agent,v)?;
     if session.is_empty() || session.len()>180 || plain(session,180)!=session {return None;}
     let tool=get("tool_name");
     let name=get("hook_event_name");
     let stage=match name {
-        "SessionStart"=>Stage::Ready, "UserPromptSubmit"|"PostToolUse"=>Stage::Running,
+        "SessionStart"=>Stage::Ready, "UserPromptSubmit"=>Stage::Running,
         "PreToolUse" if matches!(tool,"AskUserQuestion"|"request_user_input"|"RequestUserInput")||tool.ends_with("__request_user_input")=>Stage::Waiting,
-        "PreToolUse"|"PermissionResult"=>Stage::Running,
+        "PermissionResult"=>Stage::Running,
         "PermissionRequest" if matches!(agent,Agent::Kimi|Agent::WorkBuddy)=>Stage::Waiting,
         "PermissionRequest"=>Stage::Approval,
-        "Notification" if matches!(get("notification_type"),"idle_prompt"|"permission_prompt"|"elicitation_dialog")=>Stage::Waiting,
+        "Notification" if matches!(get("notification_type"),"permission_prompt"|"elicitation_dialog")=>Stage::Waiting,
         "Stop"|"AfterAgent"=>Stage::Complete, "StopFailure"|"Interrupt"=>Stage::Failed, "SessionEnd"=>Stage::Closed, _=>return None,
     };
     let details=if stage==Stage::Approval {
@@ -68,7 +65,8 @@ fn parse(agent:Agent, v:&Value)->Option<Event>{
     if origin.host.is_empty(){origin.host=plain(get("entrypoint"),64);}
     origin.set_title(get("session_title"),2);
     if name=="UserPromptSubmit"{origin.set_prompt(get("prompt"));}
-    Some(Event{agent,session:session.into(),workspace,stage,activity,details,origin,reply:crate::agent_reply::from_hook(v)})
+    Some(Event{agent,session:session.into(),workspace,stage,activity,details,origin,
+        produced_at:crate::agent_reply::timestamp(v),reply:crate::agent_reply::from_hook(v)})
 }
 pub(crate) struct Delivery {
     pub event: Event, pub reply: Option<mpsc::SyncSender<u8>>, pub expires: Instant,
@@ -164,7 +162,17 @@ pub fn run_hook(source:&str) {
     let Some(agent)=Agent::ALL.into_iter().find(|a|a.key()==source)else{return;};
     let mut raw=Vec::new();let max=2*1024*1024;
     if io::stdin().take(max+1).read_to_end(&mut raw).is_err()||raw.len() as u64>max{return;}
-    let Some(event)=serde_json::from_slice(&raw).ok().and_then(|v|parse(agent,&v))else{return};
+    let Ok(record)=serde_json::from_slice::<Value>(&raw) else {return;};
+    let Some(mut event)=parse(agent,&record) else {return;};
+    if matches!(agent,Agent::Codex|Agent::Claude|Agent::WorkBuddy) {
+        let (variable,folder)=match agent {
+            Agent::Codex=>("CODEX_HOME",".codex"),Agent::Claude=>("CLAUDE_CONFIG_DIR",".claude"),
+            _=>("WORKBUDDY_CONFIG_DIR",".workbuddy"),
+        };
+        let root=std::env::var_os(variable).filter(|s|!s.is_empty()).map(std::path::PathBuf::from)
+            .or_else(||std::env::var_os("USERPROFILE").map(|p|std::path::PathBuf::from(p).join(folder)));
+        if root.as_ref().is_some_and(|root|!crate::local_sessions::hook_visible(agent,&event.session,&record,root,&mut event.produced_at)) {return;}
+    }
     let decision=pipe::call(&event);
     if event.stage!=Stage::Approval{return;}
     let behavior=match decision {Some(1)=>json!({"behavior":"allow"}),Some(2)=>json!({"behavior":"deny","message":"用户在大白的岛拒绝了此请求。"}),_=>return};
@@ -184,10 +192,11 @@ mod tests {
         use std::process::{Command,Stdio};
         let _lock=crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         let profile=std::env::temp_dir().join(format!("capsule-pipe-test-{}",std::process::id()));
-        std::env::set_var("DAOZAI_DATA_DIR",profile);
+        std::env::set_var("DAOZAI_DATA_DIR",&profile);
         let events=listen(eframe::egui::Context::default());
         let start=|provider:&str,id:&str|{
             let mut child=Command::new(std::env::current_exe().unwrap()).args(["--exact","agent_bridge::tests::capsule_desk_child_hook","--nocapture"])
+                .env("CODEX_HOME",profile.join("codex")).env("CLAUDE_CONFIG_DIR",profile.join("claude"))
                 .env("CAPSULE_TEST_HOOK_PROVIDER",provider).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let mut input=child.stdin.take().unwrap();
             let value=json!({"session_id":id,"hook_event_name":"PermissionRequest","cwd":"C:/Test","tool_name":"Bash","tool_input":{"command":format!("echo {id}")}});

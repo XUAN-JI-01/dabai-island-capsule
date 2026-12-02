@@ -80,7 +80,10 @@ impl App {
     }
     pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{Tab::Home=>"主页",Tab::Controls=>"系统控制",Tab::Agent=>"AI Agent",Tab::Messages=>"消息",Tab::Clipboard=>"剪贴板",Tab::Page(i)=>self.navigation_page_name(*i)}}
     pub(crate) fn choose_tab(&mut self,tab:&Tab) {
-        self.dabai.last_tab=Some(tab.clone());self.desk.reply_selected=None;self.desk.reveal_reply=false;
+        if self.desk.view == View::Home && !matches!(tab, Tab::Home) {
+            self.dabai.home.leave_face(self.t);
+        }
+        self.dabai.last_tab=Some(tab.clone());self.desk.reply_selected=None;
         self.desk.overflow=false;self.desk.setup=false;self.desk.selected=None;self.desk.message_focus=None;self.desk.feedback.clear();
         self.dabai.peek=None;
         self.dabai.home.editing=false;
@@ -193,6 +196,11 @@ impl App {
         }
         if self.pomo.running&&self.pomo.remaining<=60.0{return 28;}
         if self.resident_power.1 && matches!(self.pet.state,Awake|Satisfied) {return 29;}
+        if matches!(self.pet.state, Awake | Curious | Happy | Satisfied) {
+            if let Some(greeting) = self.dabai.home.greeting_face() {
+                return greeting;
+            }
+        }
         match self.pet.state {Awake=>0,Curious=>3,Waking=>1,Happy=>2,Satisfied=>20,Music=>13,Worried=>8,Focused=>12,Dozing|Sleeping=>14}
     }
     pub(crate) fn react_face(&mut self,face:usize){self.dabai.reaction=Some((face,self.t+4.0));}

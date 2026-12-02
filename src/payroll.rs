@@ -12,6 +12,12 @@ use std::time::Duration;
 
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(111, 219, 162);
 const SOURCE: &str = include_str!("../assets/payroll-calculation.js");
+const TRACK_LEFT: f32 = 44.;
+const TRACK_RIGHT: f32 = 373.;
+const TRACK_CENTER: f32 = 112.;
+const TRACK_HEIGHT: f32 = 4.5;
+const PET_WIDTH: f32 = 38.;
+const PET_HEIGHT: f32 = 20.;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Break {
@@ -199,7 +205,88 @@ pub(crate) struct Cache {
     checked: i64,
     valid_until: i64,
     roll:AmountRoll,
-    pet_until:f64,
+    portrait: PayPortrait,
+}
+
+#[derive(Default)]
+struct PayPortrait {
+    motion: crate::dabai_gestures::Portrait,
+    reaction: Option<(usize, f64)>,
+}
+
+impl PayPortrait {
+    // The panel's outer gutters leave room for the body even at 0 and 100%.
+    fn center_x(progress: f32) -> f32 {
+        TRACK_LEFT + progress.clamp(0., 1.) * (TRACK_RIGHT - TRACK_LEFT)
+    }
+
+    fn draw(&mut self, c: &Card, shift: &Summary, time: f64, light_background: bool, progress: f32) {
+        let resting = matches!(shift.phase.as_str(), "paid-break" | "unpaid-break" | "day-off");
+        let base = match shift.phase.as_str() {
+            "done" => 22,
+            _ if resting => 14,
+            _ => 0,
+        };
+        let animate = c.live && crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.;
+        let x = Self::center_x(progress);
+        let (from, face, mix, gaze, press) = if c.live {
+            let button = c.hit(x - 23., TRACK_CENTER - 12., 46., 24., "payroll-dabai")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true,
+                format!("工资进度，大白{}，与大白互动", shift.state_name())));
+            if button.clicked() {
+                let greeting = if crate::dabai_gestures::paired_tap(c.ui.ctx(), button.id) { 20 } else { 3 };
+                self.reaction = Some((greeting, time + 1.6));
+                c.ui.ctx().request_repaint_after(Duration::from_millis(1610));
+            }
+            self.reaction = self.reaction.filter(|&(_, expires)| time < expires);
+            let held = button.is_pointer_button_down_on();
+            let squeezing = held && (!animate || c.ui.input(|i| {
+                i.pointer.press_start_time().is_some_and(|at| i.time - at >= 0.14)
+            }));
+            let expression = if squeezing { 17 } else { self.reaction.map_or(base, |(face, _)| face) };
+            let gaze = c.ui.input(|i| i.pointer.hover_pos())
+                .filter(|p| button.rect.expand(13. * c.s).contains(*p))
+                .map_or(egui::Vec2::ZERO, |p| {
+                    let delta = (p - c.pos(x, TRACK_CENTER)) / c.s;
+                    egui::vec2((delta.x / 23.).clamp(-1., 1.), (delta.y / 14.).clamp(-1., 1.))
+                });
+            let pose = self.motion.sample(time, expression, gaze, held, animate);
+            if pose.moving { c.ui.ctx().request_repaint_after(Duration::from_millis(16)); }
+            (pose.from, pose.face, pose.mix, pose.gaze, pose.press)
+        } else {
+            (base, base, 1., egui::Vec2::ZERO, 0.)
+        };
+
+        let width = PET_WIDTH + press * 3.;
+        let height = PET_HEIGHT - press * 3.;
+        let left = x - width / 2.;
+        let top = TRACK_CENTER - height / 2.;
+        let (rim, pearl, sole) = match (resting, light_background) {
+            (false, false) => (Color32::from_rgb(146, 204, 168), Color32::from_rgb(232, 251, 238), Color32::from_rgb(119, 173, 149)),
+            (false, true)  => (Color32::from_rgb(76, 123, 104), Color32::from_rgb(215, 240, 223), Color32::from_rgb(91, 139, 115)),
+            (true, false)  => (Color32::from_rgb(213, 172, 125), Color32::from_rgb(255, 239, 216), Color32::from_rgb(191, 152, 112)),
+            (true, true)   => (Color32::from_rgb(145, 109, 80), Color32::from_rgb(251, 236, 214), Color32::from_rgb(154, 116, 82)),
+        };
+        let ctx = c.ui.ctx();
+        let layer = c.painter.layer_id();
+        let first = crate::skin_paint::shape_count(ctx, layer);
+        c.fill(left, top, width, height, height / 2., rim);
+        c.fill(left + 0.85, top + 0.8, width - 1.7, height - 2.4, (height - 2.4) / 2., pearl);
+        // Paint the tucked paws inside the silhouette. They do not move the
+        // visual midpoint down when the body is squeezed over the rail.
+        let step = if animate && shift.phase == "working" { (time as f32 * 2.4).sin() * 0.65 } else { 0. };
+        for (side, lift) in [(-1., step.max(0.)), (1., (-step).max(0.))] {
+            let paw = x + side * width * 0.21;
+            c.fill(paw - 2.2, top + height - 3.4 - lift * 0.45, 4.4, 1.55, 0.8,
+                sole.lerp_to_gamma(pearl, 0.35));
+        }
+        c.path(&[(left + 5.5, top + 5.0), (left + 7.5, top + 3.3), (left + 10.2, top + 2.7)],
+            1.0, Color32::from_white_alpha(205));
+        crate::skin_paint::tone_since(ctx, layer, first, |color, _| color);
+        let face_rect = c.rect(x - 17.3, TRACK_CENTER - 9., 34.6, 18.);
+        crate::dabai_face::on_progress(c, face_rect, from, face, mix, time, gaze);
+    }
 }
 
 #[derive(Default)]
@@ -404,19 +491,20 @@ impl App {
         let rolling=self.payroll.roll.update(money(s.earned_at(now)),self.t,crate::bar_layout::animations_enabled());
         c.centered_text(44.0,48.0,"今日已赚",11.0,W::Regular,theme::GRAY,H::Left);
         self.payroll.roll.draw(c,rolling);
-        let working=s.phase=="working";
-        let rest=s.phase.ends_with("break");
-        let status_ink=if rest{Color32::from_rgb(242,183,112)}else{ACCENT};
-        let status=s.state_name();
-        let status_width=c.text_w(status,11.,W::Semibold);
-        c.circle(367.-status_width,48.,2.4,status_ink);
-        c.centered_text(373.,48.,status,11.,W::Semibold,status_ink,H::Right);
+        let dark_ink = self.island_palette().is_some_and(|palette| palette.ink[0] < 128);
+        let state_ink = match s.phase.as_str() {
+            "working" | "done" => ACCENT,
+            "paid-break" | "unpaid-break" | "day-off" => Color32::from_rgb(242, 183, 112),
+            _ => theme::GRAY,
+        };
+        c.centered_text(TRACK_RIGHT, 48., s.state_name(), 11., W::Semibold, state_ink, H::Right);
         if s.active {c.centered_text(373.,75.,&format!("时薪 ¥{}",money(s.rate*3600.)),11.,W::Regular,theme::GRAY,H::Right);}
         let span=(s.shift_end-s.shift_start).max(1) as f32;
         let progress=if s.phase=="day-off"{0.0}else{((now-s.shift_start) as f32/span).clamp(0.,1.)};
-        let (left,rail,y)=(44.,290.,109.);
-        c.fill(left,y,rail,6.,3.,theme::TRACK);
-        if progress>0.{c.fill(left,y,rail*progress,6.,3.,ACCENT);}
+        let (left, right, y, thickness) = (TRACK_LEFT, TRACK_RIGHT, TRACK_CENTER - TRACK_HEIGHT / 2., TRACK_HEIGHT);
+        let rail = right - left;
+        c.fill(left,y,rail,thickness,thickness/2.,theme::TRACK);
+        if progress>0. { c.fill(left,y,rail*progress,thickness,thickness/2.,ACCENT); }
         for pause in &s.breaks{
             let start=((s.shift_origin+pause.from-s.shift_start) as f32/span).clamp(0.,1.);
             let end=((s.shift_origin+pause.to-s.shift_start) as f32/span).clamp(0.,1.);
@@ -424,19 +512,11 @@ impl App {
             let width=(end-start)*rail;
             if width<=0.{continue;}
             let tint=if pause.paid{Color32::from_rgb(102,155,140)}else{Color32::from_rgb(164,119,75)};
-            c.fill(x,y,width,6.,1.,tint);
-            let clipped=c.clipped(x,y,width,6.);
-            let mut mark=x-2.;while mark<x+width {clipped.seg((mark,y+6.),(mark+4.,y),1.,Color32::from_white_alpha(85));mark+=6.;}
+            c.fill(x,y,width,thickness,1.,tint);
+            let clipped=c.clipped(x,y,width,thickness);
+            let mut mark=x-2.;while mark<x+width {clipped.seg((mark,y+thickness),(mark+3.,y),1.,Color32::from_white_alpha(85));mark+=6.;}
         }
-        c.centered_text(373.,y+3.,&format!("{:.0}%",progress*100.),11.,W::Semibold,status_ink,H::Right);
-        let marker=(left+progress*rail).clamp(left+9.,left+rail-9.);
-        let hit=c.hit(marker-13.,y-11.,26.,25.,"payroll-dabai").on_hover_text(format!("{} · 班次已过 {:.0}%",status,progress*100.));
-        if hit.clicked(){self.payroll.pet_until=self.t+1.3;c.ui.ctx().request_repaint_after(Duration::from_millis(1320));}
-        let face=if self.t<self.payroll.pet_until {3}else if working {12}else if rest {14}else if s.phase=="done"{22}else{0};
-        c.fill(marker-14.,y-8.,28.,20.,9.,status_ink);
-        c.fill(marker-13.,y-7.,26.,18.,8.,Color32::from_rgb(23,41,35));
-        let avatar=c.shifted(0.,y+2.-15.5);
-        crate::dabai_face::paint(&avatar.scaled(marker,15.5,0.67),marker,face,self.t,false);
+        self.payroll.portrait.draw(c, s, self.t, dark_ink, progress);
         c.centered_text(
             44.0,
             130.0,
@@ -575,6 +655,89 @@ impl App {
 mod tests {
     use super::*;
     fn time(s: &str) -> i64 { chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp() }
+    #[test]
+    fn capsule_desk_payroll_dabai_tracks_press_and_greets_on_click() {
+        let ctx = egui::Context::default();
+        theme::load_fonts(&ctx);
+        let mut pet = PayPortrait::default();
+        let working = Summary { phase: "working".into(), ..Default::default() };
+        let mut time = 0.;
+        let mut frame = |pet: &mut PayPortrait, state: &Summary, progress: f32, pos: Option<egui::Pos2>, press: Option<bool>| {
+            time += 1. / 60.;
+            let mut events = pos.map_or_else(|| vec![egui::Event::PointerGone], |p| vec![egui::Event::PointerMoved(p)]);
+            if let (Some(pos), Some(pressed)) = (pos, press) {
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE });
+            }
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(419.,160.));
+            let mut target = egui::Rect::NOTHING;
+            let frame = ctx.run(egui::RawInput { screen_rect: Some(rect), events,
+                time: Some(time), focused: true, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    pet.draw(&Card::new(ui, egui::Pos2::ZERO, rect), state, time, false, progress);
+                    // end_pass swaps this_pass and prev_pass. Inspect the hit
+                    // rectangle now, in the same pass as the new progress.
+                    target = ctx.read_response(egui::Id::new(("card", true, "payroll-dabai"))).unwrap().interact_rect;
+                });
+            });
+            let eyes = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == egui::TextureId::default() && m.vertices.len() >= 48
+                    => Some(m.calc_bounds()),
+                _ => None,
+            }).fold(egui::Rect::NOTHING, |a,b|a.union(b));
+            let body = frame.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if (37.0..43.0).contains(&r.rect.width()) && r.rect.height() > 14.
+                    => Some(r.rect),
+                _ => None,
+            }).expect("complete Dabai capsule body");
+            (eyes, body, target)
+        };
+        let still = frame(&mut pet,&working,0.5,None,None);
+        assert!(still.0.width() > 18. && still.0.height() > 3. && still.1.contains_rect(still.0));
+        let cursor = Some(still.1.center() + egui::vec2(13., 0.));
+        let mut looking = still;
+        for _ in 0..28 { looking = frame(&mut pet,&working,0.5,cursor,None); }
+        frame(&mut pet,&working,0.5,cursor,Some(true));
+        let mut down = looking;
+        for _ in 0..28 { down = frame(&mut pet,&working,0.5,cursor,None); }
+        if crate::bar_layout::animations_enabled() && ctx.style().animation_time > 0. {
+            assert!(looking.0.center().x > still.0.center().x + 0.35, "the gaze follows the real pointer");
+            assert!(down.1.width() > looking.1.width() + 1. && down.1.height() < looking.1.height() - 1.,
+                "holding squeezes the whole soft body");
+            assert!(down.1.center().distance(looking.1.center()) < 0.5, "the body squeezes about the track center");
+        }
+        frame(&mut pet,&working,0.5,cursor,Some(false));
+        // A separate, deliberate short click, then a second click before the
+        // double-click timeout. Both are delivered through the real response.
+        for _ in 0..36 { frame(&mut pet,&working,0.5,cursor,None); }
+        frame(&mut pet,&working,0.5,cursor,Some(true));
+        frame(&mut pet,&working,0.5,cursor,Some(false));
+        assert_eq!(pet.reaction.map(|(face,_)|face),Some(3));
+        frame(&mut pet,&working,0.5,cursor,Some(true));
+        frame(&mut pet,&working,0.5,cursor,Some(false));
+        assert_eq!(pet.reaction.map(|(face,_)|face),Some(20));
+        for _ in 0..102 { frame(&mut pet,&working,0.5,None,None); }
+        assert!(pet.reaction.is_none());
+        for phase in ["working", "unpaid-break", "done"] {
+            let shift = Summary { phase: phase.into(), ..Default::default() };
+            for progress in [0.0, 0.25, 0.50, 0.75, 1.0] {
+                let center = egui::pos2(TRACK_LEFT + progress * (TRACK_RIGHT - TRACK_LEFT), TRACK_CENTER);
+                let (_, idle, target) = frame(&mut pet, &shift, progress, None, None);
+                assert!(idle.center().distance(center) < 0.5, "{phase} at {progress}: {idle:?}");
+                assert!(idle.left() > 0. && idle.right() < crate::app::PW);
+                assert!(target.center().distance(center) < 0.5, "hit box {target:?}, center {center:?}");
+                frame(&mut pet, &shift, progress, Some(center), Some(true));
+                for _ in 0..18 {
+                    let (_, pressed, target) = frame(&mut pet, &shift, progress, Some(center), None);
+                    assert!(pressed.center().distance(center) < 0.5,
+                        "squeezing {phase} at {progress} shifted the body off the rail");
+                    assert!(target.center().distance(center) < 0.5);
+                    assert!(pressed.left() > 0. && pressed.right() < crate::app::PW);
+                }
+                frame(&mut pet, &shift, progress, Some(center), Some(false));
+            }
+        }
+    }
     #[test]
     fn capsule_desk_rotating_payroll_keeps_every_slot_fixed() {
         use crate::bar_layout::{Layout,PAYROLL,BLUETOOTH,CLOCK,DEFAULT_ORDER,GROUP_GAP};

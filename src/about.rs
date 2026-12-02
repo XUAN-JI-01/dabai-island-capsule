@@ -5,63 +5,24 @@ use crate::{
     updates,
 };
 use eframe::egui::{self, RichText};
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
-
-#[derive(Default)]
 pub(crate) struct About {
-    request: Option<mpsc::Receiver<Result<Option<String>, String>>>,
-    last: Option<Instant>,
-    result: Option<Result<Option<String>, String>>,
+    updates: updates::State,
     diagnostic: String,
 }
-impl About {
-    fn check(&mut self, ctx: &egui::Context) {
-        if self.request.is_some() {
-            return;
+
+impl Default for About {
+    fn default() -> Self {
+        Self {
+            updates: updates::State::load(crate::model::config_dir().join("update-check.json")),
+            diagnostic: String::new(),
         }
-        let (tx, rx) = mpsc::channel();
-        self.last = Some(Instant::now());
-        self.request = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(updates::stable_version());
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            ctx.request_repaint();
-        });
     }
+}
+
+impl About {
     pub(crate) fn tick(&mut self, ctx: &egui::Context, automatic: bool) {
-        if let Some(rx) = &self.request {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.result = Some(result);
-                    self.request = None;
-                    ctx.request_repaint();
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.result = Some(Err(crate::tr!(
-                        "检查已中断，可再次检查。",
-                        "The check stopped. Try again."
-                    )
-                    .into()));
-                    self.request = None;
-                }
-                _ => {}
-            }
-        }
-        if automatic && self.request.is_none() {
-            let interval = Duration::from_secs(3 * 3600);
-            let remaining = self.last.map_or(Duration::ZERO, |last| {
-                interval.saturating_sub(last.elapsed())
-            });
-            if remaining.is_zero() {
-                self.check(ctx);
-            } else {
-                ctx.request_repaint_after(remaining);
-            }
-        }
+        self.updates.poll_with_auto(ctx, automatic);
+        self.updates.dialog_ui(ctx);
     }
 }
 
@@ -113,43 +74,15 @@ impl App {
             settings_hint(
                 ui,
                 crate::tr!(
-                    "开启后每 3 小时检查 GitHub 正式版，可在发布页下载安装包。",
-                    "Check GitHub every three hours. Installers are available from Releases."
+                    "每 3 小时检查 GitHub 正式版。发现新版后可在这里下载安装，保留本机设置和记录。",
+                    "Check GitHub every three hours. Install updates here and keep your local settings and history."
                 ),
             );
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        self.about.request.is_none(),
-                        egui::Button::new(crate::tr!("检查更新", "Check for Updates")),
-                    )
-                    .clicked()
-                {
-                    self.about.check(ui.ctx());
-                }
-                if ui
-                    .link(crate::tr!("GitHub 发布页", "GitHub Releases"))
-                    .clicked()
-                {
-                    self.pending.push(Cmd::OpenUrl(format!("{repo}/releases")));
-                }
-                if self.about.request.is_some() {
-                    ui.weak(crate::tr!("正在检查…", "Checking…"));
-                } else if let Some(result) = &self.about.result {
-                    match result {
-                        Ok(Some(version)) => {
-                            ui.strong(crate::tr!("发现新版本 {version}","New version {version}";));
-                        }
-                        Ok(None) => {
-                            ui.weak(crate::tr!("已是最新正式版本", "Up to date"));
-                        }
-                        Err(err) => {
-                            ui.weak(err);
-                        }
-                    }
-                }
-            });
+            self.about.updates.ui(ui);
+            if ui.link(crate::tr!("GitHub 发布页", "GitHub Releases")).clicked() {
+                self.pending.push(Cmd::OpenUrl(format!("{repo}/releases")));
+            }
         });
         settings_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {

@@ -9,7 +9,6 @@ pub(crate) const MESSAGE_BANNER:(f32,f32)=(380.0,60.0);
 const ACCENT:Color32=Color32::from_rgb(140,192,252);
 const GREEN:Color32=Color32::from_rgb(112,218,170);
 const AMBER:Color32=Color32::from_rgb(246,182,108);
-const PINK:Color32=Color32::from_rgb(231,163,205);
 const TABS:[&str;12]=["music-2","timer","heart-pulse","folder-input","list-checks","mail","gauge","calendar-days","cloud-sun","activity","bluetooth","coins"];
 
 pub(crate) fn icon(c:&Card,key:&str,x:f32,y:f32,size:f32,color:Color32){
@@ -27,6 +26,43 @@ fn icon_button(c:&Card,key:&str,label:&str,id:impl std::hash::Hash,x:f32,active:
     icon(c,key,x+4.0,8.0,15.0,if active{tint}else{theme::WHITE});
     c.live&&b.clicked()
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboxAction { Read, Clear }
+
+fn inbox_toolbar(ui: &mut egui::Ui, id: &str, can_read: bool, can_clear: bool, left: impl FnOnce(&mut egui::Ui)) -> Option<InboxAction> {
+    const SIZE: f32 = 25.0;
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), SIZE), egui::Sense::hover());
+    let mut content = row;
+    content.set_right((row.right() - 2.0 * SIZE - 9.0).max(row.left()));
+    let mut lead = ui.new_child(egui::UiBuilder::new().id_salt((id, "filters")).max_rect(content)
+        .layout(egui::Layout::top_down(egui::Align::Min)));
+    lead.spacing_mut().interact_size.y = SIZE;
+    lead.set_clip_rect(content.intersect(ui.clip_rect()));
+    left(&mut lead);
+    let mut picked = None;
+    for (key, name, action, enabled, dx) in [
+        ("check-check", "全部标为已读", InboxAction::Read, can_read, SIZE + 3.0),
+        ("trash-2", "清空全部提醒", InboxAction::Clear, can_clear, 0.0),
+    ] {
+        let right = row.right() - dx;
+        let rect = egui::Rect::from_min_size(egui::pos2(right - SIZE, row.top()), egui::Vec2::splat(SIZE));
+        let enabled = enabled && ui.is_enabled();
+        let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let mut button = ui.interact(rect, ui.id().with((id, key)), sense);
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+        if enabled {
+            button = button.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if button.hovered() || button.has_focus() {
+                ui.painter().rect_filled(rect, 6.0, Color32::from_white_alpha(24));
+            }
+        }
+        let card = Card::new(ui, rect.center(), ui.clip_rect());
+        icon(&card, key, -7.5, -7.5, 15.0, if enabled { theme::WHITE } else { theme::DIM.gamma_multiply(0.64) });
+        if button.on_hover_text(name).clicked() && enabled { picked = Some(action); }
+    }
+    picked
+}
+
 fn region(c:&Card,id:impl std::hash::Hash,top:f32,bottom:f32)->egui::Ui{
     let rect=c.rect(20.0,top,379.0,(bottom-top).max(1.0));
     let mut ui=egui::Ui::new(c.ui.ctx().clone(),egui::Id::new(id),egui::UiBuilder::new().max_rect(rect).layer_id(c.painter.layer_id()).style(c.ui.style().clone()));
@@ -73,9 +109,6 @@ fn message_tint(source:&str)->Color32{
         else if s.contains("邮箱")||s.contains("邮件")||s.contains("mail")||s.contains("outlook"){[91,165,243]}
         else{[163,173,202]};
     Color32::from_rgb(rgb[0],rgb[1],rgb[2])
-}
-fn stage_color(s:Stage)->Color32{
-    match s {Stage::Running=>GREEN,Stage::Waiting=>PINK,Stage::Approval=>AMBER,Stage::Failed=>theme::RED_TOP,_=>theme::GRAY}
 }
 fn page_icon(app:&App,page:usize)->&'static str{
     if let Some(key)=TABS.get(page){return key;}
@@ -140,16 +173,14 @@ impl App {
 
         let alert=self.desk.activity_alert.take();
         let prefs=&self.settings.dabai;
-        let agent_popup=matches!(alert,Some(Stage::Waiting|Stage::Approval))&&prefs.popup_wait
-            || matches!(alert,Some(Stage::Complete|Stage::Failed))&&prefs.popup_done;
-        if quiet||!self.settings.notifications||!prefs.agent||!prefs.reply_popup{
+        let agent_popup=alert==Some(Stage::Approval)&&prefs.popup_wait;
+        if quiet||!self.settings.notifications||!prefs.agent||!(prefs.reply_popup||prefs.popup_done){
             self.desk.reply_queue.clear();
         }
-        if quiet{self.desk.reveal_reply=false;}
         let can_show_reply=!self.settings_open && !self.is_editing() && self.desk.approvals.is_empty()
             && self.desk.pending.is_none() && self.desk.message_focus.is_none()
             && (!self.open || self.desk.reply_selected.is_none() || self.desk.view!=View::Agent);
-        if !quiet && prefs.agent && prefs.agent_sound && matches!(alert,Some(Stage::Running|Stage::Waiting|Stage::Complete|Stage::Failed|Stage::Approval)){
+        if !quiet && self.settings.notifications && prefs.agent && prefs.agent_sound && matches!(alert,Some(Stage::Complete|Stage::Approval)){
             #[cfg(all(windows,not(test)))] crate::tray::play_health_sound();
         }
         if can_show_reply && !self.desk.reply_queue.is_empty(){
@@ -158,7 +189,7 @@ impl App {
                 self.dabai.hidden=false;self.dabai.peek=None;self.desk.select_reply(id);self.reveal_unread();
                 self.forced_open_until=self.t+6.0;
             }
-        }else if !quiet && prefs.agent && !self.open && self.desk.pending.is_none() && self.desk.message_focus.is_none()
+        }else if !quiet && self.settings.notifications && prefs.agent && !self.open && self.desk.pending.is_none() && self.desk.message_focus.is_none()
             && (agent_popup || (prefs.popup_wait && previous_approval.is_none() && self.desk.approval.is_some())){
             self.desk.view=View::Agent;self.desk.reply_selected=None;self.desk.setup=false;self.desk.overflow=false;self.reveal_unread();
         }
@@ -306,7 +337,7 @@ impl App {
         }
     }
     pub(crate) fn draw_agent(&mut self,c:&Card){
-        let height=self.desk.height(self.settings.notification_preview);
+        let height=self.desk.height();
         if self.desk.connections.is_none(){self.desk.detect_connections();}
         let connections=self.desk.connections.clone().unwrap_or_default();
         if self.desk.setup{
@@ -391,7 +422,6 @@ impl App {
                 let agent=r.agent;
                 let session=r.session.clone();
                 let selected=r.id;
-                let visible=self.settings.notification_preview||self.desk.reveal_reply;
                 let mut back=false;let mut jump=false;let mut compose=false;let mut remove=None;
                 self.agent_balances(&mut ui);
                 ui.horizontal(|ui|{
@@ -406,37 +436,37 @@ impl App {
                 });
                 if !self.desk.jump_feedback.is_empty(){wrap(&mut ui,&self.desk.jump_feedback,11.,AMBER);}
                 ui.separator();
-                if visible{
-                    ScrollArea::vertical().id_salt(("agent-history",agent.key(),&session)).show(&mut ui,|ui|{
-                        for reply in self.desk.replies.iter().filter(|other|other.agent==agent && other.session==session
-                            && (self.settings.notification_preview || other.id==selected)){
-                            if agent_list::reply_item(ui,reply){remove=Some(reply.id);}
-                        }
-                    });
-                }else{
-                    ui.label(heading("收到一条 AI 回复"));
-                    if chip(&mut ui,"查看本条回复",false).clicked(){self.desk.reveal_reply=true;}
-                }
-                if back{self.desk.reply_selected=None;self.desk.reveal_reply=false;}
+                let mut replies:Vec<_>=self.desk.replies.iter()
+                    .filter(|r|r.agent==agent && r.session==session).collect();
+                replies.sort_by_key(|r|(r.id!=selected,std::cmp::Reverse(r.at)));
+                ScrollArea::vertical().id_salt(("agent-history",agent.key(),&session,selected)).show(&mut ui,|ui|{
+                    for reply in replies {
+                        if agent_list::reply_item(ui,reply){remove=Some(reply.id);}
+                    }
+                });
+                if back{self.desk.reply_selected=None;}
                 if let Some(id)=remove{self.desk.dismiss_reply(id);}
                 if jump{self.desk.open_thread(agent,&session,ui.ctx());}
                 if compose{self.desk.begin_reply(agent,session);}
                 return;
             }
         }
-        let count=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)).count();
+        let count=self.desk.answered_sessions().filter(|(s,_,_)|self.settings.dabai.enabled(s.event.agent)).count();
         ui.horizontal(|ui|{
             ui.label(heading("AI 会话").size(15.0));
             if count>0{
-                let waiting=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)&&matches!(s.event.stage,Stage::Approval|Stage::Waiting)).count();
-                ui.label(small(if waiting>0{format!("{waiting} 个待回应")}else{format!("最近 {count} 个")},theme::GRAY));
+                ui.label(small(format!("{count} 个对话"),theme::GRAY));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                 if chip(ui,"接入工具",false).clicked(){self.desk.setup=true;self.desk.detect_connections();}
             });
         });
         ui.add_space(2.0);
-        self.agent_balances(&mut ui);
+        let can_read = self.desk.replies.iter().any(|r| self.desk.dismissed.unread(r.agent, &r.session, r.at));
+        let can_clear = !self.desk.replies.is_empty();
+        if let Some(action) = inbox_toolbar(&mut ui, "agent-actions", can_read, can_clear, |left| self.agent_balances(left)) {
+            self.desk.read_all_agents(action == InboxAction::Clear);
+        }
         ui.add_space(3.0);
         if !self.desk.approvals.is_empty(){
             let mut choice=None;let mut selected=self.desk.approval;
@@ -468,6 +498,7 @@ impl App {
             if let Some(id)=desktop{if chip(&mut ui,"豆包 · 查看桌面通知",false).clicked(){self.desk.select_message(id);self.desk.mark_read(id);}}
         }
         if count==0 {
+            if !self.desk.approvals.is_empty() {return;}
             let detected:Vec<_>=connections.iter().filter(|(a,s)|s.connectable()&&self.settings.dabai.enabled(*a)).map(|(a,_)|a.name()).collect();
             let configured=connections.iter().any(|(a,s)|*s==Connection::Configured&&self.settings.dabai.enabled(*a));
             ui.separator();
@@ -478,14 +509,13 @@ impl App {
                 ui.add_space(3.0);
                 if connect_button(&mut ui,"连接已检测工具").clicked(){self.desk.connect_detected(&self.settings.dabai);}
             }else if configured{
-                ui.label(heading("等待新会话"));
+                ui.label(heading("等待最终答复"));
                 if self.desk.connection_feedback.is_empty(){
-                    let hint=if self.settings.dabai.local_activity{"在 Codex 或 WorkBuddy 运行任务，岛上就会显示状态。"}else{"在已连接的工具中新开会话，运行进度会显示在这里。"};
-                    wrap(&mut ui,hint,11.5,theme::GRAY);
+                    wrap(&mut ui,"已连接工具的主对话完成后，最终答复会显示在这里。",11.5,theme::GRAY);
                 }
             }else{
                 ui.label(heading("连接你的 AI 工具"));
-                wrap(&mut ui,"选择常用的工具，即可在岛上查看会话进度。",11.5,theme::GRAY);
+                wrap(&mut ui,"选择常用的工具，在岛上接收主对话的最终答复。",11.5,theme::GRAY);
                 if connect_button(&mut ui,"选择工具").clicked(){self.desk.setup=true;}
             }
             if !self.desk.connection_feedback.is_empty(){wrap(&mut ui,&self.desk.connection_feedback,11.0,ACCENT);}
@@ -496,22 +526,32 @@ impl App {
             let mut compose=None;
             let mut delete=None;
             ScrollArea::vertical().id_salt("desk-sessions").show(&mut ui,|ui|{
-                let mut rows:Vec<_>=self.desk.sessions.iter().filter(|s|self.settings.dabai.enabled(s.event.agent)).collect();
-                if self.settings.dabai.first_seen_sort {rows.sort_by_key(|row|row.first);}else if self.settings.dabai.status_first {rows.sort_by_key(|row|match row.event.stage{Stage::Approval=>0,Stage::Waiting=>1,Stage::Running=>2,Stage::Ready=>3,_=>4});}
+                let mut rows:Vec<_>=self.desk.answered_sessions().filter(|(s,_,_)|self.settings.dabai.enabled(s.event.agent)).collect();
+                if self.settings.dabai.first_seen_sort {
+                    rows.sort_by_key(|(s,_,_)|s.first);
+                } else {
+                    rows.sort_by_key(|(row, latest, _)| {
+                        let read = self.settings.dabai.status_first && !self.desk.dismissed.unread(row.event.agent, &row.event.session, latest.at);
+                        (read,std::cmp::Reverse(latest.at))
+                    });
+                }
                 let group=self.settings.dabai.group_sessions;
-                let group_name=|row:&crate::capsule_desk::Session|match group{1=>row.event.agent.name().to_owned(),2=>if !self.settings.notification_preview{"项目".into()}else if row.event.workspace.is_empty(){"其他项目".into()}else{row.event.workspace.clone()},_=>String::new()};
-                if group!=0{rows.sort_by_key(|r|group_name(r));}
+                let group_name=|row:&crate::capsule_desk::Session| match group {
+                    1=>row.event.agent.name().to_owned(),
+                    2 if row.event.workspace.is_empty()=>"其他项目".into(),
+                    2=>row.event.workspace.clone(),
+                    _=>String::new(),
+                };
+                if group!=0{rows.sort_by_key(|(row,_,_)|group_name(row));}
                 let mut last=None;
-                for row in rows{
+                for (row,latest,count) in rows{
                     if group!=0 {
                         let name=group_name(row);
                         if last.as_ref()!=Some(&name){ui.add_space(3.0);ui.label(small(&name,ACCENT));last=Some(name);}
                     }
                     let e=&row.event;
-                    let mut replies=self.desk.replies.iter().filter(|r|r.agent==e.agent && r.session==e.session);
-                    let latest=replies.next();
-                    let count=usize::from(latest.is_some())+replies.count();
-                    match agent_list::row(ui,row,latest,count,self.settings.notification_preview){
+                    let unread=self.desk.dismissed.unread(e.agent,&e.session,latest.at);
+                    match agent_list::row(ui,row,latest,count,unread){
                         Some(agent_list::Action::Open)=>jump=Some((e.agent,e.session.clone())),
                         Some(agent_list::Action::History(id))=>selected_reply=Some(id),
                         Some(agent_list::Action::Reply)=>compose=Some((e.agent,e.session.clone())),
@@ -522,12 +562,18 @@ impl App {
             });
             if let Some((agent,id))=delete{self.desk.dismiss_thread(agent,&id);}
             if let Some((agent,id))=compose{self.desk.begin_reply(agent,id);}
-            if let Some(id)=selected_reply{self.desk.jump_feedback.clear();self.desk.select_reply(id);}
-            if let Some((agent,id))=jump{self.desk.open_thread(agent,&id,ui.ctx());}
+            if let Some(id)=selected_reply{
+                if let Some(reply)=self.desk.replies.iter().find(|r|r.id==id) {
+                    let (agent,session)=(reply.agent,reply.session.clone());
+                    self.desk.read_agent_thread(agent,&session);
+                }
+                self.desk.jump_feedback.clear();self.desk.select_reply(id);
+            }
+            if let Some((agent,id))=jump{self.desk.read_agent_thread(agent,&id);self.desk.open_thread(agent,&id,ui.ctx());}
         }
     }
     pub(crate) fn draw_messages(&mut self,c:&Card,cmds:&mut Vec<Cmd>){
-        let h=self.desk.height(false);
+        let h=self.desk.height();
         let mut ui=region(c,"desk-inbox",36.0,h-8.0);
         if let Some(msg)=self.desk.inbox.iter().find(|m|Some(m.id)==self.desk.selected).cloned(){
             let mut open=false;
@@ -572,28 +618,41 @@ impl App {
         }
         let mut others:Vec<_>=self.desk.inbox.iter().filter(|m|message_source(m).is_none()).map(|m|m.source.as_str()).collect();
         others.sort_unstable();others.dedup();
-        ScrollArea::horizontal().id_salt("desk-sources").show(&mut ui,|ui|{ui.horizontal(|ui|{
-            ui.spacing_mut().item_spacing.x=3.;
-            if chip(ui,"全部",self.desk.source.is_none()).clicked(){self.desk.source=None;}
-            for source in &enabled{
-                let unread=self.desk.inbox.iter().filter(|m|m.unread&&message_source(m)==Some(*source)).count();
-                if filter_button(ui,*source,unread,self.desk.source.as_deref()==Some(source.name())){self.desk.source=Some(source.name().into());}
+        let can_read = self.desk.inbox.iter().any(|m| m.unread);
+        let can_clear = !self.desk.inbox.is_empty();
+        let action = inbox_toolbar(&mut ui, "message-actions", can_read, can_clear, |left| {
+            ScrollArea::horizontal().id_salt("desk-sources").auto_shrink([false, true]).show(left, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if crate::message_source::text_filter(ui, "全部", self.desk.source.is_none()) {
+                        self.desk.source = None;
+                    }
+                    for source in &enabled {
+                        let unread = self.desk.inbox.iter().filter(|m| m.unread && message_source(m)==Some(*source)).count();
+                        if filter_button(ui, *source, unread, self.desk.source.as_deref()==Some(source.name())) {
+                            self.desk.source = Some(source.name().into());
+                        }
+                    }
+                    for name in others {
+                        if crate::message_source::text_filter(ui, name, self.desk.source.as_deref()==Some(name)) {
+                            self.desk.source = Some(name.into());
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(action) = action {
+            match action {
+                InboxAction::Read => self.desk.read_all_messages(),
+                InboxAction::Clear => self.desk.clear_inbox(),
             }
-            for name in others{if chip(ui,name,self.desk.source.as_deref()==Some(name)).clicked(){self.desk.source=Some(name.into());}}
-        });});
-        ui.add_space(2.);
+            self.dabai.peek = None;
+        }
+        ui.add_space(4.0);
         let filter=self.desk.source.clone();
         let matches=|m:&crate::capsule_desk::Message|message_source(m).is_none_or(|s|enabled.contains(&s))&&filter.as_deref().is_none_or(|name|m.source==name);
         let has_rows=self.desk.inbox.iter().any(matches);
-        ui.horizontal(|ui|{
-            if filter.as_deref()==Some("邮件")&&chip(ui,"打开收件箱",false).clicked(){self.show_page(5);}
-            if self.desk.inbox.iter().any(|m|matches(m)&&m.unread) && chip(ui,if filter.is_some(){"此来源已读"}else{"全部已读"},false).clicked(){self.desk.read_filter();}
-            if !self.desk.inbox.is_empty() && chip(ui,"全部清除",false).on_hover_text("清空岛上所有来源的消息").clicked(){
-                self.desk.clear_inbox();
-                self.dabai.peek=None;
-                return;
-            }
-        });
+        if filter.as_deref()==Some("邮件") && chip(&mut ui,"打开收件箱",false).clicked(){self.show_page(5);}
         if !has_rows{
             ui.add_space(5.);
             ui.label(heading(if let Some(name)=&filter{format!("{name}暂无新消息")}else{"尚无新消息".into()}));

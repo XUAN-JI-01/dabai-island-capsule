@@ -1,89 +1,177 @@
-param([Parameter(Mandatory=$true)][string]$WorkPath, [Parameter(Mandatory=$true)][string]$TargetExe, [int]$ParentProcessId)
+param(
+    [Parameter(Mandatory=$true)][string]$WorkPath,
+    [Parameter(Mandatory=$true)][string]$TargetExe,
+    [int]$ParentProcessId
+)
 $ErrorActionPreference = 'Stop'
-# 更新只使用当前 PowerShell 自带模块，避免继承其他终端版本的模块路径。
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
-$cacheRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Daozai\Updates')).TrimEnd('\')
-$workRoot = [IO.Path]::GetFullPath($WorkPath).TrimEnd('\')
+$product = '大白的岛-灵动胶囊'
+$mainName = "$product.exe"
+$cache = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'DabaiIslandCapsule\Updates')).TrimEnd('\')
+$work = [IO.Path]::GetFullPath($WorkPath).TrimEnd('\')
 $target = [IO.Path]::GetFullPath($TargetExe)
-$targetDir = Split-Path $target -Parent
-$staged = Join-Path $targetDir ('daozai-update-' + [Guid]::NewGuid().ToString('N') + '.exe')
-$backup = Join-Path $workRoot 'previous.exe'
-$replaced = $false
-$exited = $false
+$targetDir = [IO.Path]::GetDirectoryName($target)
+# Embedded at build time from the same file list that creates the portable ZIP.
+$payload = @'
+@DABAI_PAYLOAD@
+'@ -split '\r?\n'
+$stage = $null
+$cacheValidated = $false
+$parentExited = $false
+$rollbackOk = $true
+$mutex = $null
+$ownsMutex = $false
+$changed = [Collections.Generic.List[object]]::new()
+
 function Assert-PlainPath([string]$PathToCheck) {
-    $ancestor = [IO.Path]::GetFullPath($PathToCheck)
-    while ($ancestor) {
-        if ((Test-Path -LiteralPath $ancestor) -and ((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw '更新目录不能包含目录链接。' }
-        $ancestor = Split-Path $ancestor -Parent
+    $p = [IO.Path]::GetFullPath($PathToCheck)
+    while ($p) {
+        if ((Test-Path -LiteralPath $p) -and ((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '更新目录包含不受支持的目录链接。'
+        }
+        $parent = [IO.Directory]::GetParent($p)
+        $p = if ($parent) { $parent.FullName } else { $null }
     }
 }
+
+function Move-AtomicFile([string]$From, [string]$To) {
+    # Keep the old file in place during the bounded wait. Scanning an executable can temporarily
+    # deny its replacement even after the parent exited and the file is readable and writable.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $delay = 100
+    while ($true) {
+        if ([DabaiUpdateFiles]::MoveFileEx($From, $To, 9)) { return }
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $remaining = 20000 - $clock.ElapsedMilliseconds
+        if ($code -notin 5,32,33 -or $remaining -le 0) {
+            $detail = [ComponentModel.Win32Exception]::new($code).Message
+            $name = [IO.Path]::GetFileName($To)
+            throw [ComponentModel.Win32Exception]::new($code, "无法替换 $name（Windows $code，$detail）。")
+        }
+        Start-Sleep -Milliseconds ([Math]::Min([long]$delay, $remaining))
+        $delay = [Math]::Min(1000, $delay * 2)
+    }
+}
+
 try {
-    if (-not $workRoot.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '更新缓存目录无效。' }
-    Assert-PlainPath $workRoot
+    if (-not [string]::Equals([IO.Path]::GetDirectoryName($work), $cache, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($work) -notmatch '^update-\d+-\d+$') { throw '更新缓存目录无效。' }
+    Assert-PlainPath $work
+    $cacheValidated = $true
     Assert-PlainPath $target
-    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw '找不到当前程序。' }
-    $version = (Get-Content -LiteralPath (Join-Path $workRoot 'version.txt') -Raw).Trim()
-    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '更新版本号无效。' }
-    $archive = Join-Path $workRoot 'update.zip'
-    $expectedHash = (Get-Content -LiteralPath (Join-Path $workRoot 'hash.txt') -Raw).Trim()
-    if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expectedHash) { throw '更新包校验失败。' }
+    $old = [Diagnostics.FileVersionInfo]::GetVersionInfo($target)
+    if ($old.InternalName -cne 'DabaiIsland' -or $old.ProductName -cne $product) { throw '目标不是大白的岛程序。' }
+    $version = [IO.File]::ReadAllText((Join-Path $work 'version.txt')).Trim()
+    if ($version -notmatch '^\d+\.\d+\.\d+$' -or [version]"$version.0" -le [version]$old.FileVersion) { throw '更新版本号无效。' }
+    $archive = Join-Path $work 'update.zip'
+    $hash = [IO.File]::ReadAllText((Join-Path $work 'hash.txt')).Trim()
+    if ($hash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash) { throw '更新包校验失败。' }
+    $ownsMutex = $false
+    $mutex = [Threading.Mutex]::new($false, 'Local\DabaiIslandCapsuleApplyUpdate')
+    try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+    if (-not $ownsMutex) { throw '已在应用另一个更新。' }
+
+    $stage = Join-Path $targetDir ('.dabai-update-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($stage)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class DabaiUpdateFiles {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool MoveFileEx(string source, string destination, int flags);
+}
+'@
+    $plan = [Collections.Generic.List[object]]::new()
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
-        $name = 'Daozai-v' + $version + '-windows-x64/daozai.exe'
-        $entries = @($zip.Entries | Where-Object {$_.FullName.Replace('\','/') -ceq $name})
-        if ($entries.Count -ne 1 -or $entries[0].Length -gt 200MB) { throw '更新包中缺少唯一的岛仔程序。' }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $staged)
+        $files = @($zip.Entries | Where-Object { $_.Name -ne '' })
+        if ($files.Count -ne $payload.Count) { throw '安装文件清单不匹配，请从发布页下载完整安装包。' }
+        $total = 0L
+        # The parent executable is the commit point. Update other owned files first.
+        foreach ($name in @($payload | Where-Object { $_ -cne $mainName }) + @($mainName)) {
+            $entry = @($files | Where-Object { $_.FullName -ceq "$product/$name" })
+            if ($entry.Count -ne 1) { throw '安装包缺少对应的程序文件。' }
+            $total += $entry[0].Length
+            if ($total -gt 320MB -or $entry[0].Length -gt 200MB) { throw '安装包解压大小异常。' }
+            $dest = if ($name -ceq $mainName) { $target } else { [IO.Path]::GetFullPath((Join-Path $targetDir $name)) }
+            if (-not $dest.StartsWith($targetDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                ($name -cne $mainName -and [string]::Equals($dest, $target, [StringComparison]::OrdinalIgnoreCase))) { throw '安装文件目标无效。' }
+            Assert-PlainPath $dest
+            if ([IO.Directory]::Exists($dest)) { throw '安装路径中存在同名目录。' }
+            $new = Join-Path $stage ("new-" + $plan.Count)
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], $new)
+            if ($name.EndsWith('.exe')) {
+                $meta = [Diagnostics.FileVersionInfo]::GetVersionInfo($new)
+                if ($meta.FileVersion -ne "$version.0" -or $meta.ProductName -cne $product -or $meta.InternalName -cne 'DabaiIsland') {
+                    throw '安装包内程序的产品或版本不匹配。'
+                }
+            }
+            $plan.Add([pscustomobject]@{Destination=$dest; New=$new; Backup=(Join-Path $stage ("old-" + $plan.Count)); HadOriginal=[IO.File]::Exists($dest)})
+        }
     } finally { $zip.Dispose() }
-    $actual = [Diagnostics.FileVersionInfo]::GetVersionInfo($staged).FileVersion
-    if ($actual -ne $version -and $actual -ne "$version.0") { throw '安装包版本不匹配。' }
-    Set-Content -LiteralPath (Join-Path $workRoot 'ready') -Value 'ok'
+    [IO.File]::WriteAllText((Join-Path $work 'ready'), 'ok')
     if ($ParentProcessId -gt 0) {
         $parent = Get-Process -Id $ParentProcessId -ErrorAction SilentlyContinue
-        if ($parent -and -not $parent.WaitForExit(60000)) { throw '岛仔尚未退出，请稍后重试。' }
+        if ($parent -and -not $parent.WaitForExit(60000)) { throw '大白的岛尚未退出。' }
     }
-    $exited = $true
-    # 缓存可能启用 EFS；先复制备份，避免原子替换时跨加密边界移动旧程序。
-    [IO.File]::Copy($target, $backup, $true)
-    [IO.File]::Replace($staged, $target, [NullString]::Value)
-    $replaced = $true
-    Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden
-    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Daozai'
-    $registered = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-    if ($registered -and [string]::Equals($registered.InstallLocation.TrimEnd('\'), $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
-        Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $version -ErrorAction SilentlyContinue
-        # 只统计岛仔自己的文件，软件管家不会把共享安装文件夹的大小算到岛仔头上。
-        $own = @('daozai.exe','Uninstall.exe','LICENSE','THIRD_PARTY_NOTICES.txt') | ForEach-Object { Join-Path $targetDir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
-        $sizeKb = [int][Math]::Ceiling((($own | ForEach-Object { (Get-Item -LiteralPath $_).Length }) | Measure-Object -Sum).Sum / 1KB)
-        if ($sizeKb -gt 0) { Set-ItemProperty -LiteralPath $key -Name EstimatedSize -Value $sizeKb -Type DWord -ErrorAction SilentlyContinue }
-        # 将旧版诊断快捷方式统一指向程序的诊断入口。失败不影响更新。
+    $parentExited = $true
+    # Take all backups before the first replacement. The manifest contains program files only.
+    foreach ($file in $plan) {
+        Assert-PlainPath $file.Destination
+        if ($file.HadOriginal) { [IO.File]::Copy($file.Destination, $file.Backup) }
+    }
+    foreach ($file in $plan) {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file.Destination))
+        Move-AtomicFile $file.New $file.Destination
+        $changed.Add($file)
+    }
+    Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden -ErrorAction Stop
+    # NSIS is 32-bit; a portable copy should never alter an unrelated install's registration.
+    foreach ($view in [Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64) {
+        $hive = $null; $key = $null
         try {
-            $link = Join-Path ([Environment]::GetFolderPath('Programs')) '收集岛仔诊断.lnk'
-            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-            $shortcut.TargetPath = $target; $shortcut.Arguments = '--collect-diagnostics'
-            $shortcut.WorkingDirectory = $targetDir; $shortcut.IconLocation = "$target,0"; $shortcut.Save()
-        } catch { }
-        foreach ($legacy in @('收集岛仔诊断.cmd', 'scripts\collect-diagnostics.ps1')) {
-            try { $path = Join-Path $targetDir $legacy; if (Test-Path -LiteralPath $path -PathType Leaf) { Assert-PlainPath $path; Remove-Item -LiteralPath $path -Force } } catch { }
-        }
-        try { $scripts = Join-Path $targetDir 'scripts'; if ((Test-Path -LiteralPath $scripts) -and -not (Get-ChildItem -LiteralPath $scripts -Force)) { Remove-Item -LiteralPath $scripts -Force } } catch { }
-    }
-    # 只清理已经确认位于专用缓存内的本次更新目录。
-    if ($workRoot.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        try { Assert-PlainPath $workRoot; Remove-Item -LiteralPath $workRoot -Recurse -Force } catch { }
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, $view)
+            $key = $hive.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Uninstall\DabaiIslandCapsule',$true)
+            if ($key -and [string]::Equals(([string]$key.GetValue('InstallLocation')).TrimEnd('\'), $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
+                $key.SetValue('DisplayVersion',$version)
+            }
+        } catch { } finally { if ($key) { $key.Dispose() }; if ($hive) { $hive.Dispose() } }
     }
 } catch {
     $message = $_.Exception.Message
-    if ($replaced -and (Test-Path -LiteralPath $backup)) { [IO.File]::Copy($backup, $target, $true) }
-    if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
-    if (-not $exited) {
-        if ($workRoot.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            [IO.File]::WriteAllText((Join-Path $workRoot 'error.txt'), $message)
-        }
-        exit 1
+    for ($i=$changed.Count-1; $i -ge 0; $i--) {
+        try {
+            $item = $changed[$i]
+            if ($item.HadOriginal) { Move-AtomicFile $item.Backup $item.Destination } else { [IO.File]::Delete($item.Destination) }
+        } catch { $rollbackOk = $false }
     }
-    if ($exited) { Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden }
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show("更新未完成：$message`r`n原版本已保留，可稍后重试或通过浏览器下载。", '岛仔更新') | Out-Null
+    if ($cacheValidated) { [IO.File]::WriteAllText((Join-Path $work 'error.txt'), $message) }
+    if ($parentExited) {
+        if ($rollbackOk) {
+            try { Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden } catch { }
+        } else { $message += "。原程序的备份仍在 $stage" }
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][Windows.Forms.MessageBox]::Show("更新未完成。$message", '大白的岛更新')
+    }
     exit 1
+} finally {
+    if ($stage -and $rollbackOk -and [IO.Directory]::Exists($stage) -and
+        [IO.Path]::GetFileName($stage) -match '^\.dabai-update-[0-9a-f]{32}$' -and
+        [string]::Equals([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)), $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
+        # Staging is flat and contains only files produced by this update.
+        try {
+            foreach ($entry in [IO.Directory]::EnumerateFiles($stage)) {
+                if ([IO.Path]::GetFileName($entry) -match '^(new|old)-\d+$') { [IO.File]::Delete($entry) }
+            }
+            [IO.Directory]::Delete($stage)
+        } catch { }
+    }
+    if ($ownsMutex) { $mutex.ReleaseMutex() }
+    if ($mutex) { $mutex.Dispose() }
 }
+# Clear only the fixed files in the already verified cache folder.
+foreach ($item in 'apply.ps1','update.zip','ready','hash.txt','version.txt') {
+    try { [IO.File]::Delete((Join-Path $work $item)) } catch { }
+}
+try { [IO.Directory]::Delete($work) } catch { }
