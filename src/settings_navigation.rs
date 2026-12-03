@@ -29,6 +29,7 @@ pub(super) fn glyph_for_tab(tab: usize) -> char {
         19 => '\u{e8bd}',        // Message
         20 => '\u{e8c7}',        // PaymentCard
         super::SETTINGS_TAB_HOME => '\u{e80f}', // Home
+        super::SETTINGS_TAB_PRIVACY => '\u{ea18}', // Shield
         _ => '\u{e770}',         // System
     }
 }
@@ -92,6 +93,7 @@ fn keywords(tab: usize) -> &'static str {
         19 => "ai agent 会话 审批 工作台 session approval claude codex workbuddy",
         20 => "实时工资 live pay salary 排班 工资 薪水 薪资 发薪",
         super::SETTINGS_TAB_HOME => "主页 快捷应用 快捷工具 快捷方式 计算器 记事本 资源管理器 home app shortcuts launcher",
+        super::SETTINGS_TAB_PRIVACY => "隐私指示 状态点 指示灯 权限 未读 消息 摄像头 相机 麦克风 位置 定位 颜色 privacy indicators camera microphone location unread colors",
         _ => "",
     }
 }
@@ -104,7 +106,7 @@ fn result_title(tab: usize) -> &'static str {
     }
 }
 
-const SEARCH_TABS: [usize; 20] = [0, 13, 14, 10, super::SETTINGS_TAB_HOME, 19, 6, 7, 1, 2, 3, 4, 5, 8, 11, 20, 12, 15, 16, 9];
+const SEARCH_TABS: [usize; 21] = [0, 13, 14, super::SETTINGS_TAB_PRIVACY, 10, super::SETTINGS_TAB_HOME, 19, 6, 7, 1, 2, 3, 4, 5, 8, 11, 20, 12, 15, 16, 9];
 
 fn matches(query: &str, visible: impl Fn(usize) -> bool) -> Vec<usize> {
     let query = query.trim().to_lowercase();
@@ -235,7 +237,7 @@ pub(super) fn dismiss_search(ctx: &egui::Context) {
     });
 }
 
-pub(super) fn focus_ring(ui: &egui::Ui, response: &egui::Response) {
+pub(crate) fn focus_ring(ui: &egui::Ui, response: &egui::Response) {
     if response.has_focus() {
         use crate::settings_theme::Brush;
         let inner = egui::Stroke::new(1.0_f32, Brush::FocusInner.get(ui.ctx()));
@@ -273,6 +275,8 @@ mod tests {
         assert_eq!(matches("即梦", |_| true), [11]);
         assert_eq!(matches("DINGTALK", |_| true), [6]);
         assert_eq!(matches("  自动避让 ", |_| true), [14]);
+        assert_eq!(matches("麦克风", |_| true), [super::super::SETTINGS_TAB_PRIVACY]);
+        assert_eq!(matches("privacy camera", |_| true), [super::super::SETTINGS_TAB_PRIVACY]);
         assert!(matches("喝水", |tab| tab != 3).is_empty());
         assert_eq!(matches("喝水", |_| true), [3]);
         assert_eq!(matches("番茄", |_| true), [2]);

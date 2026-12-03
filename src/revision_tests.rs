@@ -8,6 +8,8 @@ fn capsule_desk_release_source_circles_and_privacy_grip() {
     h.app.settings.notifications=true;
     h.app.settings.wechat_notifications=true;
     h.app.settings.dabai.inbox_qq=Some(true);
+    h.app.settings.visible_pages[crate::app::BLUETOOTH_PAGE]=true;
+    let mouse=crate::bt::Device{id:"test-mouse".into(),name:"AJAZZ AJ179 V2 MAX".into(),kind:crate::bt::DeviceKind::Mouse,battery:Some(67),..Default::default()};
     let mut raster=crate::preview_raster::Raster::new(WIN_W as usize,WIN_H as usize);
     let win=Rect::from_min_size(Pos2::ZERO,Vec2::new(WIN_W,WIN_H));
     for (client,name) in [(crate::messenger::Messenger::Wechat,"微信"),(crate::messenger::Messenger::Qq,"QQ"),(crate::messenger::Messenger::Wechat,"微信")] {
@@ -22,24 +24,51 @@ fn capsule_desk_release_source_circles_and_privacy_grip() {
         h.t+=1.0/60.0;let mut geometry=None;
         let out=h.ctx.run(egui::RawInput{time:Some(h.t),screen_rect:Some(win),events,focused:true,..Default::default()},|ctx|{
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
-                geometry=Some(h.app.frame(ui,win,&Env{t:h.t,cursor,clock:"17:49:00".into(),today:"2026-11-30".into(),date:"11月30日 周一".into(),..Default::default()}));
+                geometry=Some(h.app.frame(ui,win,&Env{t:h.t,cursor,clock:"12:05:00".into(),today:"2026-12-03".into(),date:"12月3日 周四".into(),
+                    bt:vec![mouse.clone()],bt_ready:true,..Default::default()}));
             });
         });
-        if file==Some("release-circles.png"){
-            let colors=[(252,77,91),(61,211,122),(255,168,61),(78,167,255)];
-            let points=colors.map(|(r,g,b)|out.shapes.iter().find_map(|item|match &item.shape{
-                egui::Shape::Circle(dot) if dot.fill==egui::Color32::from_rgb(r,g,b) && dot.radius<3.0 && item.clip_rect.contains(dot.center)=>Some(dot.center),
+        let geometry=geometry.unwrap();
+        if let Some(name)=file {
+            use crate::dabai::IndicatorKind;
+            let strip=name=="release-grip.png";
+            let card=name=="release-card-indicators.png";
+            let diameter=if strip{5.0}else{7.0};
+            let panel=h.app.island_rect(win,h.app.w.pos,h.app.h.pos);
+            let order=if card {IndicatorKind::VERTICAL} else {IndicatorKind::HORIZONTAL};
+            let points=order.map(|kind|out.shapes.iter().find_map(|item|match &item.shape{
+                egui::Shape::Circle(dot) if dot.fill==h.app.settings.dabai.indicator_colors.color(kind) &&
+                    ((dot.radius*2.0+dot.stroke.width)-diameter).abs()<0.1 && item.clip_rect.contains(dot.center)=>Some(dot.center),
                 _=>None,
-            }).expect("active signal must be painted inside its clip"));
-            assert!(points.windows(2).all(|pair|(pair[1].y-pair[0].y).abs()<0.1 && pair[1].x>pair[0].x));
+            }).unwrap_or_else(||panic!("{name}: signal {kind:?} missing from painted frame")));
+            let span=if strip{8.0}else{12.0};
+            let delta=if card{egui::vec2(0.0,span)}else{egui::vec2(span,0.0)};
+            assert!(points.windows(2).all(|pair|(pair[1]-pair[0]-delta).length()<0.15),"{name}: {points:?}");
+            let close=|a:f32,b:f32|assert!((a-b).abs()<0.22,"{name}: {a} should match {b}");
+            let gap=if strip{5.0}else if card{12.0}else{10.0};
+            close(panel.left()-points[3].x-diameter/2.0,gap);
+            close((points[0].y+points[3].y)/2.0,panel.center().y-if card{8.0}else{0.0});
+            assert!(points.iter().all(|p|geometry.region.contains(*p)));
+            if strip {
+                assert!(geometry.source_hits.is_empty());
+            }else{
+                let source=geometry.source_hits[0];
+                close(source.width(),if card{32.0}else{30.0});
+                close(source.left()-panel.right(),if card{6.0}else{12.0});
+                if card {close(source.top()-panel.top(),4.0);} else {close(source.center().y,panel.center().y);}
+                for pair in geometry.source_hits.windows(2){
+                    let dist=if card{pair[1].top()-pair[0].bottom()}else{pair[1].left()-pair[0].right()};
+                    close(dist,10.0);
+                }
+            }
         }
         raster.update_textures(&out.textures_delta);
         if let (Some(name),Some(dir))=(file,std::env::var_os("CAPSULE_DESK_SHOTS")){
             raster.buf.fill([0.;4]);raster.draw(&h.ctx.tessellate(out.shapes,1.0),1.0);
-            let mut bytes=Vec::new();raster.to_rgba8(&mut bytes);
+            let bytes=transparent_rgba(raster);
             image::save_buffer(std::path::Path::new(&dir).join(name),&bytes,WIN_W as u32,WIN_H as u32,image::ColorType::Rgba8).unwrap();
         }
-        geometry.unwrap()
+        geometry
     };
     for _ in 0..100 {render(&mut h,&mut raster,vec![],None,None);}
     let out=render(&mut h,&mut raster,vec![],None,Some("release-circles.png"));
@@ -55,15 +84,47 @@ fn capsule_desk_release_source_circles_and_privacy_grip() {
     let selected=h.app.desk.selected.unwrap();
     assert_eq!(h.app.desk.inbox.iter().find(|m|m.id==selected).unwrap().source,"QQ");
     assert_eq!(h.app.desk.unread_sources().len(),2);
+    h.app.desk.add("QQ","另一条会话","测试通知二",Target::Windows{client:Some(crate::messenger::Messenger::Qq),unread:None,app_id:String::new(),chat:String::new()},false);
+    h.app.desk.pending=None;
+    h.app.choose_tab(&crate::dabai::Tab::Page(crate::app::BLUETOOTH_PAGE));
+    h.app.show_page(crate::app::BLUETOOTH_PAGE);
+    for _ in 0..95{render(&mut h,&mut raster,vec![],None,None);}
+    let card=render(&mut h,&mut raster,vec![],None,Some("release-card-indicators.png"));
+    assert!(h.app.open);assert_eq!(card.source_hits.len(),3);
+    let last=card.source_hits[2].center();
+    let tap=|pressed|egui::Event::PointerButton{pos:last,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    render(&mut h,&mut raster,vec![egui::Event::PointerMoved(last),tap(true)],Some(last),None);
+    render(&mut h,&mut raster,vec![tap(false)],Some(last),None);
+    assert_eq!(h.app.desk.view,View::Messages);
+    assert_eq!(h.app.desk.inbox.iter().find(|m|Some(m.id)==h.app.desk.selected).unwrap().source,"QQ");
     h.app.settings.minimal=true;
     for _ in 0..430{render(&mut h,&mut raster,vec![],None,None);}
     let grip=render(&mut h,&mut raster,vec![],None,Some("release-grip.png"));
     assert!(grip.source_hits.is_empty());assert!(!h.app.open);
-    let before=crate::activity_indicators::lights(grip.hit,win,crate::model::Dock::Top,true,true,true,7);
-    assert_eq!(before.len(),4);
     h.app.desk.source=None;h.app.desk.read_all_messages();
     assert!(h.app.desk.unread_sources().is_empty());
-    assert_eq!(crate::activity_indicators::lights(grip.hit,win,crate::model::Dock::Top,true,true,false,7).len(),3);
+    h.frame(vec![]);
+    let red=h.app.settings.dabai.indicator_colors.color(crate::dabai::IndicatorKind::Unread);
+    assert!(!h.shapes.iter().any(|item|matches!(&item.shape,egui::Shape::Circle(dot) if dot.fill==red && dot.radius<4.0)));
+    h.app.settings.minimal=false;
+    for index in 0..24 {
+        let name=format!("消息来源 {index}");
+        h.app.desk.add(&name,"测试联系人","测试通知",Target::Windows{
+            client:None,unread:None,app_id:format!("fixture.{index}"),chat:String::new(),
+        },false);
+    }
+    h.app.desk.pending=None;
+    for _ in 0..120{render(&mut h,&mut raster,vec![],None,None);}
+    let crowded=render(&mut h,&mut raster,vec![],None,None);
+    let before=h.app.desk.unread_sources().len();
+    assert!(crowded.source_hits.len()<before);
+    let overflow=crowded.source_hits.last().unwrap().center();
+    let click=|pressed|egui::Event::PointerButton{pos:overflow,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    render(&mut h,&mut raster,vec![egui::Event::PointerMoved(overflow),click(true)],Some(overflow),None);
+    render(&mut h,&mut raster,vec![click(false)],Some(overflow),None);
+    assert_eq!(h.app.desk.view,View::Messages);
+    assert!(h.app.open && h.app.desk.selected.is_none() && h.app.desk.source.is_none());
+    assert_eq!(h.app.desk.unread_sources().len(),before);
 }
 
 #[test]
@@ -139,18 +200,19 @@ fn capsule_desk_foreground_matches_visible_pages_and_explicit_messages() {
 
 #[test]
 fn capsule_desk_indicators_share_centerline_and_keep_content_clear() {
-    use crate::{activity_indicators::lights,model::Dock,privacy_activity::{CAMERA,MICROPHONE,LOCATION}};
+    use crate::{activity_indicators::{layout,Form},model::Dock,privacy_activity::{CAMERA,MICROPHONE,LOCATION}};
     let mut settings=crate::dabai::Preferences::default();
     let screen=Rect::from_min_size(Pos2::ZERO,egui::vec2(450.0,300.0));
     let body=Rect::from_min_size(egui::pos2(100.0,0.0),egui::vec2(180.0,32.0));
     assert_eq!(settings.privacy_mask(),CAMERA|MICROPHONE|LOCATION);
     settings.mic_light=false;
-    let points=lights(body,screen,Dock::Top,false,true,false,settings.privacy_mask());
+    let geometry=layout(body,body,screen,Dock::Top,Form::Capsule,false,settings.privacy_mask(),1.0,2);
+    let points=geometry.lights().collect::<Vec<_>>();
     assert_eq!(points.len(),2);
     assert!(points.iter().all(|p| (p.bounds.center().y-body.center().y).abs()<0.01 && !p.bounds.intersects(body)));
     assert!(!points[0].bounds.intersects(points[1].bounds));
     settings.privacy_lights=false;
-    assert_eq!(lights(body,screen,Dock::Top,false,true,true,settings.privacy_mask()).len(),1);
+    assert_eq!(layout(body,body,screen,Dock::Top,Form::Capsule,true,settings.privacy_mask(),1.0,2).lights().count(),1);
 }
 
 #[test]

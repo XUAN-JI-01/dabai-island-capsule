@@ -177,7 +177,7 @@ impl App {
             let enabled = self.settings.dabai.jimeng_enabled;
             crate::extras::setting_row(ui,"显示即梦积分","用即梦官方工具读取当前账户余额。首次连接会在浏览器中请求授权。",&mut self.settings.dabai.jimeng_enabled);
             ui.add_enabled_ui(self.settings.dabai.jimeng_enabled,|ui|{
-                crate::extras::setting_row(ui,"在胶囊常驻","收起时显示即梦积分，悬停可查看完整余额。",&mut self.settings.dabai.jimeng_pinned);
+                crate::extras::setting_row(ui,crate::tr!("在灵动胶囊常驻","Pin on the capsule"),crate::tr!("显示即梦积分，悬停可查看完整余额。","Show Jimeng points. Hover to see the full balance."),&mut self.settings.dabai.jimeng_pinned);
             });
             if enabled && !self.settings.dabai.jimeng_enabled {
                 if let Some(cancel) = &self.dabai.jimeng.cancel { cancel.store(true, Ordering::Release); }

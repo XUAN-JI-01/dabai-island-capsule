@@ -5,7 +5,9 @@ use std::time::Duration;
 
 mod notice_face;
 mod agent_face;
+mod indicators;
 pub(crate) use agent_face::AgentExpression;
+pub(crate) use indicators::{IndicatorColors, IndicatorKind};
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(default)]
@@ -21,6 +23,7 @@ pub(crate) struct Preferences {
     pub keep_agent:bool, pub keep_music:bool, pub keep_timer:bool, pub privacy_lights:bool,
     pub toolbar:Vec<String>,
     pub camera_light:bool, pub mic_light:bool, pub location_light:bool, pub unread_light:bool,
+    pub indicator_colors: IndicatorColors,
     pub hidden_agent_quotas:Vec<String>,
     pub jimeng_pinned:bool, pub local_activity:bool, pub show_session_title:bool,
     pub first_seen_sort:bool, pub group_sessions:u8,
@@ -29,7 +32,7 @@ pub(crate) struct Preferences {
 impl Default for Preferences {
     fn default()->Self {Self{home_apps:crate::island_home::defaults(),home_enabled:true,controls_enabled:true,payroll:Default::default(),check_releases:false,message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
         brightness_target:None,auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
-        keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,hidden_agent_quotas:Vec::new(),
+        keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,indicator_colors:IndicatorColors::default(),hidden_agent_quotas:Vec::new(),
         jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,
         popup_wait:true,popup_done:false,reply_popup:true,agent_sound:false,island_approval:true}}
 }
@@ -53,7 +56,7 @@ pub(crate) struct Runtime {
     pub colors:crate::settings_theme::WindowsColors, pub hidden:bool, pub last_touch:Option<f64>,
     pub peek:Option<(u64,f64)>, pub drag:Option<(String,f64)>,pub reaction:Option<(usize,f64)>,pub gestures:crate::dabai_gestures::Behavior, pub pet_gesture_until:f64,
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub(crate) enum Tab { Home, Controls, Agent, Messages, Clipboard, Page(usize) }
 impl App {
     pub(crate) fn tab_key(&self,tab:&Tab)->String {
@@ -64,26 +67,64 @@ impl App {
                 format!("page:{i}")
             }}
     }
-    pub(crate) fn toolbar(&self,all:bool)->Vec<Tab> {
-        let mut tabs=Vec::new();
-        if all||self.settings.dabai.home_enabled{tabs.push(Tab::Home);}
-        if all||self.settings.dabai.agent{tabs.push(Tab::Agent);}
-        tabs.push(Tab::Messages);
-        if all||self.settings.dabai.controls_enabled{tabs.push(Tab::Controls);}
-        let order=self.settings.page_order;
-        let visible:Vec<usize>=self.navigation_pages().collect();
-        if all {
-            for i in order.into_iter().filter(|i|*i!=5) {tabs.push(Tab::Page(i));if i==3{tabs.push(Tab::Clipboard);}}
-            for i in visible.into_iter().filter(|i|*i>=order.len()){tabs.push(Tab::Page(i));}
-        }else{
-            for i in visible.into_iter().filter(|i|*i!=5){tabs.push(Tab::Page(i));if i==3&&self.settings.clipboard_history{tabs.push(Tab::Clipboard);}}
+    fn saved_tab(&self, key: &str) -> Option<Tab> {
+        match key {
+            "home" => Some(Tab::Home),
+            "controls" => Some(Tab::Controls),
+            "agent" => Some(Tab::Agent),
+            "messages" => Some(Tab::Messages),
+            "clipboard" => Some(Tab::Clipboard),
+            _ => {
+                #[cfg(feature="sdk-js")]
+                if let Some(id) = key.strip_prefix("plugin:") {
+                    return self.status_pages.iter().position(|(name, _)| name == id)
+                        .map(|i| Tab::Page(crate::app::PAGE_NAMES.len() + i));
+                }
+                let page = key.strip_prefix("page:")?.parse::<usize>().ok()?;
+                (page < crate::app::PAGE_NAMES.len()).then_some(Tab::Page(page))
+            }
         }
-        let mut seen=std::collections::HashSet::new();
-        tabs.retain(|tab|seen.insert(self.tab_key(tab)));
-        tabs.sort_by_key(|tab|self.settings.dabai.toolbar.iter().position(|k|k==&self.tab_key(tab)).unwrap_or(usize::MAX));
+    }
+
+    pub(crate) fn toolbar(&self, all: bool) -> Vec<Tab> {
+        use crate::app::{MAIL_PAGE, SHELF_PAGE};
+        let order = &self.settings.page_order;
+        let mut tabs = Vec::with_capacity(order.len() + 5);
+        for (tab, enabled) in [(Tab::Home, self.settings.dabai.home_enabled),
+            (Tab::Agent, self.settings.dabai.agent), (Tab::Messages, self.settings.notifications),
+            (Tab::Controls, self.settings.dabai.controls_enabled)] {
+            if all || enabled { tabs.push(tab); }
+        }
+        let mut add_page = |page| {
+            if page == MAIL_PAGE || tabs.contains(&Tab::Page(page)) { return; }
+            tabs.push(Tab::Page(page));
+            if page == SHELF_PAGE && (all || self.settings.clipboard_history) {
+                tabs.push(Tab::Clipboard);
+            }
+        };
+        if all {
+            order.iter().copied().for_each(&mut add_page);
+            #[cfg(feature="sdk-js")]
+            self.navigation_pages().filter(|&page| page >= order.len()).for_each(add_page);
+        } else {
+            self.navigation_pages().for_each(add_page);
+        }
+        // Move saved entries into their slots. Hidden or unknown keys leave the
+        // remaining defaults in order, without allocating a string for each comparison.
+        let mut next = 0;
+        for tab in self.settings.dabai.toolbar.iter().filter_map(|key| self.saved_tab(key)) {
+            if let Some(offset) = tabs[next..].iter().position(|&item| item == tab) {
+                tabs[next..=next + offset].rotate_right(1);
+                next += 1;
+            }
+        }
         tabs
     }
-    pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{Tab::Home=>"主页",Tab::Controls=>"系统控制",Tab::Agent=>"AI Agent",Tab::Messages=>"消息",Tab::Clipboard=>"剪贴板",Tab::Page(i)=>self.navigation_page_name(*i)}}
+    pub(crate) fn tab_name(&self,tab:&Tab)->&str {match tab{
+        Tab::Home=>crate::tr!("主页","Home"),Tab::Controls=>crate::tr!("系统控制","System Controls"),
+        Tab::Agent=>"AI Agent",Tab::Messages=>crate::tr!("消息","Messages"),Tab::Clipboard=>crate::tr!("剪贴板","Clipboard"),
+        Tab::Page(i)=>self.navigation_page_name(*i)
+    }}
     pub(crate) fn choose_tab(&mut self,tab:&Tab) {
         if self.desk.view == View::Home && !matches!(tab, Tab::Home) {
             self.dabai.home.leave_face(self.t);

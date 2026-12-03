@@ -247,6 +247,22 @@ pub(crate) struct Reading {
 pub(crate) const LIST_LEN: usize = 10;
 
 impl Reading {
+    /// One minute of graphs needs measurements, not a minute of process lists and icons.
+    #[cfg(windows)]
+    fn chart_sample(&self) -> Self {
+        Self {
+            cpu: self.cpu,
+            cpu_temp: self.cpu_temp,
+            gpu: self.gpu,
+            gpu_temp: self.gpu_temp,
+            memory: self.memory,
+            network: self.network,
+            disk: self.disk,
+            cores: self.cores.clone(),
+            ..Default::default()
+        }
+    }
+
     #[cfg(windows)]
     fn clear_temperatures(&mut self) {
         self.cpu_temp = None;
@@ -312,7 +328,7 @@ impl Worker {
             mpsc, Arc, Mutex,
         };
         let (stop, stopped) = mpsc::channel();
-        let samples = Arc::new(Mutex::new(VecDeque::with_capacity(60)));
+        let samples = Arc::new(Mutex::new(VecDeque::<(Instant, Reading)>::with_capacity(60)));
         let output = Arc::clone(&samples);
         let visible = Arc::new(AtomicBool::new(visible));
         let repaint = Arc::clone(&visible);
@@ -329,6 +345,9 @@ impl Worker {
                     let mut queue = output.lock().unwrap();
                     if queue.len() == 60 {
                         queue.pop_front();
+                    }
+                    if let Some((_, last)) = queue.back_mut() {
+                        *last = last.chart_sample();
                     }
                     queue.push_back((at, reading));
                 }
@@ -383,13 +402,14 @@ impl Monitor {
                     reading.clear_temperatures();
                 }
             }
-            let Some((_, last)) = queue.back() else {
+            let Some((at, latest)) = queue.pop_back() else {
                 return;
             };
-            let previous = std::mem::replace(&mut self.latest, last.clone());
+            self.history.extend(queue.drain(..));
+            self.history.push_back((at, latest.chart_sample()));
+            let previous = std::mem::replace(&mut self.latest, latest);
             self.latest.keep_lists(previous);
             let now = Instant::now();
-            self.history.extend(queue.drain(..));
             while self
                 .history
                 .front()
@@ -416,6 +436,27 @@ mod tests {
         unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut ended, &mut kernel, &mut user) }.unwrap();
         let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
         (ticks(kernel) + ticks(user)) as f64 / 1e7
+    }
+
+    #[test]
+    fn chart_history_does_not_retain_process_icons_or_names() {
+        let icon = std::sync::Arc::new(egui::ColorImage::new([32, 32], egui::Color32::WHITE));
+        let latest = Reading {
+            cpu: Some(15.), cpu_temp: Some(62.), gpu: Some(6.), gpu_temp: Some(54.),
+            memory: Some((5, 10)), network: [Some(40.), None], disk: [None, Some(25.)],
+            cores: vec![10., 20.], gpu_name: "Test GPU".into(),
+            by_memory: vec![Process { name: "example".into(), icon: Some(icon.clone()), ..Default::default() }],
+            ..Default::default()
+        };
+        let history: Vec<_> = (0..60).map(|_| latest.chart_sample()).collect();
+        assert_eq!(std::sync::Arc::strong_count(&icon), 2);
+        for sample in history {
+            assert!(sample.by_memory.is_empty() && sample.gpu_name.is_empty());
+            assert_eq!((sample.cpu, sample.cpu_temp, sample.gpu, sample.gpu_temp),
+                       (latest.cpu, latest.cpu_temp, latest.gpu, latest.gpu_temp));
+            assert_eq!((sample.ram(), sample.network, sample.disk, sample.cores.as_slice()),
+                       (Some(50.), latest.network, latest.disk, latest.cores.as_slice()));
+        }
     }
 
     #[test]

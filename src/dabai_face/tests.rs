@@ -148,7 +148,9 @@ fn capsule_desk_dabai_face_schedules_only_visible_blink_frames() {
     let mut blinked = false;
     let mut asleep = 0;
     for n in 0..600 {
-        let (lid, next) = blink_clock(n as f64 / 60.);
+        let frame = blink_clock(n as f64 / 60., false);
+        let lid = frame.amount;
+        let next = frame.next.as_secs_f64();
         assert!((0.0..=1.).contains(&lid) && next.is_finite() && next > 0.);
         if lid > 0.95 {
             blinked = true;
@@ -159,6 +161,53 @@ fn capsule_desk_dabai_face_schedules_only_visible_blink_frames() {
         }
     }
     assert!(blinked && asleep > 500);
+}
+
+#[test]
+fn idle_blinks_survive_late_frames_and_long_uptimes() {
+    for napping in [false, true] {
+        let mut time = 86_400.0;
+        let mut peaks = Vec::new();
+        let mut peak = 0_f32;
+        let mut frames = 0;
+        while time < 86_580. {
+            let frame = blink_clock(time, napping);
+            if frame.active {
+                peak = peak.max(frame.amount);
+            } else if peak > 0. {
+                peaks.push(peak);
+                peak = 0.;
+            }
+            // An otherwise idle window can deliver each requested frame 32 ms late.
+            time += frame.next.as_secs_f64() + 0.032;
+            frames += 1;
+        }
+        if napping {
+            assert!((12..=14).contains(&peaks.len()));
+            assert!(peaks.iter().all(|p| *p > 0.98));
+        } else {
+            assert!((39..=42).contains(&peaks.iter().filter(|p| **p > 0.98).count()));
+            assert!(peaks.iter().any(|p| (0.78..0.90).contains(p)), "occasional softer second blink");
+        }
+        assert!(frames < 520, "the face must sleep between gestures");
+    }
+}
+
+#[test]
+fn napping_eyes_peek_at_resident_and_home_scale() {
+    for size in [vec2(47., 28.), vec2(200., 108.)] {
+        let closed = render(size, 1., 14, 14, 1., false, Gesture::default());
+        let peek = render(size, 1., 14, 14, 1., false, Gesture { peek: 1., ..Default::default() });
+        let solid = |img: &RgbaImage, x| (0..img.height()).filter(|&y| img.get_pixel(x, y)[3] >= 160).count();
+        for portion in [0.25, 0.75] {
+            let x = (size.x * portion) as u32;
+            assert!(solid(&peek, x) > solid(&closed, x), "both eyes should open at {size:?}");
+        }
+        let middle = (size.x * 0.5) as u32;
+        assert!((0..closed.height()).any(|y| closed.get_pixel(middle,y)[3] > 60));
+        assert!((0..closed.height()).all(|y| closed.get_pixel(middle,y) == peek.get_pixel(middle,y)),
+            "the connecting line must not move during a sleepy peek");
+    }
 }
 
 #[test]

@@ -206,8 +206,8 @@ impl App {
                 button_card.fill(279.0,108.0,68.0,20.0,10.0,Color32::from_white_alpha(24));
                 paint::chrome_since(c,from);
             }
-            button_card.text(313.0,122.0,crate::tr!("岛上歌词", "Island lyrics"),10.0,W::Semibold,if self.settings.island_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
-            if button.on_hover_text(if self.settings.island_lyrics {crate::tr!("关闭收起时的歌词", "Hide lyrics when collapsed")}else{crate::tr!("收起时显示当前歌词", "Show lyrics when collapsed")}).clicked() {
+            button_card.text(313.0,122.0,crate::tr!("灵动胶囊歌词", "Capsule lyrics"),10.0,W::Semibold,if self.settings.island_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
+            if button.on_hover_text(if self.settings.island_lyrics {crate::tr!("隐藏灵动胶囊歌词", "Hide capsule lyrics")}else{crate::tr!("显示灵动胶囊歌词", "Show capsule lyrics")}).clicked() {
                 self.settings.island_lyrics=!self.settings.island_lyrics;
                 self.settings.save();
             }

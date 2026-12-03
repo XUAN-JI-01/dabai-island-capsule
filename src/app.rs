@@ -472,6 +472,8 @@ pub use crate::dabai_gestures::GazeWatch;
 pub struct FrameOut {
     /// 原生窗口应保留的可见区域（相对 `win` 左上角）。
     pub region: Rect,
+    /// 实际收稳的小条轮廓，不包含透明的画布或更大的鼠标感应区域。
+    pub collapsed_strip: Option<Rect>,
     /// 毛玻璃 + 系统模糊时，替代 `region` 的贴合轮廓；其余情况为 None。
     pub glass: Option<Vec<GlassShape>>,
     /// 是否在 glass 轮廓下方显示系统模糊；兼容渲染只借轮廓裁剪时为 false。
@@ -488,6 +490,7 @@ pub struct FrameOut {
     pub watch_outside_hover: bool,
     /// Cursor motion can wake the root without widening its native input region.
     pub face_gaze: Option<GazeWatch>,
+    pub face_blinking: bool,
     /// 极简细条只感应悬停，鼠标点击交给下面的应用。
     pub click_through: bool,
     pub notice_hit: Option<Rect>,
@@ -510,6 +513,12 @@ pub struct FrameOut {
     pub interactive_transition: bool,
     pub repaint_after: std::time::Duration,
     pub cmds: Vec<Cmd>,
+}
+
+impl FrameOut {
+    pub fn visible_region(&self, screen_locked: bool, fullscreen_hidden: bool) -> Option<Rect> {
+        if screen_locked { None } else if fullscreen_hidden { self.collapsed_strip } else { Some(self.region) }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -889,6 +898,7 @@ pub struct App {
     leave_since: Option<f64>,
     /// 本次展开前的悬停范围，以画布中心为原点。
     hover_open_area: Option<Rect>,
+    indicator_hover_areas: [Option<Rect>; 2],
     /// 前台切换导致的强制收起：光标离开前不再自动展开。
     pub hover_lock: bool,
     pub(crate) reveal: f32,
@@ -1172,6 +1182,7 @@ impl App {
             hover_anchor: None,
             leave_since: None,
             hover_open_area: None,
+            indicator_hover_areas: [None; 2],
             hover_lock: false,
             hold_open: false,
             hold_slot: 0.0,
@@ -1973,9 +1984,12 @@ impl App {
         if settings_changed {self.settings.save();}
     }
 
+    pub(crate) fn can_disable_page(&self,page:usize)->bool {
+        !self.module_on(page) || self.settings.visible_pages.iter().enumerate().any(|(i,&on)|i!=page && on)
+    }
+
     pub(crate) fn set_page_visible(&mut self,page:usize,visible:bool) {
-        if !visible && self.settings.visible_pages.iter().filter(|enabled|**enabled).count()==1
-            && self.settings.visible_pages[page] { return; }
+        if !visible && !self.can_disable_page(page) { return; }
         self.settings.visible_pages[page]=visible;
         if visible {self.settings.hidden_settings_pages[page]=false;}
         #[cfg(feature="sdk-js")]
@@ -2701,8 +2715,6 @@ impl App {
         let p_prev = self.progress();
         let raw_panel=self.island_rect(win,self.w.pos,self.h.pos);
         let (offset,badge,notice)=self.bar_parts(win,raw_panel);
-        let message_sources=if self.settings.notifications && !env.screen_locked && !env.fullscreen_hidden {self.desk.unread_sources()}else{Vec::new()};
-        let previous_circles=self.source_circles(win,raw_panel.translate(offset),badge,notice,message_sources.len());
         let cx=win.center().x+offset.x;
         let hit = if side {self.side_hit_rect(win,p_prev,self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx, top, p_prev))};
         // Observe the existing resident surface, preserving short taps and the pet's press.
@@ -2787,7 +2799,7 @@ impl App {
         let pet_handling_tap=over_pet && env.t<self.dabai.pet_gesture_until;
         let page_hover=inside && !pet_handling_tap || self.page_scroll_area.is_some();
         // 展开时，穿过面板到通知图标之间的空隙也算悬停；按钮仍只在图标本身响应点击。
-        let on_notice=env.cursor.is_some_and(|c|previous_circles.iter().any(|s|crate::activity_indicators::contains(s.bounds,c)) || badge.into_iter().chain(notice).any(|mut r|{
+        let on_notice=env.cursor.is_some_and(|c|self.indicator_hover_areas.iter().flatten().any(|area|area.contains(c)) || badge.into_iter().chain(notice).any(|mut r|{
             if self.open {
                 r.extend_with_x(hit.x_range().clamp(r.center().x));
                 if !side {r.extend_with_y(hit.top());}
@@ -2972,9 +2984,28 @@ impl App {
         let body=notice_shape.map_or(body,|notice|body.union(notice));
         let minimal_strip = self.effective_minimal() && !self.island_lyrics_active() && self.notice.is_none() && self.notification_bell().is_none();
         let minimal_pill = minimal_strip && pc < 0.02;
-        let sources=self.source_circles(win,panel,messenger_rect,notice_rect,message_sources.len());
-        let privacy=if env.screen_locked || env.fullscreen_hidden {0}else{self.dabai.privacy.bits.load(std::sync::atomic::Ordering::Acquire) & self.settings.dabai.privacy_mask()};
-        let lights=crate::activity_indicators::lights(panel,self.screen.map_or(win,|s|s.intersect(win)),dock,minimal_pill,!self.open && pc<0.5,self.settings.dabai.unread_light&&!message_sources.is_empty(),privacy);
+        let strip_settled = minimal_pill && !self.open && !env.screen_locked
+            && panel.width().min(panel.height()) <= BAR_H_MIN + 1.
+            && panel.width().max(panel.height()) <= BAR_W_MIN + 2.;
+        use crate::activity_indicators::Form;
+        let form=if minimal_pill {Form::Strip} else if pc>=0.5 {Form::Card} else {Form::Capsule};
+        let source_amount=match form {
+            Form::Strip=>0.0, Form::Capsule=>self.messenger_stack_appear(), Form::Card=>appear,
+        };
+        let quiet=env.screen_locked || env.fullscreen_hidden;
+        let notify=self.settings.notifications && !quiet;
+        let show_sources=notify && source_amount>=0.045;
+        let message_sources=if show_sources {self.desk.unread_sources()} else {Vec::new()};
+        let unread=notify && self.settings.dabai.unread_light && if show_sources {!message_sources.is_empty()}
+            else {self.desk.inbox.iter().any(|message|message.unread && !message.quiet)};
+        let privacy=if quiet {0} else {self.dabai.privacy.bits.load(std::sync::atomic::Ordering::Acquire) & self.settings.dabai.privacy_mask()};
+        // The transparent canvas extends past the anchor window on wide desktops. Constrain
+        // the attachments to actual drawable pixels and to the selected monitor in local points.
+        let available=ui.clip_rect().intersect(self.screen.unwrap_or(ui.max_rect()));
+        let occupied=messenger_rect.map_or(body,|badge|body.union(badge));
+        let indicators=crate::activity_indicators::layout(panel,occupied,available,dock,form,unread,privacy,source_amount,message_sources.len());
+        let sources=&indicators.sources;
+        self.indicator_hover_areas=indicators.hover_areas(panel);
         let flare = if minimal_pill || pill { 0.0 } else { lerp(5.0, FLARE, pc) };
         let k = (w / PW).clamp(0.3, 1.1);
         let pill = pill || self.floating_lens();
@@ -3056,6 +3087,16 @@ impl App {
             } else { egui::Shape::Noop };
             crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback)
         });
+        if strip_settled {
+            // The slim handle needs a visible edge even over a matching desktop color.
+            let light = env.backdrop.map_or(self.liquid_light, |rgb| glass::rel_luminance(rgb) > 0.20);
+            let rim = if light { Color32::from_black_alpha(145) } else { Color32::from_white_alpha(156) };
+            let cap = panel.width().min(panel.height()) / 2.;
+            if env.fullscreen_hidden {
+                painter.rect_filled(panel, cap, if light { Color32::from_gray(223) } else { Color32::from_gray(65) });
+            }
+            painter.rect_stroke(panel, cap, egui::Stroke::new(1. / painter.pixels_per_point(), rim), egui::StrokeKind::Inside);
+        }
         if lifted > 0.01 {self.paint_lift_halo(&painter, body, flare, flare_h, radius, lifted.min(1.0));}
         let arrival=1.0-smoothstep(0.0,0.12,(self.t-self.crossed_at) as f32);
         if self.seam_guide>0.01 || arrival>0.0 {
@@ -3082,6 +3123,7 @@ impl App {
             env.cursor.or_else(|| ctx.pointer_hover_pos()).filter(|_| !env.screen_locked && !env.fullscreen_hidden)
         );
         face_pointer.sense_gestures = can_sense && face_surface.is_some();
+        face_pointer.face_visible = !env.screen_locked && !env.fullscreen_hidden && (!minimal_pill || self.open);
         let mut base = Card::new(ui, origin, clip);
         base.face_pointer = Some(&face_pointer);
         self.cursor_local = env.cursor.map(|p| base.to_local(p));
@@ -3227,8 +3269,9 @@ impl App {
         if self.desk.view==crate::capsule_desk::View::Original && !plugin_notice_detail && self.calendar.draft.is_some() && reveal>0.9 {self.calendar_editor_inputs(ui,origin,&mut cmds);}
 
         let from=crate::skin_paint::shape_count(&ctx,layer);
-        self.paint_source_circles(ui,&sources,&message_sources,palette.is_some_and(|p|p.ink[0]<128));
-        crate::activity_indicators::paint_lights(ui,&painter,&lights);
+        self.paint_source_circles(ui,sources,&message_sources,palette.is_some_and(|p|p.ink[0]<128));
+        crate::activity_indicators::paint_lights(ui,&painter,&indicators,self.settings.dabai.indicator_colors,
+            env.cursor.or_else(||ctx.pointer_hover_pos()), self.dabai.colors.contrast.map(|colors|colors.text));
         keep_colors.push((from,crate::skin_paint::shape_count(&ctx,layer)));
         // ---------- 输出 ----------
         let rel = |r: Rect| r.translate(-canvas_win.min.to_vec2());
@@ -3257,7 +3300,7 @@ impl App {
         if self.drag_lift.pos.abs()>0.005 || self.drag_stretch.pos.abs()>0.001 {region=region.union(panel.expand2(Vec2::new(18.0,22.0)));}
         if let Some(r)=center_guide {region=region.union(r);}
         if let Some(r)=messenger_rect{region=region.union(r.expand(5.0));}
-        for rect in sources.iter().map(|s|s.bounds).chain(lights.iter().map(|s|s.bounds)){region=region.union(rect.expand(2.0));}
+        for rect in sources.iter().map(|s|s.bounds).chain(indicators.lights().map(|s|s.bounds)){region=region.union(rect.expand(2.0));}
         if let Some(rect)=notice_shape {region=region.union(rect.expand2(Vec2::new(12.0,8.0)));}
         if let Some(rect)=notice_details {region=region.union(rect.expand(12.0));}
         // 胶囊上方留空的那一小条也要在窗口区域内，阴影才不会被截断。
@@ -3290,7 +3333,7 @@ impl App {
                 else if dock!=model::Dock::Top {GlassShape::Docked{rect:rel(r),dock,flare,flare_h,radius}} else {GlassShape::Notch{rect:rel(r),flare,flare_h,radius}};
             let mut shapes=vec![outline(body,flare,flare_h,radius)];
             if let Some(neck) = &strand { shapes.push(GlassShape::Outline(neck.outline(canvas_win.min))); }
-            for r in sources.iter().map(|s|s.bounds).chain(lights.iter().filter(|s|!body.contains_rect(s.bounds)).map(|s|s.bounds)){
+            for r in sources.iter().map(|s|s.bounds).chain(indicators.lights().map(|s|s.bounds)){
                 shapes.push(GlassShape::Round(rel(r),r.width()/2.0));
             }
             if let Some(r)=outside_badge{shapes.push(GlassShape::Round(rel(r),r.width()/2.0));}
@@ -3343,7 +3386,7 @@ impl App {
         let ambient=!self.glassy() && self.effective_skin()==model::Skin::Fluid && self.fluid.animating() || self.pomo.running && (self.open && self.page==1 || !self.open && !minimal_pill && self.notice.is_none() && bar::animations_enabled())
             || self.media.playing && (self.open && self.page==0 || !self.open && !minimal_pill && self.notice.is_none() && self.media.is_music())
             || self.notice.as_ref().is_some_and(|notice|notice.meeting.is_some())
-            || self.wireless_animating() || face_pointer.blinking.get();
+            || self.wireless_animating();
         #[cfg(feature="sdk-js")]
         let (canvas_animating, canvas_scroll, canvas_repaint) = self.plugin_canvas_frame.as_ref().map_or(
             (false,None,None),
@@ -3359,9 +3402,10 @@ impl App {
         };
         #[cfg(not(feature="sdk-js"))]
         let (pinned_repaint, pinned_animating, pinned_animation_ended) = (None,false,false);
-        let animating=transitioning || ambient || canvas_animating || pinned_animating;
+        let animating=transitioning || ambient || canvas_animating || pinned_animating || face_pointer.blinking.get();
         // 表情自身按眨眼和手势的时间点请求绘制，静止时随其余常驻信息每秒刷新。
         let repaint_after=std::time::Duration::from_secs_f64(if transitioning{1.0/60.0}else if ambient{1.0/30.0}else{1.0})
+            .min(face_pointer.next_blink.get())
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
         #[cfg(feature="sdk-js")]
@@ -3407,6 +3451,7 @@ impl App {
         let file_drop_zone = shelf_drop_zone();
         FrameOut {
             geometry_transitioning,
+            collapsed_strip: strip_settled.then(|| rel(panel.intersect(win))).filter(|r| r.is_positive()),
             region: rel(floating_toast.into_iter().chain(self.shelf_menu_rect.map(|r|r.union(r + ctx.style().visuals.popup_shadow.margin()).expand(1.0 / ctx.pixels_per_point()))).fold(region,Rect::union).intersect(ui.max_rect())),
             glass: glass_region,
             blur: native_blur,
@@ -3417,6 +3462,7 @@ impl App {
             page_scroll_area:self.page_scroll_area.or(canvas_scroll).map(rel),
             watch_outside_hover:opening_area_hovered && !inside,
             face_gaze:face_pointer.watch.get(),
+            face_blinking:face_pointer.blinking.get(),
             click_through: minimal_strip && !(self.dabai.hidden && self.settings.dabai.click_only) && !self.open && self.position_drag.is_none(),
             source_hits:sources.iter().map(|s|rel(s.bounds)).collect(),
             notice_hit:notice_shape.into_iter().chain(notice_details).chain(messenger_rect).chain(self.shelf_menu_rect).reduce(|a,b|a.union(b)).map(rel),
@@ -3510,21 +3556,6 @@ impl App {
         #[cfg(windows)]
         let count=count+self.plugin_notice_ui.item_count();
         count
-    }
-    fn source_circles(&self,win:Rect,panel:Rect,extra:Option<Rect>,notice:Option<Rect>,n:usize)->Vec<crate::activity_indicators::Circle>{
-        let phase=self.messenger_appear();
-        let expanded=phase>0.02;
-        if !expanded && self.effective_minimal(){return Vec::new();}
-        let amount=if expanded{phase}else{self.messenger_stack_appear()};
-        let screen=self.screen.map_or(win,|s|s.intersect(win));
-        let mut anchor=extra.into_iter().chain(notice).fold(panel,Rect::union);
-        if !expanded && n>0 {
-            let privacy=self.dabai.privacy.bits.load(std::sync::atomic::Ordering::Acquire) & self.settings.dabai.privacy_mask();
-            for light in crate::activity_indicators::lights(panel,screen,self.dock(),false,true,self.settings.dabai.unread_light,privacy) {
-                anchor=anchor.union(light.bounds);
-            }
-        }
-        crate::activity_indicators::circle_layout(anchor,screen,self.dock(),expanded,amount,n)
     }
     /// 收起时叠放区沿胶囊方向的长度。
     fn unread_stack_len(&self,horizontal:bool)->f32 {

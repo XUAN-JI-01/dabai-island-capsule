@@ -280,7 +280,9 @@ fn capsule_desk_dabai_settings_window_pages() {
     let mut raster=crate::preview_raster::Raster::new(720,620);
     for (tab,mode,labels) in [(19,crate::settings_theme::SettingsTheme::Dark,vec!["AI 状态感知","Claude Code","Codex","会话来源"]),
         (9,crate::settings_theme::SettingsTheme::Light,vec!["大白的岛-灵动胶囊","XUAN-JI",crate::DISPLAY_VERSION,"更新日志"]),
-        (14,crate::settings_theme::SettingsTheme::Dark,vec!["悬停展开延迟","贴边隐藏","永不自动贴边","闲置时贴边"]),
+        (14,crate::settings_theme::SettingsTheme::Dark,vec!["悬停展开延迟","贴边隐藏","闲置时贴边"]),
+        (crate::extras::SETTINGS_TAB_PRIVACY,crate::settings_theme::SettingsTheme::Dark,vec!["恢复默认颜色","权限指示点","未读消息","摄像头","橙色","麦克风","绿色","蓝色"]),
+        (1,crate::settings_theme::SettingsTheme::Dark,vec!["音乐","灵动胶囊歌词","灵动卡片歌词"]),
         (6,crate::settings_theme::SettingsTheme::Dark,vec!["通知来源","提醒总开关"]),
         (20,crate::settings_theme::SettingsTheme::Dark,vec!["实时工资","月薪"]),
         (10,crate::settings_theme::SettingsTheme::Light,vec!["页面管理","功能页面","展开时显示功能图标"])]{

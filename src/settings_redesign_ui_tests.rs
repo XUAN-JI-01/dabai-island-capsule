@@ -448,11 +448,90 @@ fn settings_every_tab_renders_with_modules_on_and_off(){
         let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(true);
         if !on {for page in 0..9 {if page!=crate::app::MUSIC_PAGE {h.app.settings.visible_pages[page]=false;}}}
         if on {h.app.set_page_visible(crate::app::PERFORMANCE_PAGE,true);}
-        for tab in (0..=16).chain([19, 20, crate::extras::SETTINGS_TAB_HOME]) {
+        for tab in (0..=16).chain([19, 20, crate::extras::SETTINGS_TAB_HOME, crate::extras::SETTINGS_TAB_PRIVACY]) {
             h.app.settings_tab=tab;
             for _ in 0..2 {let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));}
             assert_eq!(h.app.settings_tab,tab,"绘制分页 {tab} 不应自行跳转");
         }
+    }
+}
+
+#[test]
+fn privacy_route_edits_colors_keeps_unread_independent_and_persists() {
+    use crate::dabai::IndicatorColors;
+    use crate::extras::{SETTINGS_TAB_POSITION, SETTINGS_TAB_PRIVACY};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.open_settings();
+    h.ctx.set_embed_viewports(false);
+    h.app.settings_tab = SETTINGS_TAB_POSITION;
+    for _ in 0..3 { draw_page_management(&mut h, vec![]); }
+    assert!(page_management_text_rects(&h, "权限指示点").next().is_none());
+    let entry = page_management_text_rects(&h, "隐私指示").find(|r| r.left() < 190.0).unwrap();
+    click_page_management(&mut h, entry.center());
+    draw_page_management(&mut h, vec![]);
+    assert_eq!(h.app.settings_tab, SETTINGS_TAB_PRIVACY);
+    let content = |h: &H, label: &str| page_management_text_rects(h,label)
+        .find(|r| r.left() > 190.0).unwrap_or_else(|| panic!("missing privacy control {label}"));
+    let toggle = |h: &H, label: &str| {
+        let y = content(h, label).center().y;
+        h.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.size()==egui::vec2(40.,20.) && (r.rect.center().y-y).abs()<18. => Some(r.rect),
+            _ => None,
+        }).min_by(|a,b|(a.center().y-y).abs().total_cmp(&(b.center().y-y).abs())).unwrap().center()
+    };
+    let orange = content(&h, "橙色").center();
+    click_page_management(&mut h, orange);
+    draw_page_management(&mut h, vec![]);
+    let square = h.shapes.iter().find_map(|s| if let egui::Shape::Mesh(m)=&s.shape {
+        let r=m.calc_bounds();
+        ((r.width()-205.).abs()<2. && (r.height()-205.).abs()<2.).then_some(r)
+    } else { None }).expect("the camera color button opens the RGB picker");
+    let original=IndicatorColors::default();
+    click_page_management(&mut h, square.lerp_inside(egui::vec2(0.32,0.76)));
+    assert_ne!(h.app.settings.dabai.indicator_colors.camera,original.camera);
+    assert_eq!(h.app.settings.dabai.indicator_colors.microphone,original.microphone);
+    assert_eq!(crate::model::Settings::load().dabai.indicator_colors,h.app.settings.dabai.indicator_colors);
+    draw_page_management(&mut h, vec![egui::Event::Key {
+        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    draw_page_management(&mut h,vec![]);
+    let master=toggle(&h,"权限指示点");click_page_management(&mut h,master);
+    assert!(!h.app.settings.dabai.privacy_lights);
+    assert!(h.app.settings.dabai.unread_light && h.app.settings.dabai.camera_light);
+    let camera=toggle(&h,"摄像头");click_page_management(&mut h,camera);
+    assert!(h.app.settings.dabai.camera_light, "disabled child retains its saved setting");
+    let unread=toggle(&h,"未读消息");click_page_management(&mut h,unread);
+    let restore=content(&h,"恢复默认颜色").center();click_page_management(&mut h,restore);
+    let saved=crate::model::Settings::load().dabai;
+    assert!(!saved.unread_light && !saved.privacy_lights && saved.camera_light);
+    assert_eq!(saved.indicator_colors, original);
+}
+
+#[cfg(windows)]
+#[test]
+fn privacy_switches_expose_names_values_and_disabled_children_to_windows() {
+    use egui::accesskit::{Role, Toggled};
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.settings.dabai.unread_light = true;
+    h.app.settings.dabai.privacy_lights = false;
+    h.app.settings.dabai.camera_light = true;
+    h.app.settings.dabai.mic_light = false;
+    h.ctx.enable_accesskit();
+    let frame = h.ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| h.app.privacy_indicator_settings(ui));
+    });
+    let tree = frame.platform_output.accesskit_update.expect("Windows accessibility tree");
+    for (label, state, disabled) in [
+        ("未读消息", Toggled::True, false), ("权限指示点", Toggled::False, false),
+        ("摄像头", Toggled::True, true), ("麦克风", Toggled::False, true),
+    ] {
+        let (_, node) = tree.nodes.iter().find(|(_, node)| node.role() == Role::Switch && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing named switch {label}"));
+        assert_eq!(node.toggled(), Some(state), "{label}");
+        assert_eq!(node.is_disabled(), disabled, "{label}");
     }
 }
 

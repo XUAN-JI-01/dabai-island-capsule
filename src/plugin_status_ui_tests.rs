@@ -432,34 +432,25 @@ fn plugin_page_management_controls_fit_one_row_at_minimum_width() {
                 let rect = text.visual_bounding_rect();
                 (labels.contains(&text.galley.text()) && rect.left() > 180.0
                     && shape.clip_rect.contains_rect(rect)
-                    && near_y.is_none_or(|y| (rect.center().y - y).abs() < 26.0))
+                    && near_y.is_none_or(|y| (rect.center().y - y).abs() < 6.0))
                     .then_some(rect)
             }
             _ => None,
         }).unwrap_or_else(|| panic!("页面管理没有完整显示 {labels:?}"))
     };
     let title = text_rect(&[name], None);
-    let open = text_rect(&["打开"], Some(title.center().y));
-    let settings = text_rect(&["设置 ›", "设置"], Some(open.center().y));
+    let settings = text_rect(&["设置"], Some(title.center().y));
     let switch = output.shapes.iter().find_map(|shape| match &shape.shape {
         egui::Shape::Rect(fill) => {
             let rect = fill.rect;
             ((rect.size() - egui::vec2(crate::extras::SETTINGS_SWITCH_W, 20.0)).length() < 0.2 && rect.left() > title.right()
-                && (rect.center().y - open.center().y).abs() < 5.0
+                && (rect.center().y - title.center().y).abs() < 6.0
                 && shape.clip_rect.contains_rect(rect)).then_some(rect)
         }
         _ => None,
     }).expect("插件开关应与按钮同行且完整可见");
-    assert!((settings.center().y - open.center().y).abs() < 5.0, "打开和设置应同行");
-    assert!(title.right() < open.left() && open.right() < switch.left() && switch.right() < settings.left());
-    assert!(settings.right() < size.x - 22.0, "操作控件应位于页面管理内容区内");
-    if let Some(hide) = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.text() == "关闭并隐藏" => Some(text.visual_bounding_rect()),
-        _ => None,
-    }) {
-        assert!((hide.center().y - open.center().y).abs() < 5.0, "隐藏按钮应与开关同行");
-        assert!(switch.right() < hide.left() && hide.right() < settings.left());
-    }
+    assert!(title.right() < settings.left() && settings.right() < switch.left());
+    assert!(switch.right() < size.x - 12.0, "操作控件应位于页面管理内容区内");
 }
 
 #[test]

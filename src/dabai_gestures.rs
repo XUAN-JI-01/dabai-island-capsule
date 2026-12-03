@@ -1,6 +1,7 @@
 use crate::anim::{self, Spring};
 use eframe::egui::{Pos2, Rect, Vec2};
 use std::cell::Cell;
+use std::time::Duration;
 
 mod behavior;
 pub(crate) use behavior::{Behavior, Surface};
@@ -13,11 +14,14 @@ pub(crate) struct FramePointer {
     pub(crate) watch: Cell<Option<GazeWatch>>,
     pub(crate) moving: Cell<bool>,
     pub(crate) blinking: Cell<bool>,
+    pub(crate) face_visible: bool,
+    pub(crate) next_blink: Cell<Duration>,
 }
 
 impl FramePointer {
     pub(crate) fn new(position: Option<Pos2>) -> Self {
-        Self { position, sense_gestures: false, watch: Cell::new(None), moving: Cell::new(false), blinking: Cell::new(false) }
+        Self { position, sense_gestures: false, watch: Cell::new(None), moving: Cell::new(false),
+            blinking: Cell::new(false), face_visible: true, next_blink: Cell::new(Duration::MAX) }
     }
 }
 

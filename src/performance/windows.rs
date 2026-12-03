@@ -37,6 +37,7 @@ pub(super) struct Sampler {
     /// 上一次的程序处理器时间（按进程号和创建时间区分），只在展开页打开时保留。
     processes: Option<(Instant, HashMap<(usize, i64), (i64, u64)>)>,
     process_buffer: Vec<u64>,
+    detail_last_used: Option<Instant>,
     /// 程序图标，按小写名称缓存；取不到也记下，免得每秒重试。
     icons: HashMap<String, Option<std::sync::Arc<eframe::egui::ColorImage>>>,
     volumes: Option<(Instant, Vec<Volume>)>,
@@ -98,11 +99,23 @@ impl Sampler {
             r.cpu_mhz = max.zip(performance).map(|(mhz, pct)| mhz * pct / 100.).filter(|v| *v > 0.);
         }
         if detail {
+            self.detail_last_used = Some(now);
             self.read_detail(now, &mut r);
         } else {
-            self.processes = None;
+            self.pause_detail(now);
         }
         r
+    }
+
+    fn pause_detail(&mut self, now: Instant) {
+        self.processes = None;
+        // Keep quick tab switches warm, then release the process table and off-screen icons.
+        if self.detail_last_used.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(15)) {
+            self.detail_last_used = None;
+            self.process_buffer = Vec::new();
+            self.icons = HashMap::new();
+            self.volumes = None;
+        }
     }
 
     /// 展开页才需要的统计：程序排行、内存构成、分区容量。
@@ -725,6 +738,22 @@ impl Drop for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detailed_sampler_releases_scratch_after_leaving_the_card() {
+        let now = Instant::now();
+        let mut sampler = Sampler {
+            process_buffer: vec![0; 64 * 1024],
+            detail_last_used: Some(now),
+            icons: HashMap::from([("example".into(), None)]),
+            ..Default::default()
+        };
+        sampler.pause_detail(now + Duration::from_secs(5));
+        assert_eq!((sampler.process_buffer.len(), sampler.icons.len()), (64 * 1024, 1));
+        sampler.pause_detail(now + Duration::from_secs(16));
+        assert_eq!((sampler.process_buffer.capacity(), sampler.icons.capacity()), (0, 0));
+        assert!(sampler.detail_last_used.is_none());
+    }
+
     #[test]
     fn counter_resets_and_adapter_changes_do_not_spike() {
         assert_eq!(cpu_load([20, 100], [40, 180]), Some(75.));

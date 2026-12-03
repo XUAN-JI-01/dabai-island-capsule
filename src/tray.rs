@@ -60,7 +60,7 @@ pub struct State {
 
 /// 菜单顺序由项 ID 确定，显示文案跟随界面语言。
 fn labels() -> [&'static str; 6] {
-    [crate::tr!("开机启动", "Launch at startup"), crate::tr!("吉祥物", "Mascot"), crate::tr!("极简刘海", "Minimal notch"), crate::tr!("关于大白的岛-灵动胶囊", "About 大白的岛-灵动胶囊"), crate::tr!("退出", "Quit"), crate::tr!("设置…", "Settings…")]
+    [crate::tr!("开机启动", "Launch at startup"), crate::tr!("吉祥物", "Mascot"), crate::tr!("收至灵动条", "Collapse to strip"), crate::tr!("关于大白的岛-灵动胶囊", "About 大白的岛-灵动胶囊"), crate::tr!("退出", "Quit"), crate::tr!("设置…", "Settings…")]
 }
 
 struct Ctx {
@@ -600,7 +600,7 @@ mod tests {
             assert_eq!(items.len(), 7, "6 项 + 1 分隔线");
             assert!(items[3].2, "第 4 项是分隔线");
             let texts: Vec<_> = items.iter().filter(|i| !i.2).map(|i| i.0.as_str()).collect();
-            assert_eq!(texts, ["开机启动", "吉祥物", "极简刘海", "设置…", "关于大白的岛-灵动胶囊", "退出"]);
+            assert_eq!(texts, ["开机启动", "吉祥物", "收至灵动条", "设置…", "关于大白的岛-灵动胶囊", "退出"]);
             assert_eq!([items[0].1, items[1].1, items[2].1], want, "勾选态应与状态一致");
             unsafe {
                 let _ = DestroyMenu(menu);
@@ -610,11 +610,11 @@ mod tests {
 
     #[test]
     fn labels_follow_the_interface_language() {
-        assert_eq!(labels(), ["开机启动", "吉祥物", "极简刘海", "关于大白的岛-灵动胶囊", "退出", "设置…"]);
+        assert_eq!(labels(), ["开机启动", "吉祥物", "收至灵动条", "关于大白的岛-灵动胶囊", "退出", "设置…"]);
         crate::locale::set(crate::locale::Language::English);
         let english = labels();
         crate::locale::set(crate::locale::Language::Chinese);
-        assert_eq!(english, ["Launch at startup", "Mascot", "Minimal notch", "About 大白的岛-灵动胶囊", "Quit", "Settings…"]);
+        assert_eq!(english, ["Launch at startup", "Mascot", "Collapse to strip", "About 大白的岛-灵动胶囊", "Quit", "Settings…"]);
     }
 
     #[test]

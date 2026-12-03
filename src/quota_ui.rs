@@ -1013,8 +1013,9 @@ impl App {
                     else if !a.enabled{ui.label(egui::RichText::new(crate::tr!("已暂停监控", "Monitoring paused")).size(11.0).color(ui.visuals().weak_text_color()));}
                     else if let Some(error)=error{ui.add(egui::Label::new(egui::RichText::new(error).size(11.0).color(crate::settings_theme::color(ui.ctx(),Color32::from_rgb(231,175,108),Color32::from_rgb(151,94,28)))).wrap());}
                     else if snapshot.is_none(){ui.label(egui::RichText::new(if self.quota.busy.contains(&a.id){crate::tr!("正在查询额度…", "Checking quota…")}else{crate::tr!("等待更新", "Waiting to update")}).size(11.0).color(ui.visuals().weak_text_color()));}
+                    crate::extras::setting_row(ui,crate::tr!("监控", "Monitor"),"",&mut a.enabled);
+                    crate::extras::setting_row(ui,crate::tr!("常驻岛上", "Pin on island"),"",&mut a.pinned);
                     ui.horizontal_wrapped(|ui|{
-                        ui.checkbox(&mut a.enabled,crate::tr!("监控", "Monitor"));ui.checkbox(&mut a.pinned,crate::tr!("常驻岛上", "Pin on island"));
                         if a.provider!=Provider::ZCode&&ui.add_enabled(!self.quota.busy.contains(&a.id),egui::Button::new(if error.is_some(){crate::tr!("重试", "Retry")}else{crate::tr!("刷新", "Refresh")})).clicked(){self.pending.push(Cmd::QuotaRefresh);}
                         if ui.button(crate::tr!("重新连接", "Reconnect")).clicked(){connect=Some(a.id.clone());}
                         if a.provider==Provider::Antigravity{

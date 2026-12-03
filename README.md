@@ -1,24 +1,34 @@
 # 大白的岛-灵动胶囊
 
-**V3.0.4（正式版）** · XUAN-JI · Windows x64
+**V3.0.5（正式版）** · XUAN-JI · Windows x64
 
-**[下载 Windows 安装包（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.4/Dabai-Island-v3.0.4-windows-x64-Setup.exe)** · [V3.0.4 发布说明与校验文件](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v3.0.4)
+**[下载 Windows 安装包（.exe）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.5/Dabai-Island-v3.0.5-windows-x64-Setup.exe)** · [V3.0.5 发布说明与校验文件](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/tag/v3.0.5)
 
 按住胶囊拖向其他屏幕边缘，松手会就近停靠。在「设置 → 位置」可以选择需要避让的前台应用。鼠标停在歌词上即可控制音乐，移到时间上可打开专注，停在某个额度上能查看该账户。点击消息圆点直达未读，也可以把文件拖进中转站。胶囊在本机运行，无需部署服务器。
 
 [![播放大白的岛 30 秒无声功能短片](docs/images/v302-demo-cover.jpg)](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.2/Dabai-Island-v3.0.2-demo-30s.mp4)
 
-[观看或下载 30 秒功能演示（MP4）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.2/Dabai-Island-v3.0.2-demo-30s.mp4) · [查看小条唤醒动图](docs/images/v21-wake.webp)
+[观看或下载 30 秒功能演示（MP4）](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.2/Dabai-Island-v3.0.2-demo-30s.mp4) · [查看灵动条唤醒动图](docs/images/v21-wake.webp)
 
-小条恢复后可以先看时间和额度。指针继续停留会打开对应卡片，移开就取消这次展开。需要阅读消息时，点新提醒可以直接进入。
+从灵动条唤醒后，先在灵动胶囊查看时间和额度。指针继续停留会打开对应的灵动卡片，移开就取消这次展开。需要阅读消息时，点新提醒可以直接进入。
 
 ## 下载与启动
 
 双击 Windows x64 安装程序，按向导完成安装。从桌面或开始菜单即可打开胶囊。安装程序包含 Codex 适配器和使用说明。卸载入口位于 Windows「设置 → 应用 → 已安装的应用」。
 
-习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.4/Dabai-Island-v3.0.4-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
+习惯手动解压的用户也可以下载 [Windows ZIP 便携包](https://github.com/XUAN-JI-01/dabai-island-capsule/releases/download/v3.0.5/Dabai-Island-v3.0.5-windows-x64.zip)。ZIP 解压后可直接运行，适合希望自行管理程序文件夹的用户。两种下载的 SHA-256 校验值见发布页。
 
-已安装 V3.0.2 或 V3.0.3 的用户可以在「设置 → 关于」检查更新，再点「下载并安装」。打开自动检查后，胶囊运行期间每 3 小时检查一次。如果旧版显示「更新服务暂时限流」，也可以从托盘退出后运行上面的安装包覆盖升级。两种方式都会保留本机设置和记录。
+已安装 V3.0.2 至 V3.0.4 的用户可以在「设置 → 关于」检查更新，再点「下载并安装」。打开自动检查后，胶囊运行期间每 3 小时检查一次。如果旧版显示「更新服务暂时限流」，也可以从托盘退出后运行上面的安装包覆盖升级。两种方式都会保留本机设置和记录。
+
+## 状态点与未读消息
+
+灵动条在左侧显示状态点。灵动胶囊横排、灵动卡片竖排，右侧圆形图标可以直接打开对应来源的未读消息。
+
+![灵动卡片两侧的状态点与消息图标，画面使用测试通知](docs/images/v305-card-indicators.png)
+
+打开「设置 → 隐私指示」可调整各项开关和颜色。默认未读消息为红色，摄像头为橙色，麦克风为绿色，位置为蓝色。关闭权限指示后仍可单独开启未读提醒。
+
+![独立隐私指示设置与四种默认颜色](docs/images/v305-privacy-settings.png)
 
 ## 岛上有哪些功能
 
@@ -47,7 +57,7 @@
 
 ![专注与健康的独立设置页。左图设置番茄钟与休息时长，右图设置喝水、久坐、提醒时段和午休。](docs/images/v303-focus-health.webp)
 
-![即梦积分为 994 时的常驻胶囊](docs/images/v3-points.png)
+![即梦积分为 994 时的灵动胶囊](docs/images/v3-points.png)
 
 ![V2.1 的会话、额度、日历、工资和天气界面](docs/images/v21-capsule.png)
 

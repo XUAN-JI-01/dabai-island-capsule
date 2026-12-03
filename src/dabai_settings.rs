@@ -1,5 +1,6 @@
 use crate::{app::App,dabai::Tab,extras::{setting_row,settings_card,settings_hint,settings_label,settings_segmented}};
 use eframe::egui;
+mod privacy;
 
 const EXPRESSION_SCENES: [(&str, &str); crate::dabai_face::NAMES.len()] = [
     ("没有活动时，大白安静地看着桌面。", "At rest between activities."),
@@ -44,7 +45,7 @@ impl App {
         for (id,label) in rows{
             let hidden=&mut self.settings.dabai.hidden_agent_quotas;
             let mut shown=!hidden.contains(&id);
-            if ui.push_id(&id,|ui|ui.checkbox(&mut shown,label)).inner.changed(){
+            if ui.push_id(&id,|ui|setting_row(ui,&label,"",&mut shown)).inner{
                 hidden.retain(|key|key!=&id);if !shown{hidden.push(id);}changed=true;
             }
         }
@@ -72,7 +73,7 @@ impl App {
                             let toggle=match agent{crate::agent_bridge::Agent::Claude=>&mut self.settings.dabai.claude,crate::agent_bridge::Agent::Codex=>&mut self.settings.dabai.codex,crate::agent_bridge::Agent::Kimi=>&mut self.settings.dabai.kimi,crate::agent_bridge::Agent::WorkBuddy=>&mut self.settings.dabai.workbuddy,crate::agent_bridge::Agent::Doubao=>&mut self.settings.dabai.doubao};
                             ui.label(agent.name());
                             let clicked=ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                crate::extras::switch(ui,toggle);
+                                crate::extras::setting_switch(ui,toggle,agent.name());
                                 let clicked=ui.small_button(state.action()).clicked();
                                 ui.weak(if *toggle{self.desk.receipt(agent,state)}else{"已关闭"});
                                 clicked
@@ -92,7 +93,7 @@ impl App {
             if self.settings.dabai.quota {self.agent_quota_controls(ui);}
         });});
         settings_label(ui,"小岛显示");
-        settings_card(ui,|ui|{setting_row(ui,"在常驻栏显示进行中的会话","任务结束后收起标题。",&mut self.settings.dabai.show_session_title);});
+        settings_card(ui,|ui|{setting_row(ui,crate::tr!("在灵动胶囊显示进行中的会话","Show active sessions on the capsule"),crate::tr!("任务结束后收起标题。","Hide the title when the task finishes."),&mut self.settings.dabai.show_session_title);});
         settings_label(ui,"会话列表");
         settings_card(ui,|ui|{
             let prefs=&mut self.settings.dabai;
@@ -119,28 +120,17 @@ impl App {
         });});
     }
     pub(crate) fn edge_settings(&mut self,ui:&mut egui::Ui){
-        settings_label(ui,"隐私指示");
-        settings_card(ui,|ui|{
-            let p=&mut self.settings.dabai;
-            setting_row(ui,"未读消息","红色",&mut p.unread_light);
-            setting_row(ui,"显示权限指示点","跟随 Windows 上报的使用状态",&mut p.privacy_lights);
-            ui.add_enabled_ui(p.privacy_lights,|ui|{
-                setting_row(ui,"摄像头","绿色",&mut p.camera_light);
-                setting_row(ui,"麦克风","橙色",&mut p.mic_light);
-                setting_row(ui,"定位","蓝色",&mut p.location_light);
-            });
-        });
-        settings_label(ui,"悬停与拖动");
+        settings_label(ui,crate::tr!("悬停与拖动","Hover and drag"));
         settings_card(ui,|ui|{
             ui.horizontal(|ui|{
                 ui.label("悬停展开延迟");
                 ui.add(egui::Slider::new(&mut self.settings.dabai.dwell,0.1..=2.0).fixed_decimals(2).suffix(" 秒"));
             });
-            settings_hint(ui,"鼠标停稳后展开卡片。按住胶囊并移动即可拖动。");
+            settings_hint(ui,crate::tr!("鼠标停稳后展开灵动卡片。按住灵动胶囊即可拖动。","Hold the capsule to drag. Keep the pointer still to open the card."));
         });
         settings_label(ui,"贴边隐藏");
         settings_card(ui,|ui|{
-            settings_segmented(ui,&mut self.settings.dabai.auto_edge,&[(false,"永不自动贴边"),(true,"闲置时贴边")],92.0);
+            setting_row(ui,crate::tr!("闲置时贴边","Dock when idle"),crate::tr!("闲置后收至屏幕边缘，显示灵动条。","Show the strip at the screen edge when idle."),&mut self.settings.dabai.auto_edge);
             if self.settings.dabai.auto_edge {
                 ui.add_space(5.0);
                 ui.horizontal(|ui|{ui.label("闲置时间");ui.add(egui::Slider::new(&mut self.settings.dabai.edge_delay,5..=300).suffix(" 秒"));});
@@ -206,8 +196,8 @@ impl App {
         });
     }
     pub(crate) fn toolbar_settings(&mut self,ui:&mut egui::Ui) {
-        settings_hint(ui,"按住左侧手柄，拖到目标图标所在的行。松开后，岛上图标立即按新顺序排列。");
-        setting_row(ui,"展开时显示功能图标","关闭后使用「更多功能」菜单切换页面",&mut self.settings.show_page_shortcuts);
+        settings_hint(ui,crate::tr!("拖动左侧手柄可调整灵动卡片顶栏的功能顺序。", "Drag the handles to reorder the card's navigation icons."));
+        setting_row(ui,crate::tr!("展开时显示功能图标","Show navigation icons"),crate::tr!("关闭后，可从「更多功能」切换页面。","When off, switch pages using More Features."),&mut self.settings.show_page_shortcuts);
         let tabs=self.toolbar(true);
         let mut reorder=None;let mut jump=None;
         let now=ui.input(|i|i.time);
@@ -221,28 +211,43 @@ impl App {
                 let label=self.tab_name(tab).to_owned();
                 let (name,bytes)=crate::desk_icons::svg(self.tab_icon(tab));
                 ui.add(egui::Image::from_bytes(format!("bytes://dabai/settings-{name}.svg"),bytes).fit_to_exact_size(egui::vec2(16.0,16.0)).tint(self.tab_color(tab)));
-                ui.label(label);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    match tab{
-                        Tab::Home=>{crate::extras::switch(ui,&mut self.settings.dabai.home_enabled);}
-                        Tab::Controls=>{crate::extras::switch(ui,&mut self.settings.dabai.controls_enabled);}
-                        Tab::Agent=>{crate::extras::switch(ui,&mut self.settings.dabai.agent);}
-                        Tab::Messages=>{crate::extras::switch(ui,&mut self.settings.notifications);}
-                        Tab::Clipboard=>{if crate::extras::switch(ui,&mut self.settings.clipboard_history)&&self.settings.clipboard_history&&!self.module_on(3){self.set_page_visible(3,true);}}
-                        Tab::Page(i) if *i<self.settings.page_order.len()=>{
-                            let mut on=self.module_on(*i);let initial=on;
-                            let can_disable=!on||self.settings.visible_pages.iter().filter(|x|**x).count()>1;
-                            ui.add_enabled_ui(can_disable,|ui|crate::extras::switch(ui,&mut on));
-                            if on!=initial{self.set_page_visible(*i,on);}
-                            let hidden=self.settings.hidden_settings_pages[*i];
-                            if crate::extras::page_visibility_action(ui,on,hidden,can_disable) {
-                                self.set_page_settings_hidden(*i,!hidden);
+                const SETTINGS_BUTTON_WIDTH: f32 = 48.0;
+                let name_width=(ui.available_width()-crate::extras::SETTINGS_SWITCH_W-SETTINGS_BUTTON_WIDTH-2.0*ui.spacing().item_spacing.x).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(name_width,30.0),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                    ui.set_min_width(name_width);
+                    ui.add(egui::Label::new(&label).truncate());
+                });
+                let response=ui.scope(|ui|{
+                    ui.spacing_mut().button_padding=egui::vec2(2.0,1.0);
+                    ui.add_sized([SETTINGS_BUTTON_WIDTH,32.0], egui::Button::new(egui::RichText::new(crate::tr!("设置","Settings")).size(12.0)).truncate())
+                }).inner;
+                response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),crate::tr!("{}设置","{} settings";label)));
+                if response.clicked(){jump=Some(tab.clone());}
+                let title=crate::tr!("启用{}", "Enable {}";label);
+                match tab{
+                    Tab::Home=>{crate::extras::setting_switch(ui,&mut self.settings.dabai.home_enabled,&title);}
+                    Tab::Controls=>{crate::extras::setting_switch(ui,&mut self.settings.dabai.controls_enabled,&title);}
+                    Tab::Agent=>{crate::extras::setting_switch(ui,&mut self.settings.dabai.agent,&title);}
+                    Tab::Messages=>{crate::extras::setting_switch(ui,&mut self.settings.notifications,&title);}
+                    Tab::Clipboard=>{
+                        if crate::extras::setting_switch(ui,&mut self.settings.clipboard_history,&title) && self.settings.clipboard_history && !self.module_on(crate::app::SHELF_PAGE){
+                            self.set_page_visible(crate::app::SHELF_PAGE,true);
+                        }
+                    }
+                    Tab::Page(i) if *i<self.settings.page_order.len()=>self.module_setting_switch(ui,*i,&title),
+                    #[cfg(feature="sdk-js")]
+                    Tab::Page(i)=>{
+                        if let Some((id,_))=self.status_pages.get(*i-crate::app::PAGE_NAMES.len()) {
+                            let independent=self.plugins.independent_status_page_preferences().any(|(key,_,enabled,_)|key==id && enabled);
+                            let mut on=true;
+                            if ui.add_enabled_ui(independent,|ui|crate::extras::setting_switch(ui,&mut on,&title)).inner {
+                                if let Err(err)=self.plugins.set_status_page_enabled(id,on) {self.desk.feedback=err.to_string();}
                             }
                         }
-                        Tab::Page(_)=>{}
                     }
-                    if ui.small_button("设置").clicked(){jump=Some(tab.clone());}
-                });
+                    #[cfg(not(feature="sdk-js"))]
+                    Tab::Page(_)=>unreachable!("toolbar contains only built-in pages"),
+                }
             })).inner.response;
             if self.dabai.drag.as_ref().is_some_and(|(_,at)|now-at>=0.18)
                 && pos.is_some_and(|p|ui.clip_rect().contains(p)&&row.rect.contains(p)){

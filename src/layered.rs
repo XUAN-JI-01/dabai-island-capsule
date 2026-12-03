@@ -194,6 +194,7 @@ pub struct Layered {
     bits: *mut u8,
     size: (i32, i32),
     origin: [i32; 2],
+    clip: Option<RECT>,
     last: Option<u64>,
 }
 
@@ -205,10 +206,26 @@ impl Layered {
             unsafe { let _ = DestroyWindow(display); }
             return Err(windows::core::Error::from_win32());
         }
-        Ok(Self { display, dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), size: (0, 0), origin: [0, 0], last: None })
+        Ok(Self { display, dc, bitmap: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), size: (0, 0), origin: [0, 0], clip: None, last: None })
     }
 
     pub(crate) fn display(&self) -> HWND { self.display }
+
+    pub(crate) fn clip_to_screen(&mut self, target: Option<RECT>) {
+        unsafe {
+            let local = target.map(|bounds| {
+                let mut display = RECT::default();
+                if GetWindowRect(self.display, &mut display).is_err() { return RECT::default(); }
+                RECT { left: bounds.left - display.left, top: bounds.top - display.top,
+                    right: bounds.right - display.left, bottom: bounds.bottom - display.top }
+            });
+            if local == self.clip { return; }
+            let region = local.map_or(HRGN::default(), |r| CreateRectRgn(r.left,r.top,r.right,r.bottom));
+            if local.is_some() && region.is_invalid() { return; }
+            if SetWindowRgn(self.display, region, true) != 0 { self.clip = local; }
+            else if !region.is_invalid() { let _ = DeleteObject(region); }
+        }
+    }
 
     fn ensure_bitmap(&mut self, w: i32, h: i32) -> bool {
         if self.size == (w, h) && !self.bits.is_null() { return true; }
@@ -344,6 +361,12 @@ impl Layered {
             let _ = ShowWindow(self.display, SW_HIDE);
         }
         self.last = None;
+    }
+
+    pub(crate) fn discard_detached_pixels(&mut self) {
+        if self.last.is_none() {
+            unsafe { self.release_bitmap(); }
+        }
     }
 }
 
@@ -490,14 +513,18 @@ mod tests {
                 frame[3] = (i % 200) as u8;
                 assert!(layered.present(owner, [w, h], &frame).unwrap(), "每帧画面不同，必须真正提交");
             };
-            present(300, &mut layered);
+            // Windows can allocate its compositor resources after the first few
+            // hundred submissions. Compare successive steady-state intervals.
+            present(3300, &mut layered);
             let gdi = |kind| GetGuiResources(GetCurrentProcess(), kind);
             let (mem0, gdi0, user0) = (crate::resources::snapshot().unwrap().private_bytes, gdi(GR_GDIOBJECTS), gdi(GR_USEROBJECTS));
-            present(3000, &mut layered);
-            let (mem1, gdi1, user1) = (crate::resources::snapshot().unwrap().private_bytes, gdi(GR_GDIOBJECTS), gdi(GR_USEROBJECTS));
-            eprintln!("3000 帧：私有内存 {:+.1} MB，GDI {gdi0}→{gdi1}，USER {user0}→{user1}", (mem1 as f64 - mem0 as f64) / 1048576.0);
-            assert!(mem1 < mem0 + 8 * 1024 * 1024, "3000 帧后私有内存增长超过 8MB");
-            assert!(gdi1 <= gdi0 + 2 && user1 <= user0 + 2, "GDI/USER 对象随帧数增长");
+            for batch in 1..=3 {
+                present(3000, &mut layered);
+                let (mem1, gdi1, user1) = (crate::resources::snapshot().unwrap().private_bytes, gdi(GR_GDIOBJECTS), gdi(GR_USEROBJECTS));
+                eprintln!("第 {batch} 组 3000 帧：私有内存 {:+.1} MB，GDI {gdi0}→{gdi1}，USER {user0}→{user1}", (mem1 as f64 - mem0 as f64) / 1048576.0);
+                assert!(mem1 < mem0 + 8 * 1024 * 1024, "连续提交后私有内存增长超过 8MB");
+                assert!(gdi1 <= gdi0 + 2 && user1 <= user0 + 2, "GDI/USER 对象随帧数增长");
+            }
             drop(layered);
             let _ = DestroyWindow(owner);
         }

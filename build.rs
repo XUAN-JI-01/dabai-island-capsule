@@ -34,7 +34,13 @@ fn main() {
     let minor = env!("CARGO_PKG_VERSION_MINOR");
     let patch = env!("CARGO_PKG_VERSION_PATCH");
     let number = if patch == "0" { format!("{major}.{minor}") } else { format!("{major}.{minor}.{patch}") };
-    let display = format!("V{number}（正式版）");
+    let edition = if std::env::var("DABAI_BUILD_CHANNEL").as_deref() == Ok("preview") {
+        "开发预览"
+    } else {
+        "正式版"
+    };
+    let display = format!("V{number}（{edition}）");
+    println!("cargo:rerun-if-env-changed=DABAI_BUILD_CHANNEL");
     println!("cargo:rustc-env=CAPSULE_DISPLAY_VERSION={display}");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=app.rc");

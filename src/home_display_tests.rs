@@ -1,4 +1,122 @@
 #[test]
+fn idle_strip_survives_hours_on_every_edge_and_keeps_fullscreen_content_quiet() {
+    use crate::model::Dock;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for dock in [Dock::Top, Dock::Bottom, Dock::Left, Dock::Right] {
+        let mut h = H::new();
+        h.app.settings.dock = dock;
+        h.app.settings.skin = match dock {
+            Dock::Top => crate::model::Skin::Classic,
+            Dock::Left => crate::model::Skin::GlassDark,
+            Dock::Right | Dock::Bottom => crate::model::Skin::Liquid,
+        };
+        h.app.settings.dabai.auto_edge = true;
+        h.app.settings.dabai.edge_delay = 5;
+        h.app.settings.minimal = false;
+        h.app.settings.browser_minimal = false;
+        let size = if dock.is_side() { egui::vec2(crate::side_dock::SIDE_W, crate::side_dock::SIDE_H) }
+            else { egui::vec2(WIN_W, WIN_H) };
+        let win = Rect::from_min_size(Pos2::ZERO, size);
+        let mut raster = crate::preview_raster::Raster::new(size.x as usize, size.y as usize);
+        let mut sample = |time: f64, locked, fullscreen| {
+            let backdrop = if time >= 7200. { 0.85 } else { 0.07 };
+            let env = Env { t: time, today: "2026-12-03".into(), clock: "11:00:00".into(),
+                backdrop: Some([backdrop; 3]), screen_locked: locked, fullscreen_hidden: fullscreen, ..Default::default() };
+            let mut bounds = None;
+            let output = h.ctx.run(egui::RawInput { screen_rect: Some(win), time: Some(time), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let out = h.app.frame(ui, win, &env);
+                    bounds = out.collapsed_strip;
+                    assert_eq!(out.visible_region(true, fullscreen), None);
+                    assert_eq!(out.visible_region(false, true), bounds);
+                    if !locked && !fullscreen { assert_eq!(out.visible_region(false, false), Some(out.region)); }
+                });
+            });
+            raster.update_textures(&output.textures_delta);
+            if let Some(rect) = bounds.filter(|_| time >= 120.) {
+                raster.buf.fill([backdrop, backdrop, backdrop, 1.]);
+                raster.draw(&h.ctx.tessellate(output.shapes, 1.), 1.);
+                let mut visible_pixels = 0;
+                for y in rect.top().max(0.) as usize..(rect.bottom().ceil() as usize).min(raster.h) {
+                    for x in rect.left().max(0.) as usize..(rect.right().ceil() as usize).min(raster.w) {
+                        if (raster.buf[y * raster.w + x][1] - backdrop).abs() > 0.12 { visible_pixels += 1; }
+                    }
+                }
+                assert!(visible_pixels >= 20, "{dock:?} strip lost contrast on background {backdrop}");
+            }
+            bounds
+        };
+        assert!(sample(0., false, false).is_none());
+        for n in 0..120 { sample(6. + n as f64 / 60., false, false); }
+        let strip = sample(8., false, false).expect("idle timeout must leave a visible edge handle");
+        assert!(strip.is_positive() && win.contains_rect(strip));
+        assert!((strip.width().min(strip.height()) - crate::app::BAR_H_MIN).abs() < 0.6);
+        for (time, fullscreen) in [(120., false), (3600., true), (7200., false)] {
+            let still = sample(time, false, fullscreen).expect("idle and fullscreen must preserve the strip");
+            assert!((still.center() - strip.center()).length() < 1.);
+        }
+        assert!(sample(7201., true, false).is_none());
+    }
+}
+
+#[test]
+fn live_portraits_deliver_idle_blinks_without_input() {
+    use crate::{app::PAYROLL_PAGE, dabai_gestures::Surface};
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::bar_layout::animations_enabled() { return; }
+    for surface in [Surface::Resident, Surface::Home, Surface::Payroll] {
+        let mut h = H::new();
+        h.app.settings.pet = true;
+        h.app.settings.skin = crate::model::Skin::Classic;
+        h.app.settings.island_shape = crate::model::IslandShape::Pill;
+        match surface {
+            Surface::Home => { h.app.show_page(1); h.app.choose_tab(&crate::dabai::Tab::Home); },
+            Surface::Payroll => {
+                h.app.settings.visible_pages[PAYROLL_PAGE] = true;
+                h.app.settings.dabai.payroll.monthly = 7200.;
+                h.app.show_page(PAYROLL_PAGE);
+            }
+            Surface::Resident => {}
+        }
+        if surface != Surface::Resident { h.app.forced_open_until = 30.; }
+        for _ in 0..72 { h.frame(Vec::new()); }
+        let win = Rect::from_min_size(Pos2::ZERO, egui::vec2(WIN_W, WIN_H));
+        let mut sample = |time: f64, locked, hidden, reduced| {
+            let env = Env { t: time, today: "2026-12-02".into(), clock: "09:41:00".into(),
+                screen_locked: locked, fullscreen_hidden: hidden, ..Default::default() };
+            let mut result = (false, std::time::Duration::ZERO);
+            let _ = h.ctx.run(egui::RawInput { screen_rect: Some(win), time: Some(time), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    if reduced { ui.style_mut().animation_time = 0.; }
+                    let out = h.app.frame(ui, win, &env);
+                    result = (out.face_blinking, out.repaint_after);
+                });
+            });
+            result
+        };
+        let mut time = 2.;
+        let mut saw_blink = false;
+        let mut returned_to_rest = false;
+        while time < 9. {
+            let (blinking, next) = sample(time, false, false, false);
+            if blinking { saw_blink = true; }
+            else if saw_blink { returned_to_rest = true; break; }
+            time += next.as_secs_f64().max(0.001) + 0.015;
+        }
+        assert!(saw_blink, "visible portrait must blink with no cursor or input");
+        assert!(returned_to_rest, "the capsule should deliver the open pose and idle again");
+        // Each interval spans at least one scheduled blink.
+        for (locked, hidden, reduced) in [(true,false,false),(false,true,false),(false,false,true)] {
+            for _ in 0..65 {
+                time += 0.1;
+                let (blinking, _) = sample(time, locked, hidden, reduced);
+                assert!(!blinking, "the face must release its animation demand");
+            }
+        }
+    }
+}
+
+#[test]
 fn capsule_desk_home_face_contrast_and_size_at_native_dpi() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (scale, backdrop, light) in [(1.0, 0.9, true), (1.25, 0.12, false), (2.0, 0.9, true)] {

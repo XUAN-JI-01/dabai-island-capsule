@@ -54,7 +54,7 @@ impl Picker {
     pub(crate) fn settings(&mut self,ui:&mut egui::Ui,settings:&mut Settings) {
         settings_label(ui,crate::tr!("前台应用避让", "Foreground apps"));
         settings_card(ui,|ui|{
-            setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("切到下列应用时收成细线，切走后恢复胶囊。", "Shrink while a listed app is in the foreground and restore the capsule when you switch away."),&mut settings.browser_minimal);
+            setting_row(ui,crate::tr!("自动避让", "Auto-avoid apps"),crate::tr!("切到下列应用时收至灵动条，切走后恢复灵动胶囊。", "Show the strip while a listed app is in the foreground and restore the capsule when you switch away."),&mut settings.browser_minimal);
             ui.add_enabled_ui(settings.browser_minimal,|ui|{
                 ui.separator();
                 setting_row(ui,crate::tr!("常用浏览器", "Popular browsers"),crate::tr!("浏览器在前台时避让，包括未最大化的窗口。", "Shrink while a browser is active, including windowed browsers."),&mut settings.avoid_browsers);

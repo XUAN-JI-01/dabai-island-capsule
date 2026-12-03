@@ -174,7 +174,7 @@ fn health_settings_support_direct_input_and_preserve_pending_reminders(){
         assert!(!h.app.is_editing());
     }
     h.click_text("5 分钟");h.frame(vec![]);h.frame(vec![egui::Event::Text("50".into())]);
-    h.click(H::local(357.0,89.0));h.frame(vec![]);
+    h.click_card_control("water-2-plus");h.frame(vec![]);
     assert_eq!(crate::model::Settings::load().water_minutes,55,"加号应先保存手输值，再增加五分钟");
     h.click_text("55 分钟");h.frame(vec![]);h.frame(vec![egui::Event::Text("40".into())]);
     h.frame(vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}]);h.frame(vec![]);

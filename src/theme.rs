@@ -117,6 +117,11 @@ fn font_dirs() -> Vec<PathBuf> {
 
 /// 装载三档字重。每档 = 拉丁字体 + 中文回退 + 韩文回退；缺哪个就跳过，最后兜底 egui 内置字体。
 pub fn load_fonts(ctx: &egui::Context) {
+    ctx.options_mut(|options| {
+        // Rasterize glyphs on first use and let the texture handle own each uploaded icon.
+        options.preload_font_glyphs = false;
+        options.reduce_texture_memory = true;
+    });
     ctx.set_fonts(shared_fonts().clone());
 }
 

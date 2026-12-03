@@ -555,11 +555,11 @@ impl App {
                         clock(ui, &mut b.from);
                         ui.label("至");
                         clock(ui, &mut b.to);
-                        ui.checkbox(&mut b.paid, "计薪");
-                        if ui.small_button("移除").clicked() {
-                            remove = Some(i);
-                        }
-                    })
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(crate::tr!("移除","Remove")).clicked() { remove = Some(i); }
+                        });
+                    });
+                    crate::extras::setting_row(ui, crate::tr!("此休息时段计薪", "Paid break"), "", &mut b.paid);
                 });
             }
             if let Some(i) = remove {
@@ -590,7 +590,7 @@ impl App {
         });
         settings_label(ui, "显示与提醒");
         settings_card(ui, |ui| {
-            crate::extras::setting_row(ui, "在胶囊常驻", "", &mut p.pin);
+            crate::extras::setting_row(ui, crate::tr!("在灵动胶囊常驻","Pin on the capsule"), "", &mut p.pin);
             if p.pin {
                 crate::extras::settings_segmented(ui, &mut p.display, &[
                     (0, "已赚金额"), (1, "上下班倒计时"), (2, "轮换"), (3, "发薪日"),

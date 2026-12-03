@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, Rect};
 use std::borrow::Cow;
 #[path = "settings_navigation.rs"]
 mod settings_navigation;
+pub(crate) use settings_navigation::focus_ring as settings_focus_ring;
 pub(crate) use settings_navigation::icon_text as settings_icon_text;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1369,9 +1370,9 @@ impl App {
         self.settings_editing=false;
         match self.settings_category {
             0=>{
-                let choices=[(crate::tr!("吉祥物", "Mascot"),self.settings.pet),(crate::tr!("极简刘海", "Minimal Mode"),self.settings.minimal),(crate::tr!("系统提示", "System Alerts"),self.settings.system_hud),(crate::tr!("全屏隐藏", "Hide in Full Screen"),self.settings.hide_fullscreen)];
+                let choices=[(crate::tr!("吉祥物", "Mascot"),self.settings.pet),(crate::tr!("灵动条", "Strip"),self.settings.minimal),(crate::tr!("系统提示", "System Alerts"),self.settings.system_hud),(crate::tr!("全屏隐藏", "Hide in Full Screen"),self.settings.hide_fullscreen)];
                 for (i,(name,on)) in choices.iter().enumerate(){let x=42.0+(i%2) as f32*169.0;let y=57.0+(i/2) as f32*27.0;let text=format!("{}  {}",name,if *on{crate::tr!("开", "On")}else{crate::tr!("关", "Off")});if setting_button(c,x,y,158.0,&text,*on,&format!("general-{i}")){match i{0=>self.set_pet(!self.settings.pet),1=>self.set_minimal(!self.settings.minimal),2=>self.settings.system_hud=!self.settings.system_hud,_=>self.settings.hide_fullscreen=!self.settings.hide_fullscreen}}}
-                c.text(42.0,116.0,crate::tr!("大白的岛-灵动胶囊收起时常驻；极简模式保留细线", "Minimal mode shows a thin line when collapsed."),10.5,W::Regular,theme::GRAY,H::Left);
+                c.text(42.0,116.0,crate::tr!("开启后，灵动胶囊可收至灵动条。", "Allow the capsule to collapse to a strip."),10.5,W::Regular,theme::GRAY,H::Left);
             }
             1 if self.health_time=>self.health_time_page(c),
             1=>{
@@ -1447,45 +1448,58 @@ impl App {
     }
 }
 
-pub(crate) fn switch(ui:&mut egui::Ui,value:&mut bool)->bool {
-    setting_switch(ui, value, crate::tr!("开关", "Toggle"))
+pub(crate) fn setting_switch(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
+    setting_switch_with_label(ui, value, title, None)
 }
 
-fn setting_switch(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
-    let (hit, mut response) = ui.allocate_exact_size(egui::vec2(SETTINGS_SWITCH_W, 30.0), egui::Sense::click());
+fn setting_switch_with_label(ui: &mut egui::Ui, value: &mut bool, title: &str, label: Option<egui::Rect>) -> bool {
+    let (id, hit) = ui.allocate_space(egui::vec2(SETTINGS_SWITCH_W, 30.0));
+    let mut response = ui.interact(label.map_or(hit, |label| label.union(hit)), id, egui::Sense::click());
     if response.clicked() { *value = !*value; response.mark_changed(); }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title));
-    let rect = egui::Rect::from_center_size(hit.center(), egui::vec2(SETTINGS_SWITCH_W, 20.0));
+    setting_switch_info(ui, &response, *value, title, ui.is_enabled());
+    paint_setting_switch(ui, ui.painter(), &response, *value, hit.center());
+    settings_navigation::focus_ring(ui, &response);
+    response.changed()
+}
+
+pub(crate) fn setting_switch_info(ui: &egui::Ui, response: &egui::Response, value: bool, title: &str, enabled: bool) {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, value, title));
+    #[cfg(windows)]
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_role(egui::accesskit::Role::Switch));
+    #[cfg(not(windows))]
+    let _ = ui;
+}
+
+pub(crate) fn paint_setting_switch(ui: &egui::Ui, painter: &egui::Painter, response: &egui::Response, value: bool, center: egui::Pos2) {
+    let rect = egui::Rect::from_center_size(center, egui::vec2(SETTINGS_SWITCH_W, 20.0));
     let accent = crate::settings_theme::accent(ui.ctx());
     let off = Brush::StrongControl.get(ui.ctx());
     let contrast = crate::settings_theme::windows_colors(ui.ctx()).contrast;
-    let fill = if *value { accent } else if let Some(c) = contrast { c.surface } else { Color32::TRANSPARENT };
-    ui.painter().rect_filled(rect, 10.0, fill);
-    if !*value { ui.painter().rect_stroke(rect, 10.0, egui::Stroke::new(1.0, off), egui::StrokeKind::Inside); }
+    let fill = if value { accent } else if let Some(c) = contrast { c.surface } else { Color32::TRANSPARENT };
+    painter.rect_filled(rect, 10.0, fill);
+    if !value { painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, off), egui::StrokeKind::Inside); }
     let t = if crate::settings_theme::windows_colors(ui.ctx()).motion {
-        ui.ctx().animate_bool_with_time(response.id, *value, 0.10)
-    } else if *value { 1.0 } else { 0.0 };
+        ui.ctx().animate_bool_with_time(response.id, value, 0.10)
+    } else if value { 1.0 } else { 0.0 };
     let center = egui::pos2(egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t), rect.center().y);
     let size = if response.is_pointer_button_down_on() { egui::vec2(17., 14.) }
         else if response.hovered() { egui::vec2(14., 14.) } else { egui::vec2(12., 12.) };
-    let thumb = if *value { crate::settings_theme::on_accent(ui.ctx()) } else { off };
-    ui.painter().rect_filled(egui::Rect::from_center_size(center, size), 7.0, thumb);
-    settings_navigation::focus_ring(ui, &response);
-    response.changed()
+    let thumb = if value { crate::settings_theme::on_accent(ui.ctx()) } else { off };
+    painter.rect_filled(egui::Rect::from_center_size(center, size), 7.0, thumb);
 }
 /// 设置页版式：标签列宽、开关尺寸、控件与卡片右边缘之间的固定留白。
 pub(crate) const SETTINGS_LABEL_W: f32 = 80.0;
 pub(crate) const SETTINGS_SWITCH_W: f32 = 40.0;
 const SETTINGS_ROW_GAP: f32 = 16.0;
 
-fn setting_row_text(ui:&mut egui::Ui,title:&str,description:&str,width:f32){
+fn setting_row_text(ui:&mut egui::Ui,title:&str,description:&str,width:f32)->egui::Rect{
     let ctx=&ui.ctx().clone();
     ui.vertical(|ui|{
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y=2.0;
         ui.add(egui::Label::new(egui::RichText::new(title).size(14.0).color(Brush::Text.get(ctx))).wrap());
         if !description.is_empty(){ui.add(egui::Label::new(egui::RichText::new(description).size(12.0).color(Brush::SecondaryText.get(ctx))).wrap());}
-    });
+    }).response.rect
 }
 
 /// 开关行：左侧标题 + 说明（宽度固定、自动换行），右侧开关，长说明也不会把开关挤出卡片。
@@ -1509,16 +1523,17 @@ fn disclosure_switch(ui:&mut egui::Ui,key:&str,title:&str,description:&str,value
     open
 }
 
-pub(crate) fn setting_row(ui:&mut egui::Ui,title:&str,description:&str,value:&mut bool){
+pub(crate) fn setting_row(ui:&mut egui::Ui,title:&str,description:&str,value:&mut bool)->bool{
     ui.add_space(2.0);
-    ui.horizontal(|ui|{
-        let text_w=(ui.available_width()-SETTINGS_SWITCH_W-SETTINGS_ROW_GAP).max(120.0);
-        setting_row_text(ui,title,description,text_w);
-        // add_space 之后还会再插入一次 item_spacing.x，这里一并扣掉，开关才不会每行往外挤一点。
-        ui.add_space((ui.available_width()-SETTINGS_SWITCH_W-ui.spacing().item_spacing.x).max(0.0));
-        setting_switch(ui,value,title);
-    });
+    let changed=ui.horizontal(|ui|{
+        let text_w=(ui.available_width()-SETTINGS_SWITCH_W-SETTINGS_ROW_GAP).max(0.0);
+        let label=setting_row_text(ui,title,description,text_w);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+            setting_switch_with_label(ui,value,title,Some(label))
+        }).inner
+    }).inner;
     ui.add_space(2.0);
+    changed
 }
 
 /// 模块关闭时禁用常驻开关，圆点仍反映保存的偏好。
@@ -1526,17 +1541,6 @@ fn resident_setting_row(ui:&mut egui::Ui,title:&str,description:&str,module_on:b
     ui.add_enabled_ui(module_on,|ui|{
         setting_row(ui,title,if module_on {description}else{crate::tr!("功能页已关闭", "This feature is off")},value);
     });
-}
-
-pub(crate) const PAGE_VISIBILITY_ACTION_WIDTH: f32 = 92.0;
-
-pub(crate) fn page_visibility_action(ui:&mut egui::Ui,on:bool,hidden:bool,can_disable:bool)->bool{
-    let label=if hidden {crate::tr!("显示入口", "Show")} else if on {crate::tr!("关闭并隐藏", "Off & Hide")} else {crate::tr!("隐藏入口", "Hide")};
-    let response=ui.add_enabled_ui(can_disable,|ui|{
-        ui.add_sized([PAGE_VISIBILITY_ACTION_WIDTH,26.0],egui::Button::new(egui::RichText::new(label).size(12.0)).frame(false))
-    }).inner.on_disabled_hover_text(crate::tr!("至少保留一个页面", "Keep at least one page"));
-    if response.clicked() {ui.ctx().request_repaint();}
-    response.clicked()
 }
 
 /// 设置页统一的分段选择器（灰色底框 + 选中块）。返回值为是否发生了切换。
@@ -1628,11 +1632,6 @@ pub(crate) fn settings_advanced(ui:&mut egui::Ui,id:&str,add:impl FnOnce(&mut eg
         add(ui);
     }
 }
-/// The adjacent action has the accent; the state uses the secondary text brush.
-fn settings_state_chip(ui:&mut egui::Ui,on:bool){
-    let text=if on{crate::tr!("已开启", "On")}else{crate::tr!("已关闭", "Off")};
-    ui.label(egui::RichText::new(text).size(12.0).color(Brush::SecondaryText.get(ui.ctx())));
-}
 /// 设置页统一的控件样式（按钮、输入框、选中色）；设置页正文和弹窗共用。
 pub(crate) fn settings_apply_style(ui:&mut egui::Ui){
     let ctx=&ui.ctx().clone();
@@ -1685,15 +1684,6 @@ pub(crate) fn settings_modal_title(ui:&mut egui::Ui,title:&str)->bool{
 }
 /// 设置页分割线（样式由 settings_apply_style 统一设定）。
 fn settings_separator(ui:&mut egui::Ui){ui.separator();}
-/// 可点选的标签：开启时绿色底，关闭时描边灰字。
-fn settings_toggle_chip(ui:&mut egui::Ui,text:&str,on:bool)->egui::Response{
-    let ctx=&ui.ctx().clone();
-    let label=text.to_string();
-    let fg=if on{crate::settings_theme::accent(ctx)}else{settings_color(ctx,Color32::from_gray(185),Color32::from_gray(80))};
-    let fill=if on{crate::settings_theme::accent(ctx).gamma_multiply(0.15)}else{Color32::TRANSPARENT};
-    let stroke=if on{egui::Stroke::NONE}else{egui::Stroke::new(1.0,settings_color(ctx,Color32::from_rgb(60,60,66),Color32::from_rgb(214,218,225)))};
-    ui.add(egui::Button::new(egui::RichText::new(label).size(12.0).color(fg)).fill(fill).stroke(stroke).corner_radius(13.0).min_size(egui::vec2(0.0,26.0)))
-}
 /// Microsoft Fluent System Icons, also used when a Windows symbol font is unavailable.
 fn settings_fluent_icon(tab: usize) -> egui::ImageSource<'static> {
     macro_rules! fluent {
@@ -1724,6 +1714,7 @@ fn settings_fluent_icon(tab: usize) -> egui::ImageSource<'static> {
         19 => fluent!("agent"),
         20 => fluent!("payroll"),
         SETTINGS_TAB_HOME => egui::include_image!("../assets/desk-lucide/house.svg"),
+        SETTINGS_TAB_PRIVACY => egui::include_image!("../assets/settings-icons/privacy-shield.svg"),
         _ => fluent!("system"),
     }
 }
@@ -1850,12 +1841,14 @@ pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
 pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
 pub(crate) const SETTINGS_TAB_HOME: usize = 21;
+pub(crate) const SETTINGS_TAB_PRIVACY: usize = 22;
 /// Each sidebar entry owns an inclusive range of stable route IDs.
-fn settings_groups()->[(&'static str,usize,usize,&'static str);18] {
+fn settings_groups()->[(&'static str,usize,usize,&'static str);19] {
     [
         (crate::tr!("通用", "General"),0,0,crate::tr!("外观与行为", "Appearance & behavior")),
         (crate::tr!("外观", "Appearance"),SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""),
         (crate::tr!("位置", "Position"),SETTINGS_TAB_POSITION,SETTINGS_TAB_POSITION,""),
+        (crate::tr!("隐私指示", "Privacy indicators"),SETTINGS_TAB_PRIVACY,SETTINGS_TAB_PRIVACY,""),
         (crate::tr!("页面管理", "Pages"),SETTINGS_TAB_PAGES,SETTINGS_TAB_PAGES,""),
         (crate::tr!("主页", "Home"),SETTINGS_TAB_HOME,SETTINGS_TAB_HOME,crate::tr!("工作台", "Workspace")),
         ("AI Agent",19,19,""),
@@ -1908,12 +1901,12 @@ fn settings_sidebar_row(
     } else {
         settings_color(&ctx, Color32::from_gray(229), Color32::from_gray(48))
     };
-    let symbol=tab.filter(|&tab|contrast.is_some() || tab==SETTINGS_TAB_HOME).and_then(|tab|{
+    let symbol=tab.filter(|&tab|contrast.is_some() || matches!(tab,SETTINGS_TAB_HOME|SETTINGS_TAB_PRIVACY)).and_then(|tab|{
         let glyph=settings_navigation::glyph_for_tab(tab);
         settings_navigation::symbol_font(ui,glyph,18.0).map(|font|(glyph,font))
     });
     if let Some((glyph,font))=symbol {
-        let ink = if contrast.is_none() && tab == Some(SETTINGS_TAB_HOME) { crate::settings_theme::accent(&ctx) } else { color };
+        let ink = if contrast.is_none() && matches!(tab,Some(SETTINGS_TAB_HOME|SETTINGS_TAB_PRIVACY)) { crate::settings_theme::accent(&ctx) } else { color };
         ui.painter().text(icon_bg.center(),egui::Align2::CENTER_CENTER,glyph,font,ink);
     } else if let Some(id) = plugin {
         settings_plugin_icon(ui, icon_bg, id, #[cfg(feature="sdk-js")] navigation_icon);
@@ -1925,7 +1918,7 @@ fn settings_sidebar_row(
                 || settings_color(&ctx, Color32::from_rgb(108, 218, 184), Color32::from_rgb(16, 113, 88)),
                 |_| color,
             ));
-        } else if tab == Some(SETTINGS_TAB_HOME) {
+        } else if matches!(tab,Some(SETTINGS_TAB_HOME|SETTINGS_TAB_PRIVACY)) {
             image = image.tint(if contrast.is_some() { color } else { crate::settings_theme::accent(&ctx) });
         }
         image.paint_at(ui,icon_bg.shrink(1.0));
@@ -2039,51 +2032,66 @@ impl App {
         }
     }
 
-    /// 功能页顶部卡片：名称、说明和开启状态。开关统一在「页面管理」；关闭时这里给出「开启」入口。
-    /// 返回功能是否开启，调用方据此把下面的设置置灰。
-    fn settings_feature_header(&mut self,ui:&mut egui::Ui,page:usize,description:&str,extra:impl FnOnce(&mut Self,&mut egui::Ui))->bool{
-        let ctx=&ui.ctx().clone();
-        let on=self.module_on(page);
-        let (mut enable,mut open)=(false,false);
-        settings_card(ui,|ui|{
-            ui.horizontal(|ui|{
+    /// Both entry points change the same module flag and run its existing start/stop handlers.
+    pub(crate) fn module_setting_switch(&mut self, ui: &mut egui::Ui, page: usize, title: &str) {
+        let mut on = self.module_on(page);
+        let toggle = ui.add_enabled_ui(self.can_disable_page(page), |ui| setting_switch(ui, &mut on, title));
+        toggle.response.on_disabled_hover_text(crate::tr!("至少保留一个页面", "Keep at least one page"));
+        if toggle.inner { self.set_page_visible(page, on); }
+    }
+
+    fn settings_feature_header(&mut self, ui: &mut egui::Ui, page: usize, description: &str) -> bool {
+        let name = self.navigation_page_name(page).to_owned();
+        let on = self.module_on(page);
+        let mut open = false;
+        settings_card(ui, |ui| {
+            ui.horizontal(|ui| {
                 #[cfg(feature="sdk-js")]
-                if let Some(icon)=self.plugins.appearance_icon(page,false) {
-                    ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(28.0,28.0)));
-                } else { settings_navigation::feature_icon(ui,page,settings_page_icon(page)); }
+                if let Some(icon) = self.plugins.appearance_icon(page, false) {
+                    ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(28.0, 28.0)));
+                } else { settings_navigation::feature_icon(ui, page, settings_page_icon(page)); }
                 #[cfg(not(feature="sdk-js"))]
-                settings_navigation::feature_icon(ui,page,settings_page_icon(page));
-                ui.add_space(4.0);
-                ui.vertical(|ui|{
-                    if crate::locale::is_english() {
-                        ui.set_max_width((ui.available_width()-108.0).max(112.0));
-                    }
-                    ui.spacing_mut().item_spacing.y=2.0;
-                    ui.label(egui::RichText::new(self.navigation_page_name(page)).size(15.0).strong().color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
-                    ui.label(egui::RichText::new(description).size(11.5).color(settings_color(ctx,Color32::from_gray(175),Color32::from_gray(90))));
+                settings_navigation::feature_icon(ui, page, settings_page_icon(page));
+                let text_width = (ui.available_width() - SETTINGS_SWITCH_W - SETTINGS_ROW_GAP).max(0.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let label = crate::tr!("打开{}灵动卡片", "Open {} on the island"; name);
+                    let response = ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(0.0, 1.0);
+                        ui.spacing_mut().interact_size.y = 24.0;
+                        let arrow = settings_navigation::icon_text(ui, '\u{e76c}', "›").size(11.0);
+                        ui.add_enabled(on, egui::Button::new(egui::RichText::new(&name).size(15.0).strong())
+                            .shortcut_text(arrow).frame(false).truncate())
+                    }).inner;
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, on, &label));
+                    settings_navigation::focus_ring(ui, &response);
+                    open = response.on_hover_text(label).clicked();
+                    ui.add(egui::Label::new(egui::RichText::new(description).size(12.0).color(Brush::SecondaryText.get(ui.ctx()))).wrap());
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    // 每个功能卡片同一个位置：开着时「打开」跳到岛上对应页面，关着时「开启」。
-                    let label=if on{crate::tr!("打开", "Open")}else{crate::tr!("开启", "Enable")};
-                    let action=egui::Button::new(egui::RichText::new(label).color(crate::settings_theme::on_accent(ctx)))
-                        .min_size(egui::vec2(54.0,30.0)).fill(crate::settings_theme::accent(ctx));
-                    let response=ui.add(action);
-                    settings_navigation::focus_ring(ui,&response);
-                    if on {open=response.on_hover_text(crate::tr!("在岛上打开「{}」", "Open {} on the island"; self.navigation_page_name(page))).clicked();extra(self,ui);} else {enable=response.clicked();}
-                    settings_state_chip(ui,on);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.module_setting_switch(ui, page, &crate::tr!("启用{}", "Enable {}"; name));
                 });
             });
-            if !on {
-                ui.label(egui::RichText::new(crate::tr!("「{}」已关闭，不会在后台同步或提醒", "{} is off. Background syncing and alerts are paused."; self.navigation_page_name(page))).size(12.0).color(settings_color(ctx,Color32::from_rgb(238,181,91),Color32::from_rgb(139,88,12))));
-            }
         });
-        if enable {self.set_page_visible(page,true);}
         if open {
             self.settings_open=false;
             if page==crate::app::CALENDAR_PAGE {self.open_calendar(None);}
             else {if page==crate::app::SHELF_PAGE {self.shelf_tab=0;} self.show_page(page);}
         }
         self.module_on(page)
+    }
+
+    fn settings_sidebar_preference(&mut self, ui: &mut egui::Ui, page: usize) {
+        let mut shown = !self.settings.hidden_settings_pages[page];
+        let title = crate::tr!("在设置侧栏显示入口", "Show in the settings sidebar");
+        let name = self.navigation_page_name(page);
+        let description = crate::tr!("隐藏入口会同时停用「{}」，可从「页面管理」找回。", "Hiding this entry also turns off {}. You can restore it from Pages."; name);
+        settings_card(ui, |ui| {
+            let row = ui.add_enabled_ui(self.can_disable_page(page), |ui| setting_row(ui, title, &description, &mut shown));
+            row.response.on_disabled_hover_text(crate::tr!("至少保留一个页面", "Keep at least one page"));
+            if row.inner { self.set_page_settings_hidden(page, !shown); }
+        });
     }
     pub fn settings_ui(&mut self,ctx:&egui::Context,autostart:bool){
         // 设置弹窗独立于页面的灰显区域。模块关掉后撤下弹窗，避免继续操作。
@@ -2154,7 +2162,7 @@ impl App {
                 let row_h=(per-6.0).clamp(20.0,36.0);
                 let row_gap=(per-3.0-row_h).clamp(0.0,3.0);
                 let (main, bottom) = groups.split_at(groups.len()-SETTINGS_BOTTOM_ROWS);
-                let (general, rest)=main.split_at(4);let (desk,features)=rest.split_at(3);
+                let (general, rest)=main.split_at(5);let (desk,features)=rest.split_at(3);
                 let builtin_order = self.settings.page_order;
                 let plugin_order = self.settings.plugin_page_order.clone();
                 let order = crate::model::ordered_pages(&builtin_order, &plugin_order, plugin_pages.iter().map(|(id, _)| id.as_str()));
@@ -2263,6 +2271,13 @@ impl App {
                         return;
                     }
                     ui.label(label);
+                    if self.settings_tab == SETTINGS_TAB_PRIVACY {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.link(crate::tr!("恢复默认颜色", "Restore default colors")).clicked() {
+                                self.settings.dabai.indicator_colors = Default::default();
+                            }
+                        });
+                    }
                     // 插件页：「集市 / 已安装」切换放在标题同一行的右侧。
                     #[cfg(feature="sdk-js")]
                     if self.settings_tab==SETTINGS_TAB_PLUGINS {
@@ -2293,12 +2308,13 @@ impl App {
                     if tab==4 {crate::sdk_spike::live_settings(ui);}
                     match tab {
                     SETTINGS_TAB_HOME => self.home_shortcut_settings(ui),
+                    SETTINGS_TAB_PRIVACY => self.privacy_indicator_settings(ui),
                     15=>{
-                        let on=self.settings_feature_header(ui,crate::app::PERFORMANCE_PAGE,crate::tr!("查看硬件负载和实时吞吐量", "Hardware load and throughput in real time"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::PERFORMANCE_PAGE,crate::tr!("查看硬件负载和实时吞吐量", "Hardware load and throughput in real time"));
                         ui.add_enabled_ui(on,|ui|self.performance_settings(ui));
                     }
                     SETTINGS_TAB_WIRELESS=>{
-                        let on=self.settings_feature_header(ui,crate::app::BLUETOOTH_PAGE,crate::tr!("查看蓝牙电量和 2.4G 接收器状态", "Bluetooth battery levels and 2.4 GHz receiver status"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::BLUETOOTH_PAGE,crate::tr!("查看蓝牙电量和 2.4G 接收器状态", "Bluetooth battery levels and 2.4 GHz receiver status"));
                         #[cfg(all(windows,feature="sdk-js"))]
                         self.plugins.wireless_settings(ui, &self.wireless_enhancement, on);
                         #[cfg(all(windows,not(feature="sdk-js")))]
@@ -2331,12 +2347,12 @@ impl App {
                         ){self.apply_settings_navigation(route);}
                     }
                     12=>{
-                        let on=self.settings_feature_header(ui,crate::app::WEATHER_PAGE,crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::WEATHER_PAGE,crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"));
                         ui.add_space(4.0);
                         ui.add_enabled_ui(on,|ui|self.weather_settings(ui));
                     }
                     11=>{
-                        let on=self.settings_feature_header(ui,crate::app::QUOTA_PAGE,crate::tr!("每 3 分钟自动更新剩余额度", "Refresh remaining usage every 3 minutes"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::QUOTA_PAGE,crate::tr!("每 3 分钟自动更新剩余额度", "Refresh remaining usage every 3 minutes"));
                         ui.add_space(4.0);
                         ui.add_enabled_ui(on,|ui|{
                             self.quota_settings(ui);
@@ -2382,7 +2398,7 @@ impl App {
                         });
                     }
                     19=>self.agent_settings(ui),
-                    20=>{let on=self.settings_feature_header(ui,crate::app::PAYROLL_PAGE,"按月薪与实际排班估算",|_,_|{});ui.add_enabled_ui(on,|ui|self.payroll_settings(ui));},
+                    20=>{let on=self.settings_feature_header(ui,crate::app::PAYROLL_PAGE,"按月薪与实际排班估算");ui.add_enabled_ui(on,|ui|self.payroll_settings(ui));},
                     0=>{
                         settings_card(ui,|ui|{
                             use crate::locale::Language;
@@ -2436,7 +2452,7 @@ impl App {
                             setting_row(ui,crate::tr!("开机启动", "Start with Windows"),"",&mut a);
                             if a!=autostart{self.pending.push(Cmd::ToggleAutostart);}
                             ui.separator();
-                            setting_row(ui,crate::tr!("全屏时隐藏", "Hide in Full Screen"),crate::tr!("全屏隐藏大白的岛-灵动胶囊，健康提醒静默保留", "Hide 大白的岛-灵动胶囊 during full-screen activity. Health alerts stay quiet."),&mut self.settings.hide_fullscreen);
+                setting_row(ui,crate::tr!("全屏时隐藏", "Hide in Full Screen"),crate::tr!("全屏时隐藏灵动胶囊和灵动卡片。灵动条保持可见，健康提醒静默。", "Hide the capsule and cards in full screen. A collapsed strip stays visible and health alerts stay quiet."),&mut self.settings.hide_fullscreen);
                             ui.separator();
                             #[cfg(windows)]
                             let supported = crate::native::Window::capture_exclusion_supported();
@@ -2517,7 +2533,7 @@ impl App {
                         settings_label(ui,crate::tr!("岛体显示", "Island Display"));
                         settings_card(ui,|ui|{
                             let mut minimal=self.settings.minimal;
-                            setting_row(ui,crate::tr!("极简刘海", "Minimal Mode"),crate::tr!("收起时显示一条细线", "Show a thin line when collapsed"),&mut minimal);
+                            setting_row(ui,crate::tr!("收至灵动条", "Collapse to strip"),crate::tr!("闲置时从灵动胶囊收至最小形态。", "Use the narrow strip when collapsed."),&mut minimal);
                             if minimal!=self.settings.minimal {self.set_minimal(minimal);}
                             ui.separator();
                             let mut pet=self.settings.pet;
@@ -2595,13 +2611,13 @@ impl App {
                         });
                     }
                     1=>{
-                        let on=self.settings_feature_header(ui,crate::app::MUSIC_PAGE,crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::MUSIC_PAGE,crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"));
                         ui.add_enabled_ui(on,|ui|{
                             settings_label(ui,crate::tr!("歌词", "Lyrics"));
                             settings_card(ui,|ui|{
-                                setting_row(ui,crate::tr!("岛上歌词", "Lyrics on the Island"),crate::tr!("在固定宽度内显示歌词，长句循环滚动。无同步歌词时显示封面和歌名。", "Show lyrics in a fixed space. Long lines scroll. When synced lyrics are unavailable, show the cover and track title."),&mut self.settings.island_lyrics);
+                                setting_row(ui,crate::tr!("灵动胶囊歌词", "Capsule lyrics"),crate::tr!("在固定宽度内显示歌词，长句循环滚动。无同步歌词时显示封面和歌名。", "Show lyrics in a fixed space. Long lines scroll. When synced lyrics are unavailable, show the cover and track title."),&mut self.settings.island_lyrics);
                                 ui.separator();
-                                setting_row(ui,crate::tr!("展开时显示歌词", "Lyrics in Expanded View"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
+                                setting_row(ui,crate::tr!("灵动卡片歌词", "Card lyrics"),crate::tr!("在播放器右侧同步滚动", "Scroll synced lyrics beside playback controls"),&mut self.settings.lyrics_enabled);
                                 self.show_lyrics=self.settings.lyrics_enabled;
                                 #[cfg(feature="sdk-js")]
                                 self.plugins.appearance_picker(ui,crate::sdk_spike::local::appearance_assets::Kind::Lyrics,None);
@@ -2613,7 +2629,7 @@ impl App {
                         });
                     }
                     2=>{
-                        let on=self.settings_feature_header(ui,crate::app::FOCUS_PAGE,crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::FOCUS_PAGE,crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"));
                         ui.add_enabled_ui(on,|ui|{
                             settings_card(ui,|ui|{
                                 setting_number(ui,crate::tr!("专注", "Focus"),&mut self.settings.focus_minutes,1,180,crate::tr!(" 分钟", " min"),1.0);
@@ -2624,7 +2640,7 @@ impl App {
                         });
                     }
                     3=>{
-                        let on=self.settings_feature_header(ui,crate::app::WATER_PAGE,crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::WATER_PAGE,crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"));
                         ui.add_enabled_ui(on,|ui|{
                             settings_card(ui,|ui|{
                                 // 喝水：开关一行，数量与间隔紧随其后。
@@ -2676,11 +2692,12 @@ impl App {
                         });
                     }
                     4=>{
-                        let on=self.settings_feature_header(ui,crate::app::TODO_PAGE,crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::TODO_PAGE,crate::tr!("任务清单与到期提醒", "Task lists and due alerts"));
                         let _=on;
                         #[cfg(feature="sdk-js")] self.plugins.settings(ui,"tasks",on);
+                        self.settings_sidebar_preference(ui,crate::app::TODO_PAGE);
                         ui.add_space(12.0);
-                        let on=self.settings_feature_header(ui,crate::app::SHELF_PAGE,crate::tr!("临时收纳文件与剪贴板", "Temporary file shelf and clipboard"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::SHELF_PAGE,crate::tr!("临时收纳文件与剪贴板", "Temporary file shelf and clipboard"));
                         ui.add_enabled_ui(on,|ui|{
                             settings_card(ui,|ui|{
                                 ui.label(egui::RichText::new(crate::tr!("当前 {} 项 · 移除条目不会删除原文件", "Items: {} · Removing an item keeps the original file";self.shelf.items.len())).size(12.0).color(settings_color(ctx,Color32::from_gray(180),Color32::from_gray(75))));
@@ -2788,24 +2805,20 @@ impl App {
                                         } else if ui.button(crate::tr!("连接…", "Connect…")).clicked(){open_connect=true;}
                                     });
                                 });
-                                // 收到过通知的应用可能有几十个：默认收起，展开后用可点选的标签排成几行，不再一应用一行。
-                                let before_apps=self.notification_apps.items.clone();
                                 let total=self.notification_apps.items.len();
                                 if total>0 {
+                                    let mut app_changed=false;
                                     let on_count=self.notification_apps.items.iter().filter(|(_,_,enabled)|*enabled).count();
                                     ui.horizontal(|ui|{ui.add_space(22.0);ui.vertical(|ui|{
                                         egui::CollapsingHeader::new(egui::RichText::new(crate::tr!("按应用接收（已开 {on_count} / 共 {total}）", "Apps ({on_count} of {total} enabled)";)).size(12.5)).id_salt("settings-notification-apps").default_open(false).show(ui,|ui|{
-                                            ui.horizontal_wrapped(|ui|{
-                                                ui.spacing_mut().item_spacing=egui::vec2(6.0,6.0);
-                                                for (_,name,enabled) in &mut self.notification_apps.items {
-                                                    if settings_toggle_chip(ui,name,*enabled).clicked(){*enabled=!*enabled;}
-                                                }
-                                            });
-                                            settings_hint(ui,crate::tr!("点选切换；绿色为接收，灰框为不接收。应用会在收到通知后出现在这里。", "Click an app to toggle its notifications. Green means enabled. Apps appear here after sending a notification."));
+                                            for (id,name,enabled) in &mut self.notification_apps.items {
+                                                app_changed |= ui.push_id(&*id,|ui|setting_row(ui,name,"",enabled)).inner;
+                                            }
+                                            settings_hint(ui,crate::tr!("收到通知后，该应用会出现在这里。", "Apps appear here after sending a notification."));
                                         });
                                     });});
+                                    if app_changed {self.notification_apps.save();}
                                 }
-                                if before_apps!=self.notification_apps.items{self.notification_apps.save();}
                             });
                         });
                         let connect_id=egui::Id::new("settings-notify-connect");
@@ -2834,7 +2847,7 @@ impl App {
                             if ui.selectable_label(self.settings_tab==7,"邮箱账户").clicked(){self.settings_tab=7;}
                         });ui.add_space(5.0);
                         let mut add_mail=false;
-                        let on=self.settings_feature_header(ui,crate::app::MAIL_PAGE,crate::tr!("新邮件提醒与验证码；岛上歌词模式显示右侧图标", "Mail and verification code alerts, with an icon next to island lyrics"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::MAIL_PAGE,crate::tr!("新邮件提醒与验证码；岛上歌词模式显示右侧图标", "Mail and verification code alerts, with an icon next to island lyrics"));
                         ui.add_enabled_ui(on,|ui|{
                         settings_label(ui,crate::tr!("设置", "Settings"));
                         settings_card(ui,|ui|{
@@ -2888,12 +2901,13 @@ impl App {
                                     changed = true;
                                     self.mail.note = crate::tr!("{email}：连接方式已更新", "{email}: Connection updated";);
                                 }
+                                if setting_row(ui,crate::tr!("接收此账户的新邮件","Receive new mail from this account"),"",&mut on){
+                                    self.mail.accounts[i].enabled=on;
+                                    changed=true;
+                                }
                                 ui.horizontal(|ui|{
                                     if ui.add_sized([66.0,30.0],egui::Button::new(crate::tr!("测试", "Test"))).clicked(){test=Some(i);}
                                     if ui.add_sized([66.0,30.0],egui::Button::new(crate::tr!("删除", "Remove"))).clicked(){remove=Some(i);}
-                                    ui.add_space(8.0);
-                                    ui.label(egui::RichText::new(crate::tr!("启用", "Enabled")).size(12.0).color(settings_color(ctx,Color32::from_gray(190),Color32::from_gray(65))));
-                                    if switch(ui,&mut on){self.mail.accounts[i].enabled=on;changed=true;}
                                 });
                             }
                             if changed{self.mail_accounts_changed();}
@@ -3013,7 +3027,7 @@ impl App {
                     8=>{
                         ui.spacing_mut().item_spacing.y=4.0;
                         let mut open_add=false;
-                        let on=self.settings_feature_header(ui,crate::app::CALENDAR_PAGE,crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),|_,_|{});
+                        let on=self.settings_feature_header(ui,crate::app::CALENDAR_PAGE,crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"));
                         ui.add_enabled_ui(on,|ui|{
                         settings_label(ui,crate::tr!("设置", "Settings"));
                         settings_card(ui,|ui|{
@@ -3190,6 +3204,11 @@ impl App {
                     _=>{
                         self.about_settings(ui);
                     }
+                    }
+                    // The shared Tasks & Shelf settings show a separate preference for each module.
+                    // Mail lives inside Messages and has no standalone sidebar entry to hide.
+                    if let Some(page) = settings_tab_module(if tab == 4 { 5 } else { tab }) {
+                        if page != crate::app::MAIL_PAGE { self.settings_sidebar_preference(ui, page); }
                     }
                 });
                 #[cfg(all(windows,feature="sdk-js"))]

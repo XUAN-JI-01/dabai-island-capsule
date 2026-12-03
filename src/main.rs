@@ -23,6 +23,8 @@ struct Shell {
     #[cfg(windows)]
     was_interactive_transition: bool,
     #[cfg(windows)]
+    strip_order_watch: daozai::native::StripOrderWatch,
+    #[cfg(windows)]
     layered_capture_bounds: egui::Rect,
     media: smtc::Shared,
     seek_rx: Option<(&'static str,std::sync::mpsc::Receiver<bool>)>,
@@ -34,7 +36,7 @@ struct Shell {
     /// 兼容渲染（DX12）的显卡与内存检查：岛换到别的显卡驱动的屏幕、或内存失控时重启大白的岛-灵动胶囊。
     #[cfg(windows)]
     renderer_watch:RendererWatch,
-    media_enabled: smtc::Poller,
+    media_poller: Option<smtc::Poller>,
     /// 刚点过播放控制或音量时，短时间内按最快频率采样，让按钮状态及时回显。
     media_fast_until: Option<Instant>,
     placed: bool,
@@ -287,8 +289,8 @@ impl Shell {
         if let Ok(mode)=std::env::var("DAOZAI_QUOTA_DEMO"){app.quota_demo(&mode);}
         diagnostics::startup("初始化媒体和托盘");
         let media = smtc::shared();
-        let media_enabled=smtc::spawn_poller(media.clone(),cc.egui_ctx.clone());
-        media_enabled.store(app.settings.visible_pages[0],std::sync::atomic::Ordering::Relaxed);
+        let mut media_poller = None;
+        smtc::Poller::sync(&mut media_poller, &media, &cc.egui_ctx, app.module_on(app::MUSIC_PAGE));
         #[cfg(windows)]
         let autostart = daozai::tray::autostart_enabled();
         #[cfg(windows)]
@@ -352,6 +354,8 @@ impl Shell {
             #[cfg(windows)]
             was_interactive_transition: false,
             #[cfg(windows)]
+            strip_order_watch: Default::default(),
+            #[cfg(windows)]
             layered_capture_bounds: egui::Rect::NOTHING,
             media,
             seek_rx: None,
@@ -362,7 +366,7 @@ impl Shell {
             #[cfg(windows)]
             renderer_watch:RendererWatch::new(),
             guard_notified:false,
-            media_enabled,
+            media_poller,
             media_fast_until: None,
             placed: false,
             placement_at: PollClock::default(),
@@ -438,7 +442,7 @@ impl Shell {
                 }
                 Event::ToggleMinimal => {
                     self.app.set_minimal(!self.app.settings.minimal);
-                    self.app.say(if self.app.settings.minimal { daozai::tr!("极简刘海已打开", "Minimal notch enabled") } else { daozai::tr!("极简刘海已关闭", "Minimal notch disabled") });
+                    self.app.say(if self.app.settings.minimal { daozai::tr!("已开启收至灵动条", "Collapse to strip enabled") } else { daozai::tr!("已关闭收至灵动条", "Collapse to strip disabled") });
                 }
                 Event::ToggleAutostart => {
                     let want = !self.autostart;
@@ -624,14 +628,16 @@ impl eframe::App for Shell {
             self.guard_notified=true;self.app.opts.fetch_lyrics=false;
             self.app.alert("大白的岛-灵动胶囊已暂停音乐功能",daozai::tr!("检测到资源占用异常，已暂停读取音乐信息和歌词。重启大白的岛-灵动胶囊即可恢复；诊断记录在数据目录的 diagnostics 文件夹。", "High resource usage detected. Restart 大白的岛-灵动胶囊 to resume music and lyrics. Details are in the diagnostics folder."),0,false);
         }
-        self.media_enabled.store(music_on && !guarded,std::sync::atomic::Ordering::Relaxed);
+        smtc::Poller::sync(&mut self.media_poller, &self.media, ctx, music_on && !guarded);
         if !music_on {
             self.seek_rx=None;
             self.music_volume_rx=None;
             self.media_fast_until=None;
         }
         if self.media_fast_until.is_some_and(|until|Instant::now()>=until){self.media_fast_until=None;}
-        self.media_enabled.set_interval(if self.media_fast_until.is_some(){smtc::POLL_FAST}else{self.app.media_poll_interval()});
+        if let Some(poller) = &self.media_poller {
+            poller.set_interval(if self.media_fast_until.is_some() { smtc::POLL_FAST } else { self.app.media_poll_interval() });
+        }
         // 设置里改了岛体大小：下一帧起主窗口按新倍率栅格化，定位逻辑随像素比变化同步调整画布。
         #[cfg(windows)] eframe::set_root_viewport_scale(self.app.settings.island_scale());
         #[cfg(windows)]
@@ -973,7 +979,9 @@ impl eframe::App for Shell {
         let page_animating = self.app.render_compat_running && out.expanded
             && !self.app.is_plugin_status_page() && ctx.requested_repaint_last_pass();
         #[cfg(windows)]
-        let interactive_transition = !self.hidden && (out.interactive_transition || page_animating);
+        // Visible eyelid frames, including the final open pose, need timely delivery
+        // through the layered-window readback even with no mouse activity.
+        let interactive_transition = !self.hidden && (out.interactive_transition || page_animating || out.face_blinking);
         #[cfg(windows)]
         let last_transition_frame = std::mem::replace(&mut self.was_interactive_transition,interactive_transition);
 
@@ -1021,7 +1029,7 @@ impl eframe::App for Shell {
                     readback_trace = (image.size, start.elapsed(), changed);
                     changed
                 });
-                let startup_capture=(!self.hidden && native.waiting_for_first_layered_frame())
+                let startup_capture=(out.visible_region(env.screen_locked, self.hidden).is_some() && native.waiting_for_first_layered_frame())
                     .then(||self.frame_at+Duration::from_secs_f64(1.0/60.0));
                 // 若首张截图没产生回调，也继续尝试，直到正常交接或走轮廓回退。
                 if let Some(deadline)=startup_capture {schedule_repaint(ctx,deadline.saturating_duration_since(Instant::now()));}
@@ -1057,14 +1065,15 @@ impl eframe::App for Shell {
             }
             let r = |r: egui::Rect| (r.left(), r.top(), r.width(), r.height());
             // 保留主窗口的事件循环，避免全屏隐藏后设置窗口无法关闭或重新打开。
-            let region=if self.hidden {(0.0,0.0,0.0,0.0)} else {r(out.region)};
-            let hit=if self.hidden || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
+            let quiet = self.hidden || env.screen_locked;
+            let region = out.visible_region(env.screen_locked, self.hidden).map_or((0.,0.,0.,0.), r);
+            let hit=if quiet || out.click_through && out.notice_hit.is_none() {(0.0,0.0,0.0,0.0)} else {r(out.hit)};
             let ppp=ctx.pixels_per_point();
-            let glass=if self.hidden {None}else{out.glass.as_deref()};
+            let glass=if quiet {None}else{out.glass.as_deref()};
             #[cfg(all(windows, feature = "sdk-material"))]
             let glass=glass.filter(|_| self.material.is_none());
             // 系统模糊要铺满整块轮廓，开着时不收紧窗口外框。
-            let tight=(!self.hidden && native.supports_compact_bounds() && !out.blur
+            let tight=(!quiet && native.supports_compact_bounds() && !out.blur
                 && !self.app.settings.minimal && !out.click_through).then(||{
                 let painted=ctx.paint_bounds();
                 if painted.is_positive() {
@@ -1073,7 +1082,8 @@ impl eframe::App for Shell {
             });
             native.request_crop(tight,out.geometry_transitioning);
             let native_start=Instant::now();
-            let (wait,timings)=native.update(region, hit, if self.hidden{None}else{out.notice_hit.map(r)},if self.hidden{None}else{out.file_drop_zone.map(r)},glass,out.blur,ppp, out.editing && !self.hidden, !self.hidden && out.expanded,if self.hidden {None}else{out.resident_clip.as_deref()},if self.hidden{&[]}else{&out.source_hits});
+            let (wait,timings)=native.update(region, hit, if quiet{None}else{out.notice_hit.map(r)},if quiet{None}else{out.file_drop_zone.map(r)},glass,out.blur && !quiet,ppp, out.editing && !quiet, !quiet && out.expanded,if quiet {None}else{out.resident_clip.as_deref()},if quiet{&[]}else{&out.source_hits});
+            native.clip_fullscreen_layers(out.collapsed_strip.filter(|_| self.hidden), ppp);
             let repaint_start=Instant::now();
             if let Some(wait)=wait {
                 ctx.request_repaint_after(wait);
@@ -1089,7 +1099,11 @@ impl eframe::App for Shell {
             window_timings=Some((timings,hover_start-repaint_start,now-hover_start));
             _frame.root_window_offset=native.paint_offset();
             native.set_page_scroll_area(out.page_scroll_area.filter(|_|!self.hidden && out.expanded),ppp);
-            if !self.hidden && self.app.settings.dock==daozai::model::Dock::Top {
+            let check_strip = self.strip_order_watch.check_due(out.collapsed_strip.is_some(), foreground_changed);
+            if let Some(strip) = out.collapsed_strip.filter(|_| check_strip) {
+                native.keep_strip_visible(strip, ppp);
+            }
+            if out.collapsed_strip.is_none() && !quiet && self.app.settings.dock==daozai::model::Dock::Top {
                 let on_top=self.app.settings.avoid_top_bar && self.app.settings.top_bar_on_top;
                 if let Some(display)=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id)
                     .filter(|_|on_top || out.top_bar_notice.is_some()) {
@@ -1122,7 +1136,8 @@ impl eframe::App for Shell {
             match cmd {
                 Cmd::Media(t) => {
                     if !self.app.module_on(app::MUSIC_PAGE) {continue;}
-                    self.media_fast_until=Some(Instant::now()+Duration::from_secs(3));self.media_enabled.set_interval(smtc::POLL_FAST);
+                    self.media_fast_until=Some(Instant::now()+Duration::from_secs(3));
+                    if let Some(poller) = &self.media_poller { poller.set_interval(smtc::POLL_FAST); }
                     let source=self.media.lock().map(|media|media.source.clone()).unwrap_or_default();
                     let message=if source.eq_ignore_ascii_case("cloudmusic.exe"){daozai::tr!("网易云暂未适配进度跳转，请在客户端调整", "Seek in the NetEase Cloud Music app")}
                         else if source.eq_ignore_ascii_case("bodian_pc.exe"){daozai::tr!("波点音乐暂未适配进度跳转，请在客户端调整", "Seek in the BoDian Music app")}
@@ -1135,7 +1150,8 @@ impl eframe::App for Shell {
                 }
                 Cmd::MusicVolume(command,source)=>{
                     if !self.app.module_on(app::MUSIC_PAGE) {continue;}
-                    self.media_fast_until=Some(Instant::now()+Duration::from_secs(3));self.media_enabled.set_interval(smtc::POLL_FAST);
+                    self.media_fast_until=Some(Instant::now()+Duration::from_secs(3));
+                    if let Some(poller) = &self.media_poller { poller.set_interval(smtc::POLL_FAST); }
                     if self.media_control.is_none(){self.media_control=smtc::ControlWorker::start(ctx.clone());}
                     match self.media_control.as_ref().ok_or(()).and_then(|worker|worker.submit(command,source.clone())){
                         Ok(Some(rx))=>self.music_volume_rx=Some((source,rx)),

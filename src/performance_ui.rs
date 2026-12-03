@@ -1487,10 +1487,10 @@ impl App {
 
     fn performance_metric_settings(&mut self, ui: &mut egui::Ui) -> Vec<Metric> {
         const GAP: f32 = 6.;
-        const CHIP_HEIGHT: f32 = 28.;
+        const CHIP_HEIGHT: f32 = 34.;
         let mut order: Vec<_> = Metric::ordered(&self.settings.performance_metric_order).collect();
         let width = ui.available_width();
-        let columns = (((width + GAP) / (84. + GAP)) as usize).clamp(1, 5);
+        let columns = (((width + GAP) / (148. + GAP)) as usize).clamp(1, 5);
         let rows = order.len().div_ceil(columns);
         let size = egui::vec2((width + GAP) / columns as f32 - GAP, CHIP_HEIGHT);
         let stride = size + egui::vec2(GAP, GAP);
@@ -1532,7 +1532,7 @@ impl App {
         for (index, &metric) in order.iter().enumerate() {
             let rect = slot(index);
             let enabled = available(metric);
-            let response = if enabled {
+            let mut response = if enabled {
                 ui.interact(rect, metric_chip_id(metric), egui::Sense::click_and_drag())
                     .on_hover_cursor(egui::CursorIcon::Grab)
             } else {
@@ -1540,27 +1540,29 @@ impl App {
             };
             if response.clicked() {
                 self.settings.performance_metrics ^= metric.bit();
+                response.mark_changed();
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
             let on = self.settings.performance_metrics & metric.bit() != 0;
-            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled() && enabled, on, metric.label()));
+            crate::extras::setting_switch_info(ui,&response,on,metric.label(),ui.is_enabled() && enabled);
             if let Some((_, ghost)) = floating.filter(|(m, _)| *m == metric) {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 ui.painter().rect_filled(rect, 14., alpha(drag_edge, 0.16));
                 ui.painter().rect_stroke(rect, 14., egui::Stroke::new(1.5, drag_edge), egui::StrokeKind::Inside);
                 let layer = egui::LayerId::new(egui::Order::Tooltip, metric_chip_id(metric));
                 let painter = ctx.layer_painter(layer);
-                paint_metric_chip(&painter, ui.visuals().dark_mode, ghost, metric, on, true);
+                paint_metric_chip(ui, &painter, &response, ghost, metric, on);
                 painter.rect_stroke(ghost, 14., egui::Stroke::new(1.5, drag_edge), egui::StrokeKind::Inside);
             } else {
                 let painter = if enabled { ui.painter() } else { &unavailable };
-                paint_metric_chip(painter, ui.visuals().dark_mode, rect, metric, on, enabled && response.hovered());
+                paint_metric_chip(ui, painter, &response, rect, metric, on);
+                crate::extras::settings_focus_ring(ui,&response);
             }
         }
         let hint = if self.settings.performance_visible_metrics() == 0 {
-            crate::tr!("勾选指标后显示在岛上。", "Select the metrics to show on the island.")
+            crate::tr!("打开指标开关后显示在灵动胶囊。", "Turn on the metrics to show in the capsule.")
         } else {
-            crate::tr!("拖动调整顺序，预览显示已勾选的指标。", "Drag to reorder. The preview shows the selected metrics.")
+            crate::tr!("拖动调整顺序，预览显示已开启的指标。", "Drag to reorder. The preview shows the enabled metrics.")
         };
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1657,39 +1659,18 @@ fn metric_chip_id(metric: Metric) -> egui::Id {
     egui::Id::new(("performance-metric", metric.bit()))
 }
 
-fn paint_metric_chip(painter: &egui::Painter, dark: bool, rect: egui::Rect, metric: Metric, on: bool, hovered: bool) {
-    use crate::settings_theme::color as theme_color;
-    let ctx = painter.ctx();
-    let label = metric.label();
-    let color = metric_color(metric);
-    let font = egui::FontId::proportional(12.);
-    let base = theme_color(ctx, Color32::from_rgb(29, 29, 32), Color32::from_rgb(242, 244, 247));
-    let fill = if on {
-        mix(base, color, if dark { 0.22 } else { 0.28 })
-    } else if hovered {
-        theme_color(ctx, Color32::from_rgb(44, 44, 48), Color32::from_rgb(232, 235, 240))
-    } else {
-        base
-    };
-    painter.rect_filled(rect, 14., fill);
-    let edge = if on {
-        alpha(color, 0.8)
-    } else {
-        theme_color(ctx, Color32::from_rgb(58, 58, 63), Color32::from_rgb(214, 218, 224))
-    };
-    painter.rect_stroke(rect, 14., egui::Stroke::new(1., edge), egui::StrokeKind::Inside);
-    let dot = rect.left_center() + egui::vec2(12., 0.);
-    if on {
-        painter.circle_filled(dot, 3., color);
-    } else {
-        painter.circle_stroke(dot, 2.6, egui::Stroke::new(1.1, theme_color(ctx, Color32::from_gray(120), Color32::from_gray(150))));
+fn paint_metric_chip(ui: &egui::Ui, painter: &egui::Painter, response: &egui::Response, rect: egui::Rect, metric: Metric, on: bool) {
+    use crate::settings_theme::Brush;
+    if response.hovered() || response.dragged() {
+        painter.rect_filled(rect, 4., Brush::HoveredControl.get(ui.ctx()));
     }
-    let ink = theme_color(
-        ctx,
-        if on { Color32::WHITE } else { Color32::from_gray(200) },
-        if on { Color32::from_rgb(30, 34, 41) } else { Color32::from_gray(80) },
-    );
-    painter.text(rect.left_center() + egui::vec2(20., 0.), egui::Align2::LEFT_CENTER, label, font, ink);
+    let center = rect.right_center() - egui::vec2(crate::extras::SETTINGS_SWITCH_W / 2. + 4., 0.);
+    let label_clip = egui::Rect::from_min_max(rect.min, egui::pos2(center.x - crate::extras::SETTINGS_SWITCH_W / 2. - 4., rect.max.y));
+    painter.circle_filled(rect.left_center() + egui::vec2(7.,0.), 3., metric_color(metric));
+    painter.with_clip_rect(painter.clip_rect().intersect(label_clip)).text(
+        rect.left_center() + egui::vec2(15.,0.), egui::Align2::LEFT_CENTER, metric.label(),
+        egui::FontId::proportional(12.), Brush::Text.get(ui.ctx()));
+    crate::extras::paint_setting_switch(ui, painter, response, on, center);
 }
 
 #[cfg(test)]

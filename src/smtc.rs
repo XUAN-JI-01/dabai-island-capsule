@@ -125,7 +125,8 @@ struct ArtworkCache {
     #[cfg(windows)]
     events:Option<MediaEvents>,
     key: String,
-    bytes: Vec<u8>,
+    // The renderer owns the decoded cover. Only its source identity is needed on the next poll.
+    cover_digest: Option<[u8; 32]>,
     image: Option<Arc<eframe::egui::ColorImage>>,
     worker: Option<ArtworkWorker>,
     pending: bool,
@@ -174,16 +175,27 @@ impl ArtworkCache {
         self.image.clone()
     }
     fn get(&mut self, key:String, load:impl FnOnce()->Option<Vec<u8>>)->Option<Arc<eframe::egui::ColorImage>> {
-        if self.key!=key {self.key=key;self.bytes.clear();self.image=None;self.next_poll=None;self.unchanged=0;}
-        // 封面可能晚于歌名更新；每次检查内容，只在图片变化时重新解码。
-        if let Some(bytes)=load() {
-            if bytes==self.bytes {self.unchanged=self.unchanged.saturating_add(1);}
-            else {
-                self.unchanged=0;
-                if let Some(image)=decode_artwork(&bytes) {
-                    if self.image.as_deref()!=Some(&image){self.image=Some(Arc::new(image));}
+        if self.key != key {
+            self.key = key;
+            self.cover_digest = None;
+            self.image = None;
+            self.unchanged = 0;
+            self.next_poll = None;
+        }
+        let Some(source) = load() else { return self.image.clone() };
+        let identity = (!source.is_empty()).then(|| {
+            let hash = ring::digest::digest(&ring::digest::SHA256, &source);
+            <[u8; 32]>::try_from(hash.as_ref()).expect("SHA-256 has 32 bytes")
+        });
+        if self.cover_digest == identity {
+            self.unchanged = self.unchanged.saturating_add(1);
+        } else {
+            self.cover_digest = identity;
+            self.unchanged = 0;
+            if let Some(cover) = decode_artwork(&source) {
+                if self.image.as_deref() != Some(&cover) {
+                    self.image = Some(Arc::new(cover));
                 }
-                self.bytes=bytes;
             }
         }
         self.image.clone()
@@ -969,6 +981,23 @@ pub const POLL_BACKGROUND:Duration=Duration::from_millis(1000);
 /// 没有任何播放器在放时，按请求间隔的 4 倍再放慢，限制在 1～2 秒。
 fn idle_interval(requested:u32)->u32{requested.saturating_mul(4).clamp(1000,2000)}
 impl Poller {
+    /// Give up the OS media session, cover cache and worker when music is off.
+    /// A worker still finishing a slow WinRT call owns the single lane until it exits.
+    pub fn sync(slot: &mut Option<Self>, media: &Shared, ctx: &eframe::egui::Context, enabled: bool) {
+        if enabled {
+            if slot.is_none() && crate::resources::POLLER.active() == 0 {
+                let poller = spawn_poller(media.clone(), ctx.clone());
+                if poller.worker.is_some() { *slot = Some(poller); }
+            }
+        } else if let Some(poller) = slot.take() {
+            // Set the stop signal before clearing the published state. A pending read
+            // checks the same signal under this lock, so it cannot bring the song back.
+            drop(poller);
+            if let Ok(mut current) = media.lock() { *current = NowPlaying::default(); }
+            ctx.request_repaint();
+        }
+    }
+
     pub fn store(&self,enabled:bool,order:std::sync::atomic::Ordering){self.enabled.store(enabled,order);}
     /// 调整采样间隔；变快时立即唤醒采样线程补查一次，展开音乐页或点控制按钮后马上看到最新状态。
     pub fn set_interval(&self,interval:Duration){
@@ -982,6 +1011,22 @@ impl Drop for Poller {
         self.stop.store(true,std::sync::atomic::Ordering::Release);
         if let Some(worker)=&self.worker{worker.thread().unpark();}
     }
+}
+
+fn publish_current(state: &Shared, next: NowPlaying, stop: &std::sync::atomic::AtomicBool) -> bool {
+    let Ok(mut current) = state.lock() else { return false };
+    if stop.load(std::sync::atomic::Ordering::Acquire) { return false; }
+    let artwork_changed = match (&current.artwork, &next.artwork) {
+        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+        (old, new) => old.is_some() != new.is_some(),
+    };
+    let changed = current.title != next.title || current.artist != next.artist
+        || current.playing != next.playing || current.source != next.source
+        || current.song_id != next.song_id || current.duration != next.duration
+        || current.volume != next.volume || current.sampled_at.is_some() != next.sampled_at.is_some()
+        || artwork_changed;
+    *current = next;
+    changed
 }
 
 /// 后台线程：刷新正在播放；持有者销毁后停止，不在界面线程等待 COM 返回。
@@ -1040,14 +1085,7 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             if idle {
                 artwork.clear(true);
             }
-            if let Ok(mut cur) = state.lock() {
-                let changed=cur.title!=np.title || cur.artist!=np.artist || cur.playing!=np.playing
-                    || cur.source!=np.source || cur.song_id!=np.song_id || cur.duration!=np.duration || cur.volume!=np.volume
-                    || cur.sampled_at.is_some()!=np.sampled_at.is_some()
-                    || cur.artwork.as_ref().zip(np.artwork.as_ref()).map_or(cur.artwork.is_some()!=np.artwork.is_some(),|(old,new)|!Arc::ptr_eq(old,new));
-                *cur = np;
-                if changed{ctx.request_repaint();}
-            }
+            if publish_current(&state, np, &stopped) { ctx.request_repaint(); }
             let wait=requested.load(std::sync::atomic::Ordering::Relaxed);
             #[cfg(windows)]
             let evented=artwork.events.as_ref().is_some_and(MediaEvents::active);
@@ -1157,6 +1195,32 @@ mod tests {
         let until=std::time::Instant::now()+Duration::from_secs(5);
         while crate::resources::POLLER.active()>0 && std::time::Instant::now()<until{std::thread::sleep(Duration::from_millis(10));}
         assert_eq!(crate::resources::POLLER.active(),0);assert!(state.lock().is_ok());
+    }
+    #[test]
+    fn disabled_music_starts_no_worker_and_pending_result_cannot_restore_old_song() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let _serial = ARTWORK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        wait_lane_idle(&crate::resources::POLLER);
+        let state = shared();
+        let ctx = eframe::egui::Context::default();
+        let mut slot = None;
+        Poller::sync(&mut slot, &state, &ctx, false);
+        assert!(slot.is_none());
+        let stop = Arc::new(AtomicBool::new(false));
+        let permit = crate::resources::POLLER.acquire().unwrap();
+        state.lock().unwrap().title = "old track".into();
+        slot = Some(Poller {
+            enabled: Arc::new(AtomicBool::new(true)), stop:stop.clone(), worker:None,
+            interval_ms: Arc::new(AtomicU32::new(250)),
+        });
+        Poller::sync(&mut slot, &state, &ctx, false);
+        assert!(slot.is_none() && stop.load(Ordering::Acquire));
+        assert!(!publish_current(&state, NowPlaying {title:"late result".into(),..Default::default()}, &stop));
+        assert!(state.lock().unwrap().title.is_empty());
+        Poller::sync(&mut slot, &state, &ctx, true);
+        assert!(slot.is_none(), "a still-pending read keeps its sole worker slot");
+        drop(permit);
+        assert_eq!(crate::resources::POLLER.active(), 0);
     }
     #[test]
     #[cfg(windows)]
@@ -1538,6 +1602,21 @@ mod tests {
         np.title="阿拉斯加海湾".into();np.artist="蓝心羽".into();np.album="阿拉斯加海湾".into();
         assert_eq!(np.kind(),MediaKind::Music,"网易云网页版的完整歌曲元数据仍应识别为音乐");
         np.source="Spotify.exe".into();np.album.clear();assert_eq!(np.kind(),MediaKind::Music,"音乐客户端不强制要求专辑信息");
+    }
+
+    #[test]
+    fn artwork_discards_encoded_bytes_even_for_large_covers_and_preserves_last_good_image() {
+        let mut cache = ArtworkCache::default();
+        let mut source = cover_bytes(eframe::egui::Color32::BLUE);
+        source.resize(4 * 1024 * 1024, 0);
+        let image = cache.get("same".into(), || Some(source)).unwrap();
+        assert_eq!(cache.cover_digest.unwrap().len(), 32);
+        let previous = cache.cover_digest;
+        let kept = cache.get("same".into(), || Some(vec![9; 1024])).unwrap();
+        assert_ne!(cache.cover_digest, previous);
+        assert!(Arc::ptr_eq(&image, &kept));
+        cache.get("next".into(), || None);
+        assert!(cache.image.is_none() && cache.cover_digest.is_none());
     }
 
     #[test]

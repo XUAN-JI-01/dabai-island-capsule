@@ -133,36 +133,43 @@ const EXPRESSIONS: [Expression; NAMES.len()] = [
     face(eye(8.0, 2.8, 0.1, 0.4, 1.8), eye(7.7, 3.3, -0.3, -0.5, 1.4), 23.8, 1.1), // bored
 ];
 
-fn blink_start(cycle: u64) -> f64 {
-    1.4 + 2.1 * f64::from(hash01(cycle.wrapping_add(11)))
+struct LidFrame {
+    amount: f32,
+    active: bool,
+    next: Duration,
 }
 
-/// The lids close faster than they lift. Return a wake-up deadline so an
-/// idle face sleeps for seconds between blinks instead of requesting frames.
-fn blink_clock(time: f64) -> (f32, f64) {
-    const CYCLE: f64 = 5.4;
-    const CLOSE: f64 = 0.072;
-    const HOLD: f64 = 0.020;
-    const END: f64 = 0.227;
-    let time = time.max(0.);
-    let cycle = (time / CYCLE).floor() as u64;
-    let phase = time.rem_euclid(CYCLE);
-    let start = blink_start(cycle);
-    let double = hash01(cycle.wrapping_add(123)) > 0.83;
-    let last = if double && phase >= start + END { start + 0.34 } else { start };
-    let elapsed = phase - last;
-    if elapsed < 0. {
-        (0., -elapsed)
-    } else if elapsed < END {
-        let closed = if elapsed < CLOSE {
-            smoothstep(0., CLOSE as f32, elapsed as f32)
-        } else {
-            1. - smoothstep((CLOSE + HOLD) as f32, END as f32, elapsed as f32)
-        };
-        (closed, (1. / 60_f64).min(END - elapsed))
+/// Sample wall time, so a late frame or a long absence never queues missed blinks.
+fn blink_clock(time: f64, napping: bool) -> LidFrame {
+    let (period, attack, hold, release) = if napping {
+        (14.0, 0.18, 0.14, 0.26)
     } else {
-        (0., CYCLE - phase + blink_start(cycle.wrapping_add(1)))
-    }
+        (4.4, 0.085, 0.055, 0.155)
+    };
+    let onset = |cycle: u64| {
+        let offset = f64::from(hash01(cycle.wrapping_add(11)));
+        if napping { 2.0 + 2.5 * offset } else { 1.05 + 1.35 * offset }
+    };
+    let time = time.max(0.);
+    let cycle = (time / period).floor() as u64;
+    let phase = time.rem_euclid(period);
+    let end = attack + hold + release;
+    let start = onset(cycle);
+    let second = !napping && hash01(cycle.wrapping_add(123)) > 0.83 && phase >= start + end;
+    let elapsed = phase - start - if second { 0.45 } else { 0. };
+    let active = (0.0..end).contains(&elapsed);
+    let (amount, delay) = if elapsed < 0. {
+        (0., -elapsed)
+    } else if elapsed < attack {
+        (smoothstep(0., attack as f32, elapsed as f32), (attack - elapsed).min(0.025))
+    } else if elapsed < attack + hold {
+        (1., attack + hold - elapsed)
+    } else if active {
+        (1. - smoothstep((attack + hold) as f32, end as f32, elapsed as f32), (end - elapsed).min(0.025))
+    } else {
+        (0., period - phase + onset(cycle.wrapping_add(1)))
+    };
+    LidFrame { amount: if second { amount * 0.86 } else { amount }, active, next: Duration::from_secs_f64(delay.max(0.001)) }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -170,6 +177,7 @@ struct Gesture {
     look: Vec2,
     press: f32,
     blink: f32,
+    peek: f32,
 }
 
 struct Canvas<'a> {
@@ -213,7 +221,8 @@ impl Canvas<'_> {
 fn eye_shape(c: &Canvas<'_>, side: f32, eye: Eye, spread: f32, heart: f32) {
     let blink = c.gesture.blink;
     let width = eye.width * (1. + 0.07 * blink);
-    let height = lerp(eye.height, 1.35, blink);
+    let resting_height = lerp(eye.height, eye.height.max(OPEN.height * 0.72), c.gesture.peek);
+    let height = lerp(resting_height, 1.35, blink);
     let curve = lerp(eye.curve, 1.3, blink);
     let tilt = -side * eye.tilt + side * c.gesture.press * 1.8;
     let center = side * spread;
@@ -341,15 +350,19 @@ pub(crate) fn preview(painter: &Painter, rect: Rect, face: usize, dark_ink: bool
     draw(painter, rect, face, face, 1., dark_ink, Gesture { look, blink: blink.clamp(0., 1.), ..Default::default() });
 }
 
-fn scheduled_blink(c: &Card<'_>, time: f64) -> f32 {
-    let (blink, next) = blink_clock(time);
-    if c.live {
-        if next <= 1. / 60. {
-            if let Some(frame) = c.face_pointer { frame.blinking.set(true); }
-        }
-        c.ui.ctx().request_repaint_after(Duration::from_secs_f64(next.max(0.001)));
+fn scheduled_lids(c: &Card<'_>, time: f64, napping: bool) -> Gesture {
+    if !c.live || c.face_pointer.is_some_and(|frame| !frame.face_visible) {
+        return Gesture::default();
     }
-    blink
+    let lids = blink_clock(time, napping);
+    if let Some(frame) = c.face_pointer {
+        frame.blinking.set(frame.blinking.get() || lids.active);
+        frame.next_blink.set(frame.next_blink.get().min(lids.next));
+    } else {
+        c.ui.ctx().request_repaint_after(lids.next);
+    }
+    if napping { Gesture { peek: lids.amount, ..Default::default() } }
+    else { Gesture { blink: lids.amount, ..Default::default() } }
 }
 
 /// At just 38 points wide the eye pair is the character's identifying detail.
@@ -370,7 +383,7 @@ pub(crate) fn on_progress(c: &Card<'_>, rect: Rect, from: usize, to: usize, mix:
     let center = rect.center() + vec2(gaze.x * 6.0, gaze.y * 3.6) * scale;
     let canvas = Canvas {
         painter: &c.painter, center, scale, dark_ink: true,
-        gesture: Gesture { blink: if animate && rest < 0.999 { scheduled_blink(c, time) } else { 0. }, ..Default::default() },
+        gesture: if animate { scheduled_lids(c, time, rest >= 0.999) } else { Gesture::default() },
     };
     let ctx = c.ui.ctx();
     let layer = c.painter.layer_id();
@@ -406,15 +419,11 @@ pub(crate) fn in_rect(
     if !c.painter.clip_rect().intersects(rect) || c.painter.opacity() <= 0.001 {
         return;
     }
-    let animated = crate::bar_layout::animations_enabled() && c.ui.ctx().style().animation_time > 0.;
+    let animated = crate::bar_layout::animations_enabled() && c.ui.style().animation_time > 0.;
     let look = look.clamp(Vec2::splat(-1.), Vec2::splat(1.));
     let gesture = if animated {
-        let blink = if face == 14 && (mix >= 1. || from == face) {
-            0.
-        } else {
-            scheduled_blink(c, t)
-        };
-        Gesture { blink, look, press: press.clamp(-0.15, 1.) }
+        let lids = scheduled_lids(c, t, face == 14 && (mix >= 1. || from == face));
+        Gesture { look, press: press.clamp(-0.15, 1.), ..lids }
     } else {
         Gesture { look, ..Default::default() }
     };

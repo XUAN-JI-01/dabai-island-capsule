@@ -15,7 +15,7 @@ pub(crate) struct Message {
     pub quiet:bool, pub mentioned:bool, pub process_start:Option<u64>, pub toast:Option<(u32,i64)>,
 }
 impl Message {
-    fn source_key(&self)->&str {
+    pub(crate) fn source_key(&self)->&str {
         match &self.target {
             Target::Mail(..)=>"mail:internal",
             Target::Windows{client:Some(c),..}=>c.name(),
@@ -25,8 +25,14 @@ impl Message {
     }
 }
 pub(crate) struct SourceBadge {
-    pub key:String, pub name:String, pub client:Option<crate::messenger::Messenger>,
-    pub mail:bool, pub count:usize, pub latest:u64,
+    index:usize, pub count:usize, pub latest:u64,
+}
+impl SourceBadge {
+    pub fn message<'a>(&self,desk:&'a Desk)->Option<&'a Message>{
+        desk.inbox.get(self.index).filter(|m|m.id==self.latest)
+            .or_else(||desk.inbox.iter().find(|m|m.id==self.latest))
+            .filter(|m|m.unread && !m.quiet)
+    }
 }
 pub(crate) struct Session {pub event:Event, pub seen:Instant, pub first:Instant, pub at:i64}
 pub(crate) struct AgentReply {
@@ -141,13 +147,14 @@ impl Desk {
     }
     pub fn unread_sources(&self)->Vec<SourceBadge>{
         let mut sources:Vec<SourceBadge>=Vec::new();
-        for msg in self.inbox.iter().rev().filter(|m|m.unread && !m.quiet) {
-            if let Some(s)=sources.iter_mut().find(|s|s.key==msg.source_key()){
-                s.count+=1;s.latest=msg.id;continue;
+        for (index,msg) in self.inbox.iter().enumerate().rev().filter(|(_,m)|m.unread && !m.quiet) {
+            if let Some(s)=sources.iter_mut().find(|s|self.inbox[s.index].source_key()==msg.source_key()){
+                s.count+=1;
+                s.index=index;
+                s.latest=msg.id;
+            } else {
+                sources.push(SourceBadge{index,count:1,latest:msg.id});
             }
-            let client=match &msg.target{Target::Windows{client,..}=>*client,_=>None};
-            let mail=matches!(msg.target,Target::Mail(..))||msg.source.contains("邮件")||msg.source.to_ascii_lowercase().contains("outlook");
-            sources.push(SourceBadge{key:msg.source_key().into(),name:msg.source.clone(),client,mail,count:1,latest:msg.id});
         }
         sources
     }

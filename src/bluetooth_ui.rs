@@ -24,7 +24,8 @@ impl App{
             });
             let state=self.wireless_enhancement.status();
             let mut enabled=state.enabled;
-            if ui.checkbox(&mut enabled,"增强电量读取").on_hover_text("部分接收器需要额外的只读电量组件，开启后按需获取。").changed(){
+            if crate::extras::setting_row(ui,crate::tr!("增强电量读取","Enhanced battery readings"),
+                crate::tr!("部分接收器需要额外的只读电量组件，开启后按需获取。","Some receivers use an additional read-only battery component. It is fetched when needed."),&mut enabled){
                 let ctx=ui.ctx().clone();
                 if let Err(error)=self.wireless_enhancement.set_enabled(enabled,true,move||ctx.request_repaint()){ui.label(error);}
             }
@@ -536,7 +537,7 @@ impl App {
         let hint=match (on,automatic.is_some()) {
             (true,true)=>crate::tr!("取消这台设备的常驻，保留其他常驻设备", "Unpin this device and keep the other pinned devices"),
             (true,false)=>crate::tr!("取消这台设备的常驻", "Unpin this device"),
-            (false,_)=>crate::tr!("在收起的岛上常驻显示这台设备", "Pin this device on the collapsed island"),
+            (false,_)=>crate::tr!("在灵动胶囊常驻显示这台设备", "Pin this device on the capsule"),
         };
         if c.hit(tx-4.0,ty-11.0,92.0,22.0,("wireless-pin",&device.id)).on_hover_text(hint).clicked() {
             if let Some(devices)=automatic {
@@ -574,11 +575,11 @@ impl App {
         settings_hint(ui,if custom {crate::tr!("优先显示所选设备中电量较低的设备", "Prioritize selected devices with the lowest battery")} else {crate::tr!("自动挑电量最低的设备常驻", "Automatically show devices with the lowest battery")});
         if custom {
             let mut devices=self.wireless_devices.iter().filter(|d|wireless_resident_eligible(d)).peekable();
-            if devices.peek().is_none() {settings_hint(ui,crate::tr!("连接可常驻的无线设备后可以在这里勾选", "Connect an eligible wireless device to select it here"));}
+            if devices.peek().is_none() {settings_hint(ui,crate::tr!("连接可常驻的无线设备后，可以在这里设置。", "Connect an eligible wireless device to select it here."));}
             for device in devices {
                 let mut on=self.settings.bluetooth_pinned.contains(&device.id);
                 let label=format!("{} · {}",device.name,battery_label(device));
-                if ui.checkbox(&mut on,label).changed() {
+                if ui.push_id(&device.id,|ui|crate::extras::setting_row(ui,&label,"",&mut on)).inner {
                     if on {self.settings.bluetooth_pinned.push(device.id.clone());} else {self.settings.bluetooth_pinned.retain(|id|id!=&device.id);}
                 }
             }

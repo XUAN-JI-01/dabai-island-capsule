@@ -282,8 +282,10 @@ impl App {
             let active=match tab{Tab::Home=>self.desk.view==View::Home, Tab::Controls=>self.desk.view==View::Controls,Tab::Agent=>self.desk.view==View::Agent,Tab::Messages=>self.desk.view==View::Messages || self.desk.view==View::Original && self.page()==5,
                 Tab::Clipboard=>self.desk.view==View::Original&&self.page()==3&&self.shelf_tab==1,
                 Tab::Page(p)=>self.desk.view==View::Original&&self.page()==*p&&(*p!=3||self.shelf_tab==0)};
-            if icon_button(c,self.tab_icon(tab),self.tab_name(tab),("desk-tab",self.tab_key(tab)),x,active,self.tab_color(tab)){self.choose_tab(tab);}
-            if matches!(tab,Tab::Messages)&&self.desk.inbox.iter().any(|m|m.unread){c.circle(x+19.0,8.0,2.2,Color32::from_rgb(252,77,91));}
+            if icon_button(c,self.tab_icon(tab),self.tab_name(tab),("desk-tab",tab),x,active,self.tab_color(tab)){self.choose_tab(tab);}
+            if matches!(tab,Tab::Messages)&&self.settings.dabai.unread_light&&self.desk.inbox.iter().any(|m|m.unread){
+                c.circle(x+19.0,8.0,2.2,self.settings.dabai.indicator_colors.color(crate::dabai::IndicatorKind::Unread));
+            }
             if matches!(tab,Tab::Agent)&&!self.desk.approvals.is_empty(){c.circle(x+19.0,8.0,2.2,AMBER);}
         }
         if tabs.len()>slots&&icon_button(c,"ellipsis","更多功能","desk-more",18.0+slots as f32*(342.0/(slots+1) as f32).min(32.0),self.desk.overflow,ACCENT){self.desk.overflow=!self.desk.overflow;}

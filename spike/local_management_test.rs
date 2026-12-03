@@ -389,14 +389,12 @@ fn status_page_management_opens_and_switches_independently() -> Result<()> {
         let _ = host.status_page_settings(ui, ID);
     };
     let toggle_page = |host: &mut LocalPlugins| {
-        for _ in 0..2 {
-            frame(&ctx, vec![], |ui| draw(ui, host));
-        }
-        let switch = ctx
-            .read_response(egui::Id::new(("settings-plugin-switch", ID)))
-            .expect("页面管理中的插件开关")
-            .rect
-            .center();
+        frame(&ctx, vec![], |ui| draw(ui, host));
+        let output=frame(&ctx, vec![], |ui| draw(ui, host));
+        let switch=output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(fill) if fill.rect.size()==egui::vec2(crate::extras::SETTINGS_SWITCH_W,20.0) => Some(fill.rect.center()),
+            _=>None,
+        }).expect("状态页总开关");
         click_at(&ctx, switch, |ui| draw(ui, host));
     };
     let installed = |ui: &mut egui::Ui, host: &mut LocalPlugins| {
@@ -471,12 +469,12 @@ fn status_page_management_opens_and_switches_independently() -> Result<()> {
     let standalone = frame(&ctx, vec![], |ui| host.standalone_settings(ui, ID));
     assert!(has_text(&standalone, &format!("启用{NAME}")));
     let mut opened = None;
-    click(&ctx, "打开", |ui| {
+    click(&ctx, NAME, |ui| {
         opened = host.status_page_settings(ui, ID).or(opened.take());
     });
     assert_eq!(opened, Some(SettingsNavigation::OpenStatus(ID.into())));
     let mut settings = None;
-    click(&ctx, "设置 ›", |ui| {
+    click(&ctx, "设置", |ui| {
         settings = host.status_page_settings(ui, ID).or(settings.take());
     });
     assert_eq!(settings, Some(SettingsNavigation::Plugin(ID.into())));
@@ -494,20 +492,20 @@ fn status_page_management_opens_and_switches_independently() -> Result<()> {
     assert_eq!(host.standalone_settings_pages().next(), Some((ID, NAME)));
     assert!(has_text(&frame(&ctx, vec![], |ui| draw(ui, &mut host)), NAME));
 
-    click(&ctx, "隐藏入口", |ui| draw(ui, &mut host));
+    click(&ctx, "在设置侧栏显示入口", |ui| draw(ui, &mut host));
     assert!(host.status_pages().next().is_none());
     assert!(host.status_page_settings_hidden(ID));
-    click(&ctx, "显示入口", |ui| draw(ui, &mut host));
+    click(&ctx, "在设置侧栏显示入口", |ui| draw(ui, &mut host));
     assert!(host.status_pages().next().is_none());
     assert!(!host.status_page_settings_hidden(ID));
     toggle_page(&mut host);
     assert_eq!(host.status_pages().next(), Some((ID, NAME)));
-    click(&ctx, "关闭并隐藏", |ui| draw(ui, &mut host));
+    click(&ctx, "在设置侧栏显示入口", |ui| draw(ui, &mut host));
     assert!(host.status_pages().next().is_none());
     assert!(host.status_page_settings_hidden(ID));
     assert_eq!(host.standalone_settings_pages().next(), Some((ID, NAME)));
     let mut hidden_route = None;
-    click(&ctx, "设置 ›", |ui| {
+    click(&ctx, "设置", |ui| {
         hidden_route = host.status_page_settings(ui, ID).or(hidden_route.take());
     });
     assert_eq!(hidden_route, Some(SettingsNavigation::Plugin(ID.into())));

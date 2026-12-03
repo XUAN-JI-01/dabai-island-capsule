@@ -1,7 +1,7 @@
 //! Project identity, release checks and local support tools.
 use crate::{
     app::{App, Cmd},
-    extras::{settings_card, settings_hint, switch},
+    extras::{setting_row, settings_card, settings_hint},
     updates,
 };
 use eframe::egui::{self, RichText};
@@ -65,18 +65,14 @@ impl App {
             settings_hint(ui,crate::tr!("在 Windows 桌面边缘查看 AI 会话、消息和额度，控制音乐，记录待办。","AI sessions, notifications, balances, music and tasks at the edge of your Windows desktop."));
         });
         settings_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(crate::tr!("自动检查更新", "Automatic update checks"));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    switch(ui, &mut self.settings.dabai.check_releases);
-                });
-            });
-            settings_hint(
+            setting_row(
                 ui,
+                crate::tr!("自动检查更新", "Automatic update checks"),
                 crate::tr!(
                     "每 3 小时检查 GitHub 正式版。发现新版后可在这里下载安装，保留本机设置和记录。",
                     "Check GitHub every three hours. Install updates here and keep your local settings and history."
                 ),
+                &mut self.settings.dabai.check_releases,
             );
             ui.separator();
             self.about.updates.ui(ui);

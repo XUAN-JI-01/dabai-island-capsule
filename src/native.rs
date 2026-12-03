@@ -63,6 +63,7 @@ static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 // 前台事件在安装钩子的 UI 线程上派发。
 thread_local! {
     static FG_CONTEXT: std::cell::RefCell<Option<eframe::egui::Context>> = const { std::cell::RefCell::new(None) };
+    static STRIP_ORDER_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_WHEEL_TARGET: std::cell::Cell<Option<(HWND,RECT)>> = const { std::cell::Cell::new(None) };
     static RESIZING_CROP: std::cell::Cell<Option<(HWND,bool)>> = const { std::cell::Cell::new(None) };
 }
@@ -110,6 +111,7 @@ fn circle_hits()->&'static Mutex<Vec<(i32,i32,i32,i32)>>{CIRCLE_HITS.get_or_init
 fn inside_hit(x: i32, y: i32) -> bool {
     hit().lock().unwrap_or_else(|e|e.into_inner()).iter().any(|&(l,t,r,b)|x>=l&&x<r&&y>=t&&y<b)
         || circle_hits().lock().unwrap_or_else(|e|e.into_inner()).iter().any(|&(l,t,r,b)|{
+            if x<l || x>=r || y<t || y>=b {return false;}
             let dx=2*(x-l)+1-(r-l);let dy=2*(y-t)+1-(b-t);let d=(r-l).min(b-t);
             dx*dx+dy*dy<=d*d
         })
@@ -458,6 +460,59 @@ unsafe extern "system" fn on_foreground(
     }
 }
 
+/// Some tool windows change their z-order without ever taking the foreground.
+/// Subscribe only while a strip is visible and coalesce notifications on the UI thread.
+#[derive(Default)]
+pub struct StripOrderWatch {
+    hook: Option<HWINEVENTHOOK>,
+    last_check: PollClock,
+}
+
+unsafe extern "system" fn on_strip_order(
+    _: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32,
+) {
+    if child != 0 || !matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_REORDER) || hwnd.is_invalid() { return; }
+    let desktop = hwnd == GetDesktopWindow();
+    if !(object == OBJID_WINDOW.0 || desktop && object == OBJID_CLIENT.0)
+        || !desktop && GetAncestor(hwnd, GA_ROOT) != hwnd { return; }
+    if !STRIP_ORDER_CHANGED.replace(true) {
+        FG_CONTEXT.with_borrow(|ctx| {
+            if let Some(ctx) = ctx { ctx.request_repaint_of(eframe::egui::ViewportId::ROOT); }
+        });
+    }
+}
+
+impl StripOrderWatch {
+    pub fn check_due(&mut self, visible: bool, foreground_changed: bool) -> bool {
+        if !visible {
+            self.stop();
+            return false;
+        }
+        let entering = self.hook.is_none();
+        if entering {
+            self.hook = Some(unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, None,
+                Some(on_strip_order), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) });
+        }
+        let changed = STRIP_ORDER_CHANGED.replace(false);
+        if entering || foreground_changed || changed || self.last_check.ready(Duration::from_secs(1)) {
+            self.last_check = PollClock::now();
+            return true;
+        }
+        false
+    }
+
+    fn stop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            if !hook.is_invalid() { unsafe { let _ = UnhookWinEvent(hook); } }
+            STRIP_ORDER_CHANGED.set(false);
+        }
+    }
+}
+
+impl Drop for StripOrderWatch {
+    fn drop(&mut self) { self.stop(); }
+}
+
 /// winit 会在显示/改属性时重写窗口样式，所以每帧按需兜一次底。
 unsafe fn apply_style(hwnd: HWND, editing: bool, raise: bool) {
     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -591,9 +646,24 @@ struct Crop {
     gl: Option<Arc<eframe::glow::Context>>,
     front_ready: bool,
     front_pixels: Vec<u8>,
+    last_front_read: Option<Instant>,
     bridge: Option<crate::layered::Layered>,
     bridge_visible: bool,
     drag_wake: Arc<Mutex<PointerWake>>,
+}
+
+impl Crop {
+    fn discard_idle_pixels(&mut self, now: Instant) {
+        // Keep both buffers through a burst of resizes, including the frame still on screen.
+        if self.bridge_visible || !self.last_front_read.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(3)) {
+            return;
+        }
+        self.last_front_read = None;
+        self.front_pixels = Vec::new();
+        if let Some(layer) = &mut self.bridge {
+            layer.discard_detached_pixels();
+        }
+    }
 }
 
 pub struct Window {
@@ -719,13 +789,61 @@ impl Window {
             && [VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|key|GetAsyncKeyState(key.0 as i32)<0)}
     }
 
+    fn screen_rect(&self, rect: eframe::egui::Rect, ppp: f32) -> Option<RECT> {
+        let canvas = self.canvas_rect()?;
+        let to_x = |x: f32| canvas.left + (x * ppp).round() as i32;
+        let to_y = |y: f32| canvas.top + (y * ppp).round() as i32;
+        Some(RECT { left: to_x(rect.left()), top: to_y(rect.top()),
+            right: to_x(rect.right()), bottom: to_y(rect.bottom()) })
+    }
+
+    // The input HWND's region alone cannot clip a separate display surface.
+    pub fn clip_fullscreen_layers(&mut self, strip: Option<eframe::egui::Rect>, ppp: f32) {
+        let rect = strip.map(|s| self.screen_rect(s, ppp).unwrap_or_default());
+        if let Layering::Active(layer) = &mut self.layering { layer.clip_to_screen(rect); }
+        if let Some(bridge) = &mut self.crop.bridge { bridge.clip_to_screen(rect); }
+    }
+
+    /// Restore the small visible surface if another window actually covers it.
+    pub fn keep_strip_visible(&mut self, strip: eframe::egui::Rect, ppp: f32) -> bool {
+        use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION, RGN_ERROR};
+        let Some(target) = self.screen_rect(strip, ppp) else { return false; };
+        if target.left >= target.right || target.top >= target.bottom { return false; }
+        let own_layers = self.capture_targets();
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool()
+                || GetWindowRgnBox(self.hwnd, &mut RECT::default()) == NULLREGION { return false; }
+            let mut window = self.hwnd;
+            while let Ok(above) = GetWindow(window, GW_HWNDPREV) {
+                window = above;
+                if own_layers.iter().flatten().any(|layer| layer.hwnd == above) { continue; }
+                let mut bounds = RECT::default();
+                if GetWindowRect(above, &mut bounds).is_err() || bounds.left >= target.right
+                    || bounds.right <= target.left || bounds.top >= target.bottom || bounds.bottom <= target.top
+                    || !crate::system::visible_desktop_window(above) { continue; }
+                let mut window_region = RECT::default();
+                let kind = GetWindowRgnBox(above, &mut window_region);
+                if kind == NULLREGION { continue; }
+                if kind != RGN_ERROR && (bounds.left + window_region.left >= target.right
+                    || bounds.left + window_region.right <= target.left || bounds.top + window_region.top >= target.bottom
+                    || bounds.top + window_region.bottom <= target.top) { continue; }
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                if SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags).is_err() { return false; }
+                if let Layering::Active(layered) = &mut self.layering { layered.sync(self.hwnd, true); }
+                if self.crop.bridge_visible {
+                    if let Some(bridge) = &mut self.crop.bridge { bridge.sync(self.hwnd, true); }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// 顶栏遮挡通知或整岛时，恢复输入窗口及分层画面的层级，保留前台焦点。
     pub fn keep_above_top_bar(&mut self,bounds:crate::display_layout::Bounds,notice:Option<(eframe::egui::Rect,f32)>) {
         let target=if let Some((rect,ppp))=notice {
-            let Some(canvas)=self.canvas_rect() else {return;};
-            let x=|v:f32|canvas.left+(v*ppp).round() as i32;
-            let y=|v:f32|canvas.top+(v*ppp).round() as i32;
-            Some(RECT{left:x(rect.left()),top:y(rect.top()),right:x(rect.right()),bottom:y(rect.bottom())})
+            let Some(target)=self.screen_rect(rect,ppp) else {return;};
+            Some(target)
         } else {None};
         let raised=unsafe{
             top_bar_above(self.hwnd,bounds,target)
@@ -869,6 +987,7 @@ impl Window {
             if let Some(layer)=&mut self.crop.bridge {layer.detach(self.hwnd);}
             self.crop.bridge_visible=false;
         }
+        self.crop.discard_idle_pixels(Instant::now());
     }
 
     fn cover_previous_frame(&mut self, current:RECT, timings:&mut WindowUpdateTimings)->bool {
@@ -878,6 +997,7 @@ impl Window {
             return false;
         }
         let start=Instant::now();
+        self.crop.last_front_read = Some(start);
         let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut self.crop.front_pixels));
         timings.gl_readback=start.elapsed();
         if !read {return false;}
@@ -1292,6 +1412,23 @@ impl Drop for Window {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crop_pixels_survive_a_visible_handoff_then_expire_while_idle() {
+        let now = std::time::Instant::now();
+        let mut crop = super::Crop::default();
+        crop.front_pixels.resize(384 * 1024, 7);
+        crop.last_front_read = Some(now);
+        crop.discard_idle_pixels(now + std::time::Duration::from_millis(2999));
+        assert_eq!(crop.front_pixels.len(), 384 * 1024);
+        crop.bridge_visible = true;
+        crop.discard_idle_pixels(now + std::time::Duration::from_secs(30));
+        assert_eq!(crop.front_pixels[0], 7);
+        crop.bridge_visible = false;
+        crop.discard_idle_pixels(now + std::time::Duration::from_secs(31));
+        assert_eq!(crop.front_pixels.capacity(), 0);
+        assert!(crop.last_front_read.is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -1679,8 +1816,56 @@ mod tests {
                 SetWindowPos(cover.0,HWND_TOPMOST,bounds.left,bounds.top,1920,32,flags).unwrap();
                 let _=ShowWindow(cover.0,SW_HIDE);
                 assert!(!top_bar_above(display,bounds,None),"隐藏的顶栏不触发抬高");
+
+                // A small foreground tool can cover a four-point strip, without
+                // matching the shape or position of a desktop taskbar.
+                let strip = eframe::egui::Rect::from_min_size(eframe::egui::pos2(48., 4.), eframe::egui::vec2(44., 4.5));
+                if layered {
+                    use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+                    let mut previous = RECT::default();
+                    let before = GetWindowRgnBox(display, &mut previous);
+                    native.clip_fullscreen_layers(Some(strip), 1.25);
+                    let mut clip = RECT::default();
+                    GetWindowRgnBox(display, &mut clip);
+                    assert_eq!((clip.left, clip.top, clip.right, clip.bottom), (60,5,115,11));
+                    native.clip_fullscreen_layers(None, 1.25);
+                    assert_eq!(GetWindowRgnBox(display, &mut clip), before);
+                }
+                for (x, y, w, h) in [(-9940,-9995,120,72), (-10040,-10050,1024,768)] {
+                    SetWindowPos(cover.0, HWND_TOPMOST, x, y, w, h, flags).unwrap();
+                    assert!(above(cover.0, display));
+                    assert!(native.keep_strip_visible(strip, 1.25));
+                    assert!(above(display, cover.0));
+                    assert!(!native.keep_strip_visible(strip, 1.25), "an unobstructed strip should do no z-order work");
+                    assert_eq!(GetForegroundWindow(), foreground);
+                }
+                SetWindowPos(cover.0, HWND_TOPMOST, -10000, -9950, 350, 70, flags).unwrap();
+                assert!(!native.keep_strip_visible(strip, 1.25), "the transparent window margins are not part of the strip");
+                assert!(above(cover.0, display));
             }
         }
+    }
+
+    #[test]
+    fn strip_order_watch_handles_reordering_without_foreground_or_input() {
+        let _guard = NATIVE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut watch = StripOrderWatch::default();
+        assert!(!watch.check_due(false, true));
+        assert!(watch.check_due(true, false));
+        assert!(!watch.check_due(true, false));
+        unsafe {
+            let desktop = GetDesktopWindow();
+            on_strip_order(Default::default(), EVENT_OBJECT_SHOW, desktop, OBJID_CLIENT.0, 1, 0, 0);
+            assert!(!watch.check_due(true, false), "child events should not wake the strip");
+            for _ in 0..3 {
+                on_strip_order(Default::default(), EVENT_OBJECT_REORDER, desktop, OBJID_CLIENT.0, 0, 0, 0);
+            }
+        }
+        assert!(watch.check_due(true, false));
+        assert!(!watch.check_due(true, false), "a burst of reorder events only needs one check");
+        assert!(!watch.check_due(false, false));
+        assert!(watch.hook.is_none());
+        assert!(watch.check_due(true, false), "entering strip mode after hiding must check immediately");
     }
 
     #[test]
@@ -1893,6 +2078,58 @@ mod tests {
             *hit().lock().unwrap_or_else(|e|e.into_inner())=saved;
             assert_eq!((center,margin),(tab.0 as usize,tab.0 as usize),"细条中心和透明留白都应命中下层窗口");
             assert_eq!(panel,island.0 as usize,"展开后面板应恢复命中");
+        }
+    }
+
+    #[test]
+    fn source_disks_are_the_only_clickable_attachments_in_native_windows() {
+        use crate::activity_indicators::{layout,Form};
+        use eframe::egui::{pos2,vec2,Rect};
+        let _guard=NATIVE_STATE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let saved=hit().lock().unwrap_or_else(|e|e.into_inner()).clone();
+        let saved_circles=circle_hits().lock().unwrap_or_else(|e|e.into_inner()).clone();
+        unsafe {
+            let hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,windows::core::w!("BUTTON"),
+                windows::core::w!(""),WS_POPUP,-7200,-4800,960,480,None,None,None,None).unwrap();
+            SetWindowSubclass(hwnd,Some(subclass),SUBCLASS_ID,0).unwrap();
+            let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,
+                region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,
+                browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,
+                blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(600.,280.));
+            let mut observed=Vec::new();
+            for scale in [1.,1.25,1.5,2.] {
+                for (form,size) in [(Form::Strip,vec2(44.,4.5)),(Form::Capsule,vec2(160.,30.)),(Form::Card,vec2(300.,155.))] {
+                    let panel=Rect::from_center_size(pos2(240.,10.+size.y*0.5),size);
+                    let geometry=layout(panel,panel,screen,crate::model::Dock::Top,form,true,7,1.,2);
+                    let circles=geometry.sources.iter().map(|s|s.bounds).collect::<Vec<_>>();
+                    let body=if form==Form::Strip {(0.,0.,0.,0.)} else {(panel.left(),panel.top(),panel.width(),panel.height())};
+                    native.update((0.,0.,screen.width(),screen.height()),body,None,None,None,false,scale,false,form==Form::Card,None,&circles);
+                    let mut actual=RECT::default();
+                    GetWindowRect(hwnd,&mut actual).unwrap();
+                    let query=|pos:eframe::egui::Pos2|{
+                        let x=actual.left+(pos.x*scale).round() as i32;
+                        let y=actual.top+(pos.y*scale).round() as i32;
+                        let point=LPARAM(((y as u16 as u32)<<16 | x as u16 as u32) as isize);
+                        SendMessageW(hwnd,WM_NCHITTEST,WPARAM(0),point).0
+                    };
+                    for light in geometry.lights(){observed.push((scale,form,"dot",query(light.bounds.center()),HTTRANSPARENT));}
+                    for (index,circle) in circles.into_iter().enumerate() {
+                        observed.push((scale,form,"source center",query(circle.center()),HTCLIENT as i32));
+                        observed.push((scale,form,"source corner",query(circle.min+vec2(1.,1.)),HTTRANSPARENT));
+                        if index==0 || form==Form::Card {
+                            observed.push((scale,form,"gap",query(pos2((panel.right()+circle.left())*0.5,circle.center().y)),HTTRANSPARENT));
+                        }
+                    }
+                }
+            }
+            drop(native);
+            DestroyWindow(hwnd).unwrap();
+            *hit().lock().unwrap_or_else(|e|e.into_inner())=saved;
+            *circle_hits().lock().unwrap_or_else(|e|e.into_inner())=saved_circles;
+            for (scale,form,part,actual,expected) in observed {
+                assert_eq!(actual,expected as isize,"{scale} {form:?} {part}");
+            }
         }
     }
 

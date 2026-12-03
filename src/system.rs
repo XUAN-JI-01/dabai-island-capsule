@@ -492,7 +492,7 @@ pub fn browser_at_top(bounds:RECT,settings:&crate::model::Settings)->Option<bool
     }
 }
 
-unsafe fn visible_for_avoidance(hwnd:HWND)->bool {
+pub(crate) unsafe fn visible_desktop_window(hwnd:HWND)->bool {
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool(){return false;}
     let mut cloaked=0u32;
     let _=windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd,windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,(&mut cloaked as *mut u32).cast(),4);
@@ -500,7 +500,7 @@ unsafe fn visible_for_avoidance(hwnd:HWND)->bool {
 }
 
 unsafe fn visible_avoidance_rect(hwnd:HWND)->Option<RECT> {
-    if !visible_for_avoidance(hwnd){return None;}
+    if !visible_desktop_window(hwnd){return None;}
     let mut rect=RECT::default();
     GetWindowRect(hwnd,&mut rect).ok()?;
     Some(rect)
@@ -565,7 +565,7 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
     // 桌面和文件夹窗口可以同属 explorer.exe，切到桌面时结束避让。
     if is_shell_surface(foreground){last.set(None);return Some(false);}
     if IsIconic(GetAncestor(foreground,GA_ROOTOWNER)).as_bool(){return Some(false);}
-    let visible=visible_for_avoidance(foreground);
+    let visible=visible_desktop_window(foreground);
     let owner=GetWindow(foreground,GW_OWNER).ok();
     let info=foreground_info(foreground);
     if visible && owner.is_none() && info.app_window {last.set(Some((foreground,pid)));}
@@ -588,7 +588,7 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
     while let Some(hwnd)=parent {
         if is_shell_surface(hwnd){break;}
         if IsIconic(hwnd).as_bool(){return Some(false);}
-        if visible_for_avoidance(hwnd) {
+        if visible_desktop_window(hwnd) {
             let mut owner_pid=0;GetWindowThreadProcessId(hwnd,Some(&mut owner_pid));
             let registered=if owner_pid==pid {path.as_deref().is_some_and(matches)}
                 else {process_image_path(owner_pid).as_deref().is_some_and(matches)};
@@ -605,7 +605,7 @@ unsafe fn avoidance_for_window(foreground:HWND,island:RECT,pid:u32,settings:&cra
         Some((hwnd,prev)) if prev==pid && foreground_info(hwnd).pid==pid=>Some(hwnd),
         _=>unique_main_window(pid),
     };
-    Some(host.is_some_and(|hwnd|visible_for_avoidance(hwnd)))
+    Some(host.is_some_and(|hwnd|visible_desktop_window(hwnd)))
 }
 
 pub enum Incoming {
