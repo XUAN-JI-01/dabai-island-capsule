@@ -5,7 +5,7 @@ const DAY: i64 = 86_400;
 const END_REMINDER_SECONDS: i64 = 120;
 const INVALID_DATE: &str = "超出可计算的日期范围";
 
-fn clock_seconds(value: &str) -> Option<i64> {
+pub(super) fn clock_seconds(value: &str) -> Option<i64> {
     let (hour, minute) = value.split_once(':')?;
     if [hour, minute]
         .iter()

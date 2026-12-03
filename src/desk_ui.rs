@@ -318,14 +318,30 @@ impl App {
                 ui.label(small("剩余",theme::GRAY));
                 egui::ScrollArea::horizontal().id_salt("agent-account-strip").max_height(24.0).show(ui,|ui|{
                     ui.horizontal(|ui|{
-                        for account in self.quota.config.accounts.iter().filter(|a|a.enabled && !self.settings.dabai.hidden_agent_quotas.contains(&a.id)) {
+                        for source in self.quota.config.sources(crate::quota::SourceList::Enabled, show_jimeng) {
+                            let crate::quota::QuotaSource::Account(index) = source else {
+                                let amount=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"—".into());
+                                let hint=if !self.dabai.jimeng.error.is_empty(){"即梦 · 刷新未成功"}else if self.dabai.jimeng.balance.is_some(){"即梦 · 可用积分"}else{"即梦 · 暂未取得积分"};
+                                agent_list::balance(ui,None,"即梦",&amount,None,hint);
+                                continue;
+                            };
+                            let account = &self.quota.config.accounts[index];
+                            if self.settings.dabai.hidden_agent_quotas.contains(&account.id) { continue; }
+                            let caption = if account.alias.trim().is_empty() { account.provider.name() } else { &account.alias };
+                            if let Some(url) = account.official_usage_page() {
+                                let action = crate::tr!("前往官方查看", "View on official site");
+                                let response = agent_list::balance(ui, Some((account.provider,self.quota.config.relay_icon(account))), caption, action, None, action);
+                                if response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    self.pending.push(Cmd::OpenUrl(url.into()));
+                                }
+                                continue;
+                            }
                             let snapshot=self.quota.rows.get(&account.id).and_then(|row|row.as_ref().ok());
                             let rings=snapshot.map(|s|s.rings()).unwrap_or_default();
                             let amount=snapshot.and_then(|s|s.credits.as_ref()).map(|cr|crate::jimeng::amount(cr.remaining))
                                 .or_else(||self.quota.balance_text(&account.id)).or_else(||{
                                 (!rings.is_empty()).then(||rings.iter().take(2).map(|w|w.value_text()).collect::<Vec<_>>().join(" / "))
                             }).unwrap_or_else(||"—".into());
-                            let caption=if account.alias.trim().is_empty(){account.provider.name()}else{&account.alias};
                             let color=crate::quota_ui::accent_colors(&self.quota.config,account)[0];
                             let ring=rings.first().filter(|_|matches!(account.provider,crate::quota::Provider::Codex|crate::quota::Provider::Claude)).map(|w|(w.remaining,color));
                             let mut hints=vec![if account.alias.is_empty(){account.provider.name().to_owned()}else{account.alias.clone()}];
@@ -333,11 +349,6 @@ impl App {
                             if snapshot.is_none(){hints.push("暂未取得余额".into());}
                             if self.quota.stale.contains_key(&account.id){hints.push("上次可用读数".into());}
                             agent_list::balance(ui,Some((account.provider,self.quota.config.relay_icon(account))),caption,&amount,ring,&hints.join("\n"));
-                        }
-                        if show_jimeng{
-                            let amount=self.dabai.jimeng.balance.map(crate::jimeng::amount).unwrap_or_else(||"—".into());
-                            let hint=if !self.dabai.jimeng.error.is_empty(){"即梦 · 刷新未成功"}else if self.dabai.jimeng.balance.is_some(){"即梦 · 可用积分"}else{"即梦 · 暂未取得积分"};
-                            agent_list::balance(ui,None,"即梦",&amount,None,hint);
                         }
                     });
                 });

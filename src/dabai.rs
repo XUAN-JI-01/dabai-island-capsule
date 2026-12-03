@@ -9,7 +9,7 @@ mod indicators;
 pub(crate) use agent_face::AgentExpression;
 pub(crate) use indicators::{IndicatorColors, IndicatorKind};
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
     pub payroll:crate::payroll::Preferences,
@@ -62,8 +62,6 @@ impl App {
     pub(crate) fn tab_key(&self,tab:&Tab)->String {
         match tab {Tab::Home=>"home".into(),Tab::Controls=>"controls".into(),Tab::Agent=>"agent".into(),Tab::Messages=>"messages".into(),Tab::Clipboard=>"clipboard".into(),
             Tab::Page(i)=>{
-                #[cfg(feature="sdk-js")]
-                if let Some((id,_))=i.checked_sub(crate::app::PAGE_NAMES.len()).and_then(|n|self.status_pages.get(n)){return format!("plugin:{id}");}
                 format!("page:{i}")
             }}
     }
@@ -75,11 +73,6 @@ impl App {
             "messages" => Some(Tab::Messages),
             "clipboard" => Some(Tab::Clipboard),
             _ => {
-                #[cfg(feature="sdk-js")]
-                if let Some(id) = key.strip_prefix("plugin:") {
-                    return self.status_pages.iter().position(|(name, _)| name == id)
-                        .map(|i| Tab::Page(crate::app::PAGE_NAMES.len() + i));
-                }
                 let page = key.strip_prefix("page:")?.parse::<usize>().ok()?;
                 (page < crate::app::PAGE_NAMES.len()).then_some(Tab::Page(page))
             }
@@ -104,8 +97,6 @@ impl App {
         };
         if all {
             order.iter().copied().for_each(&mut add_page);
-            #[cfg(feature="sdk-js")]
-            self.navigation_pages().filter(|&page| page >= order.len()).for_each(add_page);
         } else {
             self.navigation_pages().for_each(add_page);
         }
@@ -190,8 +181,14 @@ impl App {
                 .filter(|(i,dx)|*dx<=layout.widths[*i]/2.0+2.0).min_by(|a,b|a.1.total_cmp(&b.1))?.0;
             match slot{bar::CLOCK|bar::FOCUS=>plain(Tab::Page(1)),bar::MUSIC=>plain(Tab::Page(0)),bar::WEATHER=>plain(Tab::Page(8)),
                 bar::PAYROLL=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),bar::PET if self.settings.dabai.home_enabled=>plain(Tab::Home),bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
-                _=>{let n=layout.quota_slots().position(|s|s==slot)?;let ids=self.quota_bar_indices();
-                    if n==ids.len()&&self.jimeng_on_bar(){Some(quota("@jimeng".into()))}else{ids.get(n).and_then(|&i|account(i))}}}
+                _ => {
+                    let position = layout.quota_slots().position(|item| item == slot)?;
+                    match *self.quota_bar_sources().get(position)? {
+                        crate::quota::QuotaSource::Jimeng => Some(quota("@jimeng".into())),
+                        crate::quota::QuotaSource::Account(index) => account(index),
+                    }
+                }
+            }
         };
         target.filter(|(tab,_)|match tab{Tab::Agent=>self.settings.dabai.agent,Tab::Page(i)=>self.module_on(*i),_=>true})
     }
@@ -267,6 +264,9 @@ impl App {
         // The plug-in event has its own HUD; the ambient bolt can yield to a greeting or rest.
         if self.resident_power.0.is_some_and(|level| level < 100) && self.resident_power.1
             && self.pet.state == Awake {return 29;}
+        if matches!(self.pet.state, Awake | Curious | Happy | Satisfied) {
+            if let Some(event) = self.pet.expressions.current() { return event.face(); }
+        }
         match self.pet.state {Awake=>0,Curious=>3,Waking=>1,Happy=>2,Satisfied=>20,Music=>13,Worried=>8,Focused=>12,Dozing|Sleeping=>14}
     }
     pub(crate) fn react_face(&mut self,face:usize){self.dabai.reaction=Some((face,self.t+4.0));}

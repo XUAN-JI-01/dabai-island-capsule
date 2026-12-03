@@ -7,6 +7,8 @@
 /// 兼容图形后端（低功耗显卡优先）：指定 Direct3D 12 或 Vulkan。
 fn compatible(mut options:eframe::NativeOptions,backends:eframe::wgpu::Backends)->eframe::NativeOptions {
     options.renderer=eframe::Renderer::Wgpu;
+    // The island needs only the back buffer and the frame currently displayed.
+    options.wgpu_options.desired_maximum_frame_latency=Some(1);
     #[cfg(all(windows, feature = "sdk-material"))]
     if backends!=eframe::wgpu::Backends::DX12 {options.wgpu_options.direct_composition=false;}
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup)=&mut options.wgpu_options.wgpu_setup {
@@ -17,12 +19,13 @@ fn compatible(mut options:eframe::NativeOptions,backends:eframe::wgpu::Backends)
         #[cfg(windows)]
         if backends==eframe::wgpu::Backends::DX12 {
             let prefer_high=setup.power_preference==eframe::wgpu::PowerPreference::HighPerformance;
-            if let Some(monitor) = island_monitor() {
+            let selected = island_monitor();
+            if let Some(monitor) = selected {
                 setup.native_adapter_candidates = Some(std::sync::Arc::new(move |instance, surface| {
                     display_adapter_candidates(instance, monitor, surface)
                 }));
             }
-            setup.native_adapter_selector=Some(std::sync::Arc::new(move|adapters,surface|select_display_adapter(adapters,surface,prefer_high)));
+            setup.native_adapter_selector=Some(std::sync::Arc::new(move|adapters,surface|select_display_adapter(adapters,surface,prefer_high,selected)));
         }
         // 默认的 Performance 让 DX12 分配器按 256MB 显存块 + 64MB 上传块预留。核显没有独立显存，
         // 这些都算进大白的岛进程内存（实测 60MB → 530MB）。大白的岛的纹理只有几 MB，按小块分配即可。
@@ -43,32 +46,32 @@ struct AdapterFit {
 }
 
 /// 先选驱动岛所在屏幕的显卡，其次选驱动任意屏幕的显卡，最后按功耗偏好。条件相同时保持系统枚举顺序。
+impl AdapterFit {
+    fn priority(&self,prefer_high:bool) -> (bool,bool,bool) {
+        (self.owns_island_display,self.drives_display,if prefer_high {self.discrete}else{self.integrated})
+    }
+}
+#[cfg(test)]
 fn pick_adapter(fits:&[AdapterFit],prefer_high:bool)->Option<usize> {
-    let power=|fit:&AdapterFit|if prefer_high {fit.discrete} else {fit.integrated};
-    (0..fits.len()).max_by_key(|&index|{
-        let fit=&fits[index];
-        (fit.owns_island_display,fit.drives_display,power(fit),std::cmp::Reverse(index))
-    })
+    fits.iter().enumerate().rev().max_by_key(|(_,fit)|fit.priority(prefer_high)).map(|(index,_)|index)
 }
 
 #[cfg(windows)]
-fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&eframe::wgpu::Surface<'_>>,prefer_high:bool)->Result<eframe::wgpu::Adapter,String> {
-    let usable:Vec<&eframe::wgpu::Adapter>=adapters.iter()
-        .filter(|adapter|surface.is_none_or(|surface|adapter.is_surface_supported(surface)))
-        .collect();
-    let island=island_monitor();
-    let fits:Vec<AdapterFit>=usable.iter().map(|adapter|{
-        let kind=adapter.get_info().device_type;
-        let monitors=adapter_monitors(adapter);
-        AdapterFit{
-            owns_island_display:island.is_some_and(|island|monitors.contains(&island)),
-            drives_display:!monitors.is_empty(),
-            integrated:kind==eframe::wgpu::DeviceType::IntegratedGpu,
-            discrete:kind==eframe::wgpu::DeviceType::DiscreteGpu,
-        }
-    }).collect();
-    let index=pick_adapter(&fits,prefer_high).ok_or_else(||"没有能显示到大白的岛窗口的 DX12 显卡".to_string())?;
-    Ok(usable[index].clone())
+fn select_display_adapter(adapters:&[eframe::wgpu::Adapter],surface:Option<&eframe::wgpu::Surface<'_>>,prefer_high:bool,island:Option<isize>)->Result<eframe::wgpu::Adapter,String> {
+    use eframe::wgpu::DeviceType;
+    adapters.iter().rev()
+        .filter(|a|surface.is_none_or(|s|a.is_surface_supported(s)))
+        .max_by_key(|adapter|{
+            let outputs=adapter_monitors(adapter);
+            let kind=adapter.get_info().device_type;
+            AdapterFit {
+                owns_island_display:island.is_some_and(|monitor|outputs.contains(&monitor)),
+                drives_display:!outputs.is_empty(),
+                integrated:kind==DeviceType::IntegratedGpu,
+                discrete:kind==DeviceType::DiscreteGpu,
+            }.priority(prefer_high)
+        })
+        .cloned().ok_or_else(||"没有可用于当前窗口的 Direct3D 12 显卡".to_owned())
 }
 
 #[cfg(windows)]
@@ -89,11 +92,14 @@ fn display_adapter_candidates(
 /// 设置里选定的岛体屏幕（未选时为主屏）的 HMONITOR。
 #[cfg(windows)]
 pub(crate) fn island_monitor()->Option<isize> {
-    use windows::Win32::{Foundation::POINT,Graphics::Gdi::{MonitorFromPoint,MONITOR_DEFAULTTOPRIMARY}};
     let displays=daozai::display_layout::connected();
     let display=daozai::display_layout::selected(&displays,&daozai::model::Settings::load().display_id)?;
-    let b=display.bounds;
-    let center=POINT{x:b.left+(b.right-b.left)/2,y:b.top+(b.bottom-b.top)/2};
+    monitor_containing(display.bounds)
+}
+#[cfg(windows)]
+pub(crate) fn monitor_containing(b:daozai::display_layout::Bounds)->Option<isize> {
+    use windows::Win32::{Foundation::POINT,Graphics::Gdi::{MonitorFromPoint,MONITOR_DEFAULTTOPRIMARY}};
+    let center=POINT{x:b.left.midpoint(b.right),y:b.top.midpoint(b.bottom)};
     let monitor=unsafe{MonitorFromPoint(center,MONITOR_DEFAULTTOPRIMARY)};
     (!monitor.is_invalid()).then_some(monitor.0 as isize)
 }
@@ -101,12 +107,23 @@ pub(crate) fn island_monitor()->Option<isize> {
 /// 这块 DX12 显卡当前驱动的屏幕。
 #[cfg(windows)]
 pub(crate) fn adapter_monitors(adapter:&eframe::wgpu::Adapter)->Vec<isize> {
-    let Some(raw)=(unsafe{adapter.as_hal::<eframe::wgpu::hal::api::Dx12,_,_>(|hal|hal.map(|adapter|adapter.raw_dxgi_adapter().clone()))}) else {return Vec::new()};
-    (0..).map_while(|index|unsafe{raw.EnumOutputs(index)}.ok())
-        .filter_map(|output|unsafe{output.GetDesc()}.ok())
-        .filter(|desc|desc.AttachedToDesktop.as_bool())
-        .map(|desc|desc.Monitor.0 as isize)
-        .collect()
+    // Borrow the COM adapter for the enumeration. No cloned interface needs to
+    // outlive the wgpu adapter or be retained for a disconnected display.
+    unsafe {
+        adapter.as_hal::<eframe::wgpu::hal::api::Dx12, _, _>(|hal| {
+            let mut displays = Vec::new();
+            if let Some(dx) = hal {
+                let raw = dx.raw_dxgi_adapter();
+                for index in 0.. {
+                    let Ok(output) = raw.EnumOutputs(index) else { break };
+                    if let Ok(desc) = output.GetDesc() {
+                        if desc.AttachedToDesktop.as_bool() { displays.push(desc.Monitor.0 as isize); }
+                    }
+                }
+            }
+            displays
+        })
+    }
 }
 
 /// 排障用：`DAOZAI_GPU=high` 在双显卡电脑上改用独立显卡，其余情况沿用低功耗显卡。
@@ -117,9 +134,10 @@ fn power_preference(value:Option<&str>)->eframe::wgpu::PowerPreference {
 /// DX12 eagerly allocates this many shader-visible descriptors. Even with
 /// Settings, plugin artwork and liquid glass open, the UI uses well under 4096.
 const MAX_BINDINGS:u32=4096;
-fn small_memory_blocks(descriptor:eframe::wgpu::DeviceDescriptor<'static>)->eframe::wgpu::DeviceDescriptor<'static>{
-    let required_limits=eframe::wgpu::Limits{max_non_sampler_bindings:MAX_BINDINGS,..descriptor.required_limits.clone()};
-    eframe::wgpu::DeviceDescriptor{memory_hints:eframe::wgpu::MemoryHints::MemoryUsage,required_limits,..descriptor}
+fn small_memory_blocks(mut descriptor:eframe::wgpu::DeviceDescriptor<'static>)->eframe::wgpu::DeviceDescriptor<'static>{
+    descriptor.required_limits.max_non_sampler_bindings=MAX_BINDINGS;
+    descriptor.memory_hints=eframe::wgpu::MemoryHints::MemoryUsage;
+    descriptor
 }
 
 /// 兼容渲染优先用 Direct3D 12（Windows 原生、睡眠唤醒与换屏处理最稳）；
@@ -130,52 +148,52 @@ fn launch_compatible(options:eframe::NativeOptions,launch:&mut impl FnMut(eframe
 
 /// `prefer_vulkan`：Direct3D 12 在这台电脑上内存失控过（见 `renderer::request_backend_fallback`），先用 Vulkan。
 fn launch_compatible_with(prefer_vulkan:bool,options:eframe::NativeOptions,launch:&mut impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
-    if prefer_vulkan {
-        match launch(compatible(options.clone(),eframe::wgpu::Backends::VULKAN)) {
-            Err(eframe::Error::Wgpu(_))=>{}
-            result=>return result,
+    use eframe::wgpu::Backends;
+    let (first,second)=if prefer_vulkan { (Backends::VULKAN,Backends::DX12) }else{ (Backends::DX12,Backends::VULKAN) };
+    let mut attempt=|backend|{
+        let result=launch(compatible(options.clone(),backend));
+        #[cfg(all(windows,feature="sdk-material"))]
+        if backend==Backends::DX12 && options.wgpu_options.direct_composition
+            && matches!(result,Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(_)))) {
+            let mut ordinary=options.clone();
+            ordinary.wgpu_options.direct_composition=false;
+            return launch(compatible(ordinary,backend));
         }
-    }
-    let first=launch(compatible(options.clone(),eframe::wgpu::Backends::DX12));
-    #[cfg(all(windows, feature = "sdk-material"))]
-    let first=match first {
-        Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(_))) if options.wgpu_options.direct_composition=>{
-            let mut fallback=options.clone();
-            fallback.wgpu_options.direct_composition=false;
-            launch(compatible(fallback,eframe::wgpu::Backends::DX12))
-        }
-        result=>result,
+        result
     };
-    match first {
-        Err(eframe::Error::Wgpu(_)) if !prefer_vulkan=>launch(compatible(options,eframe::wgpu::Backends::VULKAN)),
-        result=>result,
+    match attempt(first) {
+        Err(eframe::Error::Wgpu(_))=>attempt(second),
+        other=>other,
     }
 }
 
-pub fn run(options:eframe::NativeOptions,launch:impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
-    // 上次崩在显卡 OpenGL 驱动里时，崩溃处理留下的标记会在这里转成设置。
-    let _=daozai::renderer::apply_pending_fallback();
-    let renderer=std::env::var("DAOZAI_RENDERER").unwrap_or_default();
-    run_with_renderer(&renderer,options,launch)
+pub fn run(options: eframe::NativeOptions, launch: impl FnMut(eframe::NativeOptions) -> eframe::Result<()>) -> eframe::Result<()> {
+    daozai::renderer::apply_pending_fallback();
+    let requested = std::env::var("DAOZAI_RENDERER");
+    run_with_renderer(requested.as_deref().unwrap_or(""), options, launch)
 }
 
-/// 排障时 `wgpu` 走正常的兼容后端顺序，`vulkan` 只尝试 Vulkan。
 fn run_with_renderer(renderer:&str,options:eframe::NativeOptions,mut launch:impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
-    let renderer=renderer.trim();
-    if renderer.eq_ignore_ascii_case("vulkan") {
-        if matches!(&options.wgpu_options.wgpu_setup,eframe::egui_wgpu::WgpuSetup::Existing(setup)
-            if setup.adapter.get_info().backend!=eframe::wgpu::Backend::Vulkan)
-        {
-            return Err(eframe::Error::AppCreation("强制 Vulkan 渲染要求使用 Vulkan 设备".into()));
+    use daozai::renderer;
+    use eframe::egui_wgpu::WgpuSetup;
+    let requested = renderer.trim();
+    if requested.eq_ignore_ascii_case("vulkan") {
+        if let WgpuSetup::Existing(existing) = &options.wgpu_options.wgpu_setup {
+            if existing.adapter.get_info().backend != eframe::wgpu::Backend::Vulkan {
+                renderer::set_compat_active(false);
+                return Err(eframe::Error::AppCreation("强制 Vulkan 渲染要求使用 Vulkan 设备".into()));
+            }
         }
-        daozai::renderer::set_compat_active(true);
-        return launch(compatible(options,eframe::wgpu::Backends::VULKAN)).map_err(|error|{
-            daozai::renderer::set_compat_active(false);
-            eframe::Error::AppCreation(format!("强制 Vulkan 渲染启动失败：{error}").into())
-        });
+        renderer::set_compat_active(true);
+        return match launch(compatible(options, eframe::wgpu::Backends::VULKAN)) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                renderer::set_compat_active(false);
+                Err(eframe::Error::AppCreation(format!("强制 Vulkan 渲染启动失败：{error}").into()))
+            }
+        };
     }
-    let forced=renderer.eq_ignore_ascii_case("wgpu");
-    let compat_first = forced || daozai::renderer::compat_requested();
+    let compat_first = requested.eq_ignore_ascii_case("wgpu") || renderer::compat_requested();
     #[cfg(all(windows, feature = "sdk-material"))]
     let options={
         let mut options=options;
@@ -203,31 +221,29 @@ fn opengl(mut options:eframe::NativeOptions)->eframe::NativeOptions {
     options
 }
 
-fn run_with(compat_first:bool,options:eframe::NativeOptions,mut launch:impl FnMut(eframe::NativeOptions)->eframe::Result<()>)->eframe::Result<()> {
-    if compat_first {
-        // 兼容渲染是被要求的（设置、崩溃标记或环境变量），但这台电脑可能根本没有 DX12 / Vulkan 设备
-        // （远程桌面、虚拟机、只有基本显示适配器、老显卡）。这时退回 OpenGL，不让用户每次都打不开。
-        daozai::renderer::set_compat_active(true);
-        let error=match launch_compatible(options.clone(),&mut launch) {
-            Err(error @ eframe::Error::Wgpu(_))=>error,
-            result=>return result,
-        };
-        daozai::renderer::set_compat_active(false);
-        return launch(opengl(options)).map_err(|fallback|eframe::Error::AppCreation(format!(
-            "兼容图形后端无法启动：{error}\nOpenGL 也无法启动：{fallback}\n请安装电脑厂商提供的显卡驱动后重试。"
-        ).into()));
-    }
-    let options=opengl(options);
-    let fallback_options=options.clone();
-    let error=match launch(options) {
-        Ok(())=>return Ok(()),
-        Err(error @ (eframe::Error::OpenGL(_)|eframe::Error::Glutin(_)|eframe::Error::NoGlutinConfigs(..)))=>error,
-        Err(error)=>return Err(error),
+fn run_with<F>(compat_first:bool, options:eframe::NativeOptions, mut launch:F) -> eframe::Result<()>
+where F: FnMut(eframe::NativeOptions) -> eframe::Result<()> {
+    let try_backend = |compat, settings, launch: &mut F| {
+        daozai::renderer::set_compat_active(compat);
+        if compat { launch_compatible(settings, launch) } else { launch(opengl(settings)) }
     };
-    daozai::renderer::set_compat_active(true);
-    launch_compatible(fallback_options,&mut launch).map_err(|fallback|eframe::Error::AppCreation(format!(
-        "OpenGL 初始化失败：{error}\n兼容图形后端也无法启动：{fallback}\n请安装电脑厂商提供的显卡驱动后重试。"
-    ).into()))
+    // An OpenGL fallback always uses a normal window, even if the initial configuration
+    // requested DirectComposition. A device creation error permits one backend change.
+    let options = if compat_first { options } else { opengl(options) };
+    let first = match try_backend(compat_first, options.clone(), &mut launch) {
+        Err(error) => error,
+        Ok(()) => return Ok(()),
+    };
+    let can_retry = match &first {
+        eframe::Error::Wgpu(_) => compat_first,
+        eframe::Error::OpenGL(_) | eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) => !compat_first,
+        _ => false,
+    };
+    if !can_retry { return Err(first); }
+    try_backend(!compat_first, options, &mut launch).map_err(|last| {
+        let (compat_error,gl_error)=if compat_first { (first,last) } else { (last,first) };
+        eframe::Error::AppCreation(format!("兼容图形后端启动失败　{compat_error}\nOpenGL 启动失败　{gl_error}\n请安装电脑厂商提供的显卡驱动后重试。").into())
+    })
 }
 
 #[cfg(test)]

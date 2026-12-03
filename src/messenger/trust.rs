@@ -1,184 +1,275 @@
+//! Offline Authenticode verification and explicit activation of an installed client.
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
-    mem::size_of,
-    os::windows::{
-        ffi::OsStrExt,
-        fs::OpenOptionsExt,
-        io::AsRawHandle,
-    },
+    mem::{size_of, size_of_val},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     process::{Command, Stdio},
 };
 use windows::{
-    core::{Owned, PCWSTR, PWSTR},
+    core::{Interface, Owned, BSTR, PCWSTR, VARIANT},
     Win32::{
         Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE},
         Security::{
             Cryptography::{szOID_COMMON_NAME, CertGetNameStringW, CERT_NAME_ATTR_TYPE},
-            WinTrust::{
-                WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
-                WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-                WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
-                WTD_CHOICE_FILE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-            },
-            DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation,
-            TokenPrimary, TOKEN_ACCESS_MASK, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-            TOKEN_ELEVATION, TOKEN_QUERY,
+            EqualSid, GetTokenInformation, TokenElevation, TokenUser,
+            WinTrust::*,
+            TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::FILE_SHARE_READ,
-        System::Threading::{
-            CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-            CREATE_PROCESS_LOGON_FLAGS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+        System::{
+            Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
+                CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+            },
+            Threading::{
+                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+        UI::{
+            Shell::{
+                IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
+                SID_STopLevelBrowser, ShellWindows, SVGIO_BACKGROUND, SWC_DESKTOP,
+                SWFO_NEEDDISPATCH,
+            },
+            WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
         },
     },
 };
 
 fn wide(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(Some(0)).collect()
+    value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn expected_publisher(filename: &str, signer: &str) -> bool {
-    if filename.eq_ignore_ascii_case("Feishu.exe") {
-        signer.eq_ignore_ascii_case("Beijing Feishu Technology Co.,Ltd.")
-            || signer.eq_ignore_ascii_case("Beijing Feishu Technology Co., Ltd.")
-    } else {
-        filename.eq_ignore_ascii_case("Lark.exe")
-            && signer.eq_ignore_ascii_case("Lark Technologies Pte. Ltd.")
+fn expected_publisher(file: &str, publisher: &str) -> bool {
+    [
+        ("Feishu.exe", "Beijing Feishu Technology Co.,Ltd."),
+        ("Feishu.exe", "Beijing Feishu Technology Co., Ltd."),
+        ("Lark.exe", "Lark Technologies Pte. Ltd."),
+    ]
+    .iter()
+    .any(|(app, company)| app.eq_ignore_ascii_case(file) && company.eq_ignore_ascii_case(publisher))
+}
+
+struct Verification<'a> {
+    request: &'a mut WINTRUST_DATA,
+}
+impl Verification<'_> {
+    fn run(&mut self, step: WINTRUST_DATA_STATE_ACTION) -> bool {
+        unsafe {
+            self.request.dwStateAction = step;
+            let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            WinVerifyTrust(
+                HWND(INVALID_HANDLE_VALUE.0),
+                &mut policy,
+                std::ptr::from_mut(self.request).cast(),
+            ) == 0
+        }
+    }
+    fn publisher(&self) -> Option<String> {
+        unsafe {
+            let state = self.request.hWVTStateData;
+            if state.is_invalid() {
+                return None;
+            }
+            let provider = WTHelperProvDataFromStateData(state).as_mut()?;
+            let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0).as_mut()?;
+            let certificate = WTHelperGetProvCertFromChain(signer, 0).as_ref()?.pCert;
+            certificate.as_ref()?;
+            let name = |buffer: Option<&mut [u16]>| {
+                CertGetNameStringW(
+                    certificate,
+                    CERT_NAME_ATTR_TYPE,
+                    0,
+                    Some(szOID_COMMON_NAME.as_ptr().cast()),
+                    buffer,
+                ) as usize
+            };
+            let length = name(None);
+            if !(2..=1024).contains(&length) {
+                return None;
+            }
+            let mut buffer = vec![0; length];
+            if name(Some(&mut buffer)) != length || buffer.pop() != Some(0) {
+                return None;
+            }
+            String::from_utf16(&buffer).ok()
+        }
+    }
+}
+impl Drop for Verification<'_> {
+    fn drop(&mut self) {
+        self.run(WTD_STATEACTION_CLOSE);
     }
 }
 
-unsafe fn signer_matches(state: HANDLE, expected: impl FnOnce(&str) -> bool) -> bool {
-    let provider = WTHelperProvDataFromStateData(state);
-    if provider.is_null() {
-        return false;
-    }
-    let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
-    if signer.is_null() {
-        return false;
-    }
-    let Some(cert) = WTHelperGetProvCertFromChain(signer, 0).as_ref() else {
-        return false;
+unsafe fn trusted_file(path: PCWSTR, file: HANDLE, accept: impl FnOnce(&str) -> bool) -> bool {
+    let mut source = WINTRUST_FILE_INFO::default();
+    source.cbStruct = size_of_val(&source) as u32;
+    source.hFile = file;
+    source.pcwszFilePath = path;
+    let mut policy = WINTRUST_DATA::default();
+    policy.cbStruct = size_of_val(&policy) as u32;
+    policy.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    policy.dwUIChoice = WTD_UI_NONE;
+    policy.dwUnionChoice = WTD_CHOICE_FILE;
+    policy.Anonymous.pFile = &mut source;
+    let mut verification = Verification {
+        request: &mut policy,
     };
-    if cert.pCert.is_null() {
-        return false;
+    verification.run(WTD_STATEACTION_VERIFY)
+        && verification.publisher().is_some_and(|name| accept(&name))
+}
+
+pub(crate) fn lock_signed_executable(
+    path: &Path,
+    accept: impl FnOnce(&str) -> bool,
+) -> Option<File> {
+    if !path.is_absolute() {
+        return None;
     }
-    let mut name = [0u16; 128];
-    let count = CertGetNameStringW(
-        cert.pCert,
-        CERT_NAME_ATTR_TYPE,
-        0,
-        Some(szOID_COMMON_NAME.as_ptr().cast()),
-        Some(&mut name),
-    ) as usize;
-    count > 1 && count <= name.len()
-        && String::from_utf16(&name[..count - 1]).is_ok_and(|name| expected(&name))
-}
-
-unsafe fn trusted_file(path: PCWSTR, file: HANDLE, expected: impl FnOnce(&str) -> bool) -> bool {
-    let mut info = WINTRUST_FILE_INFO {
-        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: path,
-        hFile: file,
-        ..Default::default()
+    // A reader can coexist; replacement or a new writer cannot race activation.
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .ok()?;
+    let name = wide(path.as_os_str());
+    let verified = unsafe {
+        trusted_file(
+            PCWSTR::from_raw(name.as_ptr()),
+            HANDLE(file.as_raw_handle()),
+            accept,
+        )
     };
-    let mut trust = WINTRUST_DATA {
-        cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-        ..Default::default()
-    };
-    let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let no_window = HWND(INVALID_HANDLE_VALUE.0);
-    let trusted = WinVerifyTrust(no_window, &mut policy, (&mut trust as *mut WINTRUST_DATA).cast()) == 0
-        && signer_matches(trust.hWVTStateData, expected);
-    trust.dwStateAction = WTD_STATEACTION_CLOSE;
-    let _ = WinVerifyTrust(no_window, &mut policy, (&mut trust as *mut WINTRUST_DATA).cast());
-    trusted
+    verified.then_some(file)
 }
 
-pub(crate) fn lock_signed_executable(path: &Path, expected: impl FnOnce(&str) -> bool) -> Option<File> {
-    let wide_path = wide(path.as_os_str());
-    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path).ok()?;
-    // 启动结束前持有这个句柄，签名通过的文件不能被替换。
-    unsafe { trusted_file(PCWSTR(wide_path.as_ptr()), HANDLE(file.as_raw_handle()), expected) }.then_some(file)
+fn query_token(process: HANDLE) -> Option<Owned<HANDLE>> {
+    unsafe {
+        let mut result = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut result).ok()?;
+        Some(Owned::new(result))
+    }
+}
+fn is_elevated(token: HANDLE) -> Option<bool> {
+    unsafe {
+        let mut flag = TOKEN_ELEVATION::default();
+        let mut bytes = 0;
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(std::ptr::from_mut(&mut flag).cast()),
+            size_of_val(&flag) as u32,
+            &mut bytes,
+        )
+        .ok()?;
+        (bytes as usize == size_of::<TOKEN_ELEVATION>()).then_some(flag.TokenIsElevated != 0)
+    }
+}
+fn identity(token: HANDLE) -> Option<Vec<usize>> {
+    unsafe {
+        let mut bytes = 0;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut bytes);
+        if bytes < (size_of::<TOKEN_USER>() as u32) || bytes > 65536 {
+            return None;
+        }
+        let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(storage.as_mut_ptr().cast()),
+            bytes,
+            &mut bytes,
+        )
+        .ok()?;
+        Some(storage)
+    }
+}
+fn ordinary_client_and_shell(client: u32) -> bool {
+    unsafe {
+        let mut shell = 0;
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
+        let account = |pid| {
+            if pid == 0 {
+                return None;
+            }
+            let process =
+                Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+            let token = query_token(*process)?;
+            if is_elevated(*token)? {
+                return None;
+            }
+            identity(*token)
+        };
+        match (account(client), account(shell)) {
+            (Some(a), Some(b)) => EqualSid(
+                (*a.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+                (*b.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            )
+            .is_ok(),
+            _ => false,
+        }
+    }
 }
 
-unsafe fn process_token(process: HANDLE, rights: TOKEN_ACCESS_MASK) -> windows::core::Result<Owned<HANDLE>> {
-    let mut token = HANDLE::default();
-    OpenProcessToken(process, rights, &mut token)?;
-    Ok(Owned::new(token))
-}
-
-unsafe fn elevated(token: HANDLE) -> windows::core::Result<bool> {
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut size = 0;
-    GetTokenInformation(token, TokenElevation, Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-        size_of::<TOKEN_ELEVATION>() as u32, &mut size)?;
-    Ok(elevation.TokenIsElevated != 0)
+fn shell_open(path: &Path) -> windows::core::Result<()> {
+    unsafe {
+        // Explorer owns this automation object. It launches as its normal desktop user.
+        struct Apartment(bool);
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() }
+                }
+            }
+        }
+        let _apartment = Apartment(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+        let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let empty = VARIANT::default();
+        let item = shell.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)?;
+        let browser: IShellBrowser = item
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)?;
+        let background: IDispatch = browser
+            .QueryActiveShellView()?
+            .GetItemObject(SVGIO_BACKGROUND)?;
+        let dispatch: IShellDispatch2 = background
+            .cast::<IShellFolderViewDual>()?
+            .Application()?
+            .cast()?;
+        let name: Vec<_> = path.as_os_str().encode_wide().collect();
+        dispatch.ShellExecute(&BSTR::from_wide(&name)?, &empty, &empty, &empty, &empty)
+    }
 }
 
 pub(super) fn launch_feishu(path: &Path, pid: u32) -> Result<(), &'static str> {
-    let path = std::fs::canonicalize(path).map_err(|_| "无法确认客户端程序的实际路径")?;
-    let dirname = path.parent().ok_or("无法确认客户端安装目录")?;
-    let filename = path.file_name().and_then(OsStr::to_str).ok_or("无法确认客户端程序名")?;
-    let wide_path = wide(path.as_os_str());
-    // 在创建子进程前持有文件，避免文件在签名检查和启动之间被替换。
-    let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
-        .open(&path).map_err(|_| "无法读取客户端程序进行签名验证")?;
-    unsafe {
-        if !trusted_file(PCWSTR(wide_path.as_ptr()), HANDLE(file.as_raw_handle()), |signer| expected_publisher(filename, signer)) {
-            return Err("客户端签名或签名发布者无法验证");
+    let file = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or("无法确认客户端程序名")?;
+    let _locked = lock_signed_executable(path, |name| expected_publisher(file, name))
+        .ok_or("客户端签名或签名发布者无法验证")?;
+    let current = query_token(unsafe { GetCurrentProcess() })
+        .and_then(|token| is_elevated(*token))
+        .ok_or("无法确认运行权限")?;
+    if current {
+        if !ordinary_client_and_shell(pid) {
+            return Err("请从客户端自己的系统托盘打开");
         }
-        let current = process_token(GetCurrentProcess(), TOKEN_QUERY).map_err(|_| "无法确认大白的岛运行权限")?;
-        if !elevated(*current).map_err(|_| "无法确认大白的岛运行权限")? {
-            return Command::new(&path).current_dir(dirname)
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                .spawn().map(|_| ()).map_err(|_| "启动客户端程序失败");
-        }
-        // 使用已匹配的客户端令牌，管理员运行的大白的岛也不以自身权限启动飞书。
-        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-            .map_err(|_| "无法获取客户端运行权限")?);
-        let token = process_token(*process, TOKEN_QUERY | TOKEN_DUPLICATE)
-            .map_err(|_| "无法获取客户端运行权限")?;
-        if elevated(*token).map_err(|_| "无法确认客户端运行权限")? {
-            return Err("客户端以管理员身份运行，请从托盘手动打开");
-        }
-        let mut primary = HANDLE::default();
-        DuplicateTokenEx(*token, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, None,
-            SecurityImpersonation, TokenPrimary, &mut primary).map_err(|_| "无法获取客户端普通权限令牌")?;
-        let primary = Owned::new(primary);
-        let wide_dir = wide(dirname.as_os_str());
-        let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
-        let mut child = PROCESS_INFORMATION::default();
-        CreateProcessWithTokenW(*primary, CREATE_PROCESS_LOGON_FLAGS(0), PCWSTR(wide_path.as_ptr()),
-            PWSTR::null(), PROCESS_CREATION_FLAGS(0), None, PCWSTR(wide_dir.as_ptr()), &startup, &mut child)
-            .map_err(|_| "无法以普通权限打开客户端，请从托盘手动打开")?;
-        let _process = Owned::new(child.hProcess);
-        let _thread = Owned::new(child.hThread);
-        Ok(())
+        return shell_open(path).map_err(|_| "无法通过资源管理器打开客户端，请从托盘打开");
     }
+    let folder = path.parent().ok_or("无法确认客户端安装目录")?;
+    Command::new(path)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "启动客户端程序失败")
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn feishu_launch_requires_the_exact_signing_publisher() {
-        assert!(expected_publisher("Feishu.exe", "Beijing Feishu Technology Co.,Ltd."));
-        assert!(expected_publisher("Lark.exe", "LARK TECHNOLOGIES PTE. LTD."));
-        assert!(!expected_publisher("Feishu.exe", "Beijing Feishu Technology Co.,Ltd. Test"));
-        assert!(!expected_publisher("Feishu.exe", "Lark Technologies Pte. Ltd."));
-        assert!(!expected_publisher("other.exe", "Beijing Feishu Technology Co.,Ltd."));
-
-        let file = std::env::current_exe().unwrap();
-        let wide_file = wide(file.as_os_str());
-        let handle = OpenOptions::new().read(true).open(&file).unwrap();
-        assert!(!unsafe { trusted_file(PCWSTR(wide_file.as_ptr()), HANDLE(handle.as_raw_handle()), |signer| expected_publisher("Feishu.exe", signer)) });
-    }
-}
+mod tests;

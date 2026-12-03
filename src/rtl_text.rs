@@ -1,272 +1,189 @@
-//! 维吾尔语等阿拉伯字母文字的显示转换（#200）。
-//!
-//! 界面的文字排版（egui）不做字形连写，也不处理从右往左的方向：维语会显示成一个个孤立字母、顺序还是反的。
-//! 这里在交给 egui 之前做两步，只影响显示，不改歌词原文：
-//! 1. 连写：按前后字母把每个字母换成 Unicode「阿拉伯字母表现形式」里的词首 / 词中 / 词尾 / 独立形式，
-//!    「ل + ا」合成一个字形。系统自带的 Segoe UI（界面首选字体）含全部维语字母的这些形式。
-//! 2. 方向：按简化的双向文字规则排出显示顺序——阿拉伯字母从右往左，夹在其中的数字、英文、中文保持从左往右，
-//!    括号在从右往左的段落里镜像。
-//! 不含阿拉伯字母的文字原样返回，中文、英文、韩文、藏文都不受影响。
+//! Visual-order text for the capsule's single-line egui painter.
 use std::borrow::Cow;
+mod unicode;
 
-/// 字母的连写形式：(独立, 词尾, 词首, 词中)。词首 / 词中为 0 表示只向右连（如 ا د ر و），不与后一个字母相连。
-fn forms(c: char) -> Option<[u32; 4]> {
-    Some(match c as u32 {
-        0x0621 => [0xFE80, 0, 0, 0],
-        0x0622 => [0xFE81, 0xFE82, 0, 0],
-        0x0623 => [0xFE83, 0xFE84, 0, 0],
-        0x0624 => [0xFE85, 0xFE86, 0, 0],
-        0x0625 => [0xFE87, 0xFE88, 0, 0],
-        0x0626 => [0xFE89, 0xFE8A, 0xFE8B, 0xFE8C],
-        0x0627 => [0xFE8D, 0xFE8E, 0, 0],
-        0x0628 => [0xFE8F, 0xFE90, 0xFE91, 0xFE92],
-        0x0629 => [0xFE93, 0xFE94, 0, 0],
-        0x062A => [0xFE95, 0xFE96, 0xFE97, 0xFE98],
-        0x062B => [0xFE99, 0xFE9A, 0xFE9B, 0xFE9C],
-        0x062C => [0xFE9D, 0xFE9E, 0xFE9F, 0xFEA0],
-        0x062D => [0xFEA1, 0xFEA2, 0xFEA3, 0xFEA4],
-        0x062E => [0xFEA5, 0xFEA6, 0xFEA7, 0xFEA8],
-        0x062F => [0xFEA9, 0xFEAA, 0, 0],
-        0x0630 => [0xFEAB, 0xFEAC, 0, 0],
-        0x0631 => [0xFEAD, 0xFEAE, 0, 0],
-        0x0632 => [0xFEAF, 0xFEB0, 0, 0],
-        0x0633 => [0xFEB1, 0xFEB2, 0xFEB3, 0xFEB4],
-        0x0634 => [0xFEB5, 0xFEB6, 0xFEB7, 0xFEB8],
-        0x0635 => [0xFEB9, 0xFEBA, 0xFEBB, 0xFEBC],
-        0x0636 => [0xFEBD, 0xFEBE, 0xFEBF, 0xFEC0],
-        0x0637 => [0xFEC1, 0xFEC2, 0xFEC3, 0xFEC4],
-        0x0638 => [0xFEC5, 0xFEC6, 0xFEC7, 0xFEC8],
-        0x0639 => [0xFEC9, 0xFECA, 0xFECB, 0xFECC],
-        0x063A => [0xFECD, 0xFECE, 0xFECF, 0xFED0],
-        0x0641 => [0xFED1, 0xFED2, 0xFED3, 0xFED4],
-        0x0642 => [0xFED5, 0xFED6, 0xFED7, 0xFED8],
-        0x0643 => [0xFED9, 0xFEDA, 0xFEDB, 0xFEDC],
-        0x0644 => [0xFEDD, 0xFEDE, 0xFEDF, 0xFEE0],
-        0x0645 => [0xFEE1, 0xFEE2, 0xFEE3, 0xFEE4],
-        0x0646 => [0xFEE5, 0xFEE6, 0xFEE7, 0xFEE8],
-        0x0647 => [0xFEE9, 0xFEEA, 0xFEEB, 0xFEEC],
-        0x0648 => [0xFEED, 0xFEEE, 0, 0],
-        // ى：维语里前后都连，用维语 / 哈萨克语专用的词首、词中形式。
-        0x0649 => [0xFEEF, 0xFEF0, 0xFBE8, 0xFBE9],
-        0x064A => [0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4],
-        0x067E => [0xFB56, 0xFB57, 0xFB58, 0xFB59], // پ
-        0x0686 => [0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D], // چ
-        0x0698 => [0xFB8A, 0xFB8B, 0, 0],           // ژ
-        0x06A9 => [0xFB8E, 0xFB8F, 0xFB90, 0xFB91], // ک
-        0x06AD => [0xFBD3, 0xFBD4, 0xFBD5, 0xFBD6], // ڭ
-        0x06AF => [0xFB92, 0xFB93, 0xFB94, 0xFB95], // گ
-        0x06BE => [0xFBAA, 0xFBAB, 0xFBAC, 0xFBAD], // ھ
-        0x06C6 => [0xFBD9, 0xFBDA, 0, 0],           // ۆ
-        0x06C7 => [0xFBD7, 0xFBD8, 0, 0],           // ۇ
-        0x06C8 => [0xFBDB, 0xFBDC, 0, 0],           // ۈ
-        0x06CB => [0xFBDE, 0xFBDF, 0, 0],           // ۋ
-        0x06CC => [0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF], // ی
-        0x06D0 => [0xFBE4, 0xFBE5, 0xFBE6, 0xFBE7], // ې
-        // ە：维语只向右连，词尾写法与 ه 的词尾形式相同。
-        0x06D5 => [0x06D5, 0xFEEA, 0, 0],
-        _ => return None,
-    })
+fn contains(table: &[(u32, u32)], ch: char) -> bool {
+    let cp = ch as u32;
+    table.get(table.partition_point(|&(_, last)| last < cp)).is_some_and(|&(first, _)| cp >= first)
 }
 
-/// 不占位置的附加符号（阿拉伯语注音符号等）：连写时跳过，排序时跟着前一个字母走。
-fn transparent(c: char) -> bool {
-    matches!(c as u32, 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED)
+fn right(ch: char) -> bool {
+    // Chinese, Japanese and Korean titles take the usual fast path.
+    let cp = ch as u32;
+    cp >= 0x590 && !(0x2e80..=0xa4cf).contains(&cp) && contains(unicode::RIGHT, ch)
 }
 
-/// 能和前后字母相连的「连接符」：阿拉伯延长线、零宽连接符。
-fn join_causing(c: char) -> bool {
-    matches!(c, '\u{0640}' | '\u{200D}')
-}
+pub fn has_rtl(text: &str) -> bool { !text.is_ascii() && text.chars().any(right) }
 
-fn joins_next(c: char) -> bool {
-    join_causing(c) || forms(c).is_some_and(|f| f[2] != 0)
-}
-
-fn joins_prev(c: char) -> bool {
-    join_causing(c) || forms(c).is_some_and(|f| f[1] != 0)
-}
-
-fn lam_alef(alef: char) -> Option<(u32, u32)> {
-    Some(match alef as u32 {
-        0x0622 => (0xFEF5, 0xFEF6),
-        0x0623 => (0xFEF7, 0xFEF8),
-        0x0625 => (0xFEF9, 0xFEFA),
-        0x0627 => (0xFEFB, 0xFEFC),
-        _ => return None,
-    })
-}
-
-/// 第一步：按前后字母选连写形式（仍是阅读顺序）。
-fn shape(text: &[char]) -> Vec<char> {
-    let neighbour = |from: usize, step: isize| -> Option<char> {
-        let mut i = from as isize + step;
-        while i >= 0 && (i as usize) < text.len() {
-            let c = text[i as usize];
-            if !transparent(c) { return Some(c); }
-            i += step;
-        }
-        None
-    };
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i];
-        let Some(f) = forms(c) else { out.push(c); i += 1; continue; };
-        let prev = neighbour(i, -1).is_some_and(joins_next);
-        // ل + ا 合成一个字形（中间允许夹注音符号）。
-        if c == '\u{0644}' {
-            let next = (i + 1..text.len()).find(|&j| !transparent(text[j]));
-            if let Some((j, (iso, fin))) = next.and_then(|j| lam_alef(text[j]).map(|forms| (j, forms))) {
-                out.push(char::from_u32(if prev { fin } else { iso }).unwrap_or(c));
-                out.extend(text[i + 1..j].iter().copied());
-                i = j + 1;
-                continue;
-            }
-        }
-        let next = f[2] != 0 && neighbour(i, 1).is_some_and(joins_prev);
-        let code = match (prev && f[1] != 0, next) {
-            (true, true) => f[3],
-            (true, false) => f[1],
-            (false, true) => f[2],
-            (false, false) => f[0],
-        };
-        out.push(char::from_u32(code).unwrap_or(c));
-        i += 1;
-    }
-    out
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Class { L, R, Number, Neutral }
-
-fn class(c: char) -> Class {
-    match c as u32 {
-        0x0030..=0x0039 | 0x0660..=0x0669 | 0x06F0..=0x06F9 => Class::Number,
-        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC => Class::R,
-        _ if c.is_alphabetic() => Class::L,
-        _ => Class::Neutral,
-    }
-}
-
-fn is_rtl_char(c: char) -> bool { class(c) == Class::R && !transparent(c) }
-
-/// 是否含有需要从右往左显示的文字（只有这样的文字才做转换）。
-pub fn has_rtl(text: &str) -> bool { text.chars().any(is_rtl_char) }
-
-/// The first strong letter sets the reading direction of a single lyric line.
 pub(crate) fn starts_rtl(text: &str) -> bool {
-    text.chars().find_map(|c| match class(c) {
-        Class::R if !transparent(c) => Some(true),
-        Class::L => Some(false),
-        _ => None,
+    text.chars().find_map(|ch| {
+        if right(ch) { Some(true) } else if ch.is_alphabetic() && !contains(unicode::MARKS, ch) { Some(false) } else { None }
     }).unwrap_or(false)
 }
 
-fn mirror(c: char) -> char {
-    match c {
-        '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{',
-        '<' => '>', '>' => '<', '«' => '»', '»' => '«', '‹' => '›', '›' => '‹',
-        _ => c,
+#[derive(Clone, Copy)]
+struct Letter<'a> { head: char, marks: &'a str }
+
+struct Letters<'a>(&'a str);
+impl<'a> Iterator for Letters<'a> {
+    type Item = Letter<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut iter = self.0.char_indices();
+        let head = iter.next()?.1;
+        let end = iter.find(|(_, ch)| !contains(unicode::MARKS, *ch)).map_or(self.0.len(), |(at, _)| at);
+        let (cluster, tail) = self.0.split_at(end);
+        self.0 = tail;
+        Some(Letter { head, marks: &cluster[head.len_utf8()..] })
     }
 }
 
-/// 第二步：一行文字的显示顺序（简化的 Unicode 双向文字规则）。
-fn reorder(text: &[char]) -> String {
-    // 附加符号和前一个字母合成一组，排序时整组移动，不会跑到别的字母上。
-    let mut clusters: Vec<Vec<char>> = Vec::new();
-    for &c in text {
-        match clusters.last_mut() {
-            Some(last) if transparent(c) => last.push(c),
-            _ => clusters.push(vec![c]),
-        }
-    }
-    let classes: Vec<Class> = clusters.iter().map(|cluster| class(cluster[0])).collect();
-    // 段落方向：第一个有方向的字决定。
-    let base: u8 = match classes.iter().find(|c| matches!(c, Class::L | Class::R)) { Some(Class::R) => 1, _ => 0 };
-    // 判断中性字符两侧方向时，数字算作从右往左（与 Unicode 规则一致）。
-    let strong = |c: Class| match c { Class::L => Some(false), Class::R | Class::Number => Some(true), Class::Neutral => None };
-    let edge = base == 1;
-    let mut levels = vec![base; clusters.len()];
-    for i in 0..clusters.len() {
-        levels[i] = match classes[i] {
-            Class::R => 1,
-            Class::L => if base == 1 { 2 } else { 0 },
-            Class::Number => {
-                let after_rtl = classes[..i].iter().rev().find_map(|c| match c { Class::L => Some(false), Class::R => Some(true), _ => None }).unwrap_or(edge);
-                if base == 1 || after_rtl { 2 } else { 0 }
+fn forms(ch: char) -> [u16; 4] {
+    // The final Uyghur AE uses the same displayed shape as final HEH.
+    if ch == '\u{6d5}' { return [0x6d5, 0xfeea, 0, 0]; }
+    let cp = ch as u32;
+    if !(0x600..0x900).contains(&cp) { return [0; 4]; }
+    unicode::FORMS.binary_search_by_key(&(cp as u16), |&(key, _)| key)
+        .ok().map_or([0; 4], |index| unicode::FORMS[index].1)
+}
+
+fn extension(ch: char) -> bool { matches!(ch, '\u{640}' | '\u{200d}') }
+
+fn ligature(first: char, second: char) -> Option<u32> {
+    if first != 'ل' { return None; }
+    match second { 'ا' => Some(0xfefb), 'آ' => Some(0xfef5), 'أ' => Some(0xfef7), 'إ' => Some(0xfef9), _ => None }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Flow { Left, Right, Number, Neutral }
+
+fn direction(ch: char) -> Flow {
+    if right(ch) { Flow::Right }
+    else if ch.is_ascii_digit() || contains(unicode::NUMBERS, ch) { Flow::Number }
+    else if ch.is_alphabetic() { Flow::Left }
+    else { Flow::Neutral }
+}
+
+struct Glyph<'a> { head: char, marks: &'a str, tail_marks: &'a str, flow: Flow, level: u8 }
+
+fn shape_line(text: &str) -> Vec<Glyph<'_>> {
+    let mut input = Letters(text).peekable();
+    let mut sequence = Vec::with_capacity(text.chars().count());
+    let mut connects = false;
+    while let Some(letter) = input.next() {
+        let mut tail_marks = "";
+        let ch = letter.head;
+        let next = input.peek().map(|letter| letter.head);
+        let variants = forms(ch);
+        let (displayed, outgoing) = match next.and_then(|n| ligature(ch, n)) {
+            Some(first_form) => {
+                tail_marks = input.next().unwrap().marks;
+                (first_form + u32::from(connects), false)
             }
-            Class::Neutral => {
-                let before = classes[..i].iter().rev().find_map(|c| strong(*c)).unwrap_or(edge);
-                let after = classes[i + 1..].iter().find_map(|c| strong(*c)).unwrap_or(edge);
-                match (before, after) {
-                    (true, true) => 1,
-                    (false, false) => if base == 1 { 2 } else { 0 },
-                    _ => base,
-                }
+            None => {
+                let incoming = connects && variants[1] != 0;
+                let outgoing = variants[2] != 0 && next.is_some_and(|n| extension(n) || forms(n)[1] != 0);
+                let form = variants[usize::from(incoming) + 2 * usize::from(outgoing)];
+                (if form == 0 { ch as u32 } else { u32::from(form) }, extension(ch) || variants[2] != 0)
             }
         };
+        connects = outgoing;
+        sequence.push(Glyph { head: char::from_u32(displayed).unwrap_or(ch), marks: letter.marks, tail_marks, flow: direction(ch), level: 0 });
     }
-    // 行尾空白回到段落方向。
-    for i in (0..clusters.len()).rev() {
-        if classes[i] != Class::Neutral || !clusters[i][0].is_whitespace() { break; }
-        levels[i] = base;
-    }
-    let mut order: Vec<usize> = (0..clusters.len()).collect();
-    let highest = levels.iter().copied().max().unwrap_or(0);
-    for level in (1..=highest).rev() {
-        let mut i = 0;
-        while i < order.len() {
-            if levels[order[i]] >= level {
-                let start = i;
-                while i < order.len() && levels[order[i]] >= level { i += 1; }
-                order[start..i].reverse();
-            } else {
-                i += 1;
-            }
-        }
-    }
-    order.into_iter().flat_map(|i| {
-        let rtl = levels[i] % 2 == 1;
-        clusters[i].iter().map(move |&c| if rtl { mirror(c) } else { c }).collect::<Vec<_>>()
-    }).collect()
+    sequence
 }
 
-/// 测试导出「修复前」对照图时关闭转换。
+fn neutral_level(base: u8, left: bool, right: bool) -> u8 {
+    if left != right { base } else if left { 1 } else { 2 * base }
+}
+
+fn mirrored(ch: char) -> char {
+    for (left, right) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'), ('«', '»'), ('‹', '›'), ('（', '）'), ('〈', '〉')] {
+        if ch == left { return right; }
+        if ch == right { return left; }
+    }
+    ch
+}
+
+fn push_line(output: &mut String, text: &str) {
+    if !has_rtl(text) { output.push_str(text); return; }
+    let base = u8::from(starts_rtl(text));
+    let mut glyphs = shape_line(text);
+    let mut pending = 0;
+    let mut previous_rtl = base != 0;
+    let mut letter_rtl = previous_rtl;
+    for index in 0..glyphs.len() {
+        let flow = glyphs[index].flow;
+        if flow == Flow::Neutral { continue; }
+        let rhs = flow != Flow::Left;
+        let resolved = neutral_level(base, previous_rtl, rhs);
+        for gap in &mut glyphs[pending..index] { gap.level = resolved; }
+        glyphs[index].level = match flow {
+            Flow::Left => 2 * base,
+            Flow::Right => 1,
+            Flow::Number if base != 0 || letter_rtl => 2,
+            _ => 0,
+        };
+        previous_rtl = rhs;
+        if flow != Flow::Number { letter_rtl = rhs; }
+        pending = index + 1;
+    }
+    let trailing = neutral_level(base, previous_rtl, base != 0);
+    for gap in &mut glyphs[pending..] { gap.level = trailing; }
+    for blank in glyphs.iter_mut().rev().take_while(|g| g.head.is_whitespace()) { blank.level = base; }
+    for depth in [2, 1] {
+        for run in glyphs.split_mut(|glyph| glyph.level < depth) { run.reverse(); }
+    }
+    for glyph in glyphs {
+        output.push(if glyph.level == 1 { mirrored(glyph.head) } else { glyph.head });
+        output.push_str(glyph.marks);
+        output.push_str(glyph.tail_marks);
+    }
+}
+
 #[cfg(test)]
 pub(crate) static BYPASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 转换成显示用的文字；多行按行分别处理。不含从右往左文字时原样返回、不分配内存。
-pub fn display(text: &str) -> Cow<'_, str> {
+fn use_native_order(text: &str) -> bool {
     #[cfg(test)]
-    if BYPASS.load(std::sync::atomic::Ordering::Relaxed) { return Cow::Borrowed(text); }
-    if !has_rtl(text) { return Cow::Borrowed(text); }
-    Cow::Owned(text.split('\n').map(|line| {
-        let chars: Vec<char> = line.chars().collect();
-        reorder(&shape(&chars))
-    }).collect::<Vec<_>>().join("\n"))
+    if BYPASS.load(std::sync::atomic::Ordering::Relaxed) { return true; }
+    !has_rtl(text)
 }
 
-/// 需要折行的文字（岛上歌词、歌词列表）：从右往左的句子必须先按阅读顺序分行、再逐行转换，
-/// 否则交给 egui 折行时会先显示句子的结尾。按空格分词，`width` 量的是转换后的宽度。
-/// 不含从右往左文字时原样返回，仍由 egui 自己折行。
+pub fn display(text: &str) -> Cow<'_, str> {
+    if use_native_order(text) { return Cow::Borrowed(text); }
+    let mut visual = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 { visual.push('\n'); }
+        push_line(&mut visual, line);
+    }
+    Cow::Owned(visual)
+}
+
 pub fn display_wrapped(text: &str, max_width: f32, width: impl Fn(&str) -> f32) -> Cow<'_, str> {
-    #[cfg(test)]
-    if BYPASS.load(std::sync::atomic::Ordering::Relaxed) { return Cow::Borrowed(text); }
-    if !has_rtl(text) { return Cow::Borrowed(text); }
-    let mut lines: Vec<String> = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split(' ').filter(|w| !w.is_empty()) {
-            let candidate = if current.is_empty() { word.to_owned() } else { format!("{current} {word}") };
-            if !current.is_empty() && width(&display(&candidate)) > max_width {
-                lines.push(std::mem::replace(&mut current, word.to_owned()));
-            } else {
-                current = candidate;
+    if use_native_order(text) { return Cow::Borrowed(text); }
+    let mut result = String::with_capacity(text.len());
+    let mut line = String::new();
+    let mut visual = String::new();
+    for (index, paragraph) in text.split('\n').enumerate() {
+        if index > 0 { result.push('\n'); }
+        line.clear();
+        for word in paragraph.split(' ').filter(|word| !word.is_empty()) {
+            let end = line.len();
+            if end != 0 { line.push(' '); }
+            line.push_str(word);
+            if end == 0 { continue; }
+            visual.clear();
+            push_line(&mut visual, &line);
+            if width(&visual) > max_width {
+                push_line(&mut result, &line[..end]);
+                result.push('\n');
+                line.clear();
+                line.push_str(word);
             }
         }
-        lines.push(current);
+        push_line(&mut result, &line);
     }
-    Cow::Owned(lines.iter().map(|line| display(line).into_owned()).collect::<Vec<_>>().join("\n"))
+    Cow::Owned(result)
 }
 
 #[cfg(test)]

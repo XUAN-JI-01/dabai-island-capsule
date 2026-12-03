@@ -1,28 +1,42 @@
 //! 常驻组件按实际占位排布，并在开关变化时连续补位。
 use crate::anim::{smoothstep, Spring};
+use smallvec::SmallVec;
 
 pub(crate) const GROUP_GAP: f32 = 12.0;
-pub(crate) const CLOCK: usize = 0;
-pub(crate) const BATTERY: usize = 1;
-pub(crate) const QUOTA: usize = 2;
-/// 可独立排列的天气徽标。
-pub(crate) const WEATHER: usize = 5;
-pub(crate) fn quota_slot(position:usize)->usize {
-    if position<3 {QUOTA+position} else {WIDTHS.len()+position-3}
-}
-pub(crate) const MUSIC: usize = 6;
-pub(crate) const FOCUS: usize = 7;
-pub(crate) const BELL: usize = 8;
-pub(crate) const PET: usize = 9;
-/// 天气徽标的基础槽宽；温度文字更长时由 `widen` 补足。
 pub(crate) const WEATHER_WIDTH: f32 = 38.0;
-pub(crate) const PERFORMANCE: usize = 10;
-pub(crate) const BLUETOOTH:usize=11;
-pub(crate) const AGENT_TITLE:usize=12;
-pub(crate) const PAYROLL:usize=13;
-const WIDTHS: [f32; 14] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,34.0,0.0,0.0,0.0,0.0];
 
-pub(crate) const DEFAULT_ORDER: [usize;9]=[BATTERY,PET,CLOCK,WEATHER,QUOTA,MUSIC,FOCUS,PERFORMANCE,BLUETOOTH];
+// The numbers are saved in the profile. Keeping the initial width next to each
+// stable identifier avoids shifting a saved position when a new widget is added.
+macro_rules! resident_slots {
+    ($($name:ident = $id:literal => $width:expr),+ $(,)?) => {
+        $(pub(crate) const $name: usize = $id;)+
+        const WIDTHS: [f32; 14] = {
+            let mut widths = [0.0; 14];
+            $(widths[$id] = $width;)+
+            widths
+        };
+    }
+}
+resident_slots! {
+    CLOCK = 0 => 44.0, BATTERY = 1 => 20.0,
+    QUOTA = 2 => 27.0, SECOND_QUOTA = 3 => 27.0, THIRD_QUOTA = 4 => 27.0,
+    WEATHER = 5 => WEATHER_WIDTH, MUSIC = 6 => 14.0, FOCUS = 7 => crate::focus_bar::WIDTH,
+    BELL = 8 => 20.0, PET = 9 => 34.0, PERFORMANCE = 10 => 0.0,
+    BLUETOOTH = 11 => 0.0, AGENT_TITLE = 12 => 0.0, PAYROLL = 13 => 0.0,
+}
+
+pub(crate) fn quota_slot(position: usize) -> usize {
+    match position {
+        0 => QUOTA,
+        1 => SECOND_QUOTA,
+        2 => THIRD_QUOTA,
+        other => WIDTHS.len() + (other - 3),
+    }
+}
+
+pub(crate) const DEFAULT_ORDER: [usize; 9] = [
+    BATTERY, PET, CLOCK, WEATHER, QUOTA, MUSIC, FOCUS, PERFORMANCE, BLUETOOTH,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ResidentItem {
@@ -39,37 +53,38 @@ impl ResidentItem {
     }
 
     pub(crate) fn parse_order(value: &str) -> Vec<Self> {
-        let mut order = Vec::new();
-        for key in value.split(',') {
-            let item = if let Some(id) = key.strip_prefix("plugin:") {
-                if id.is_empty() { return Vec::new(); }
-                Self::Plugin(id.to_owned())
-            } else if let Ok(slot) = key.parse() {
-                Self::Builtin(slot)
-            } else {
-                return Vec::new();
-            };
-            if order.contains(&item) { return Vec::new(); }
-            order.push(item);
-        }
-        // 旧设置只有内置组件编号，缺少的组件补回原有默认位置。
-        let builtin_count = order.iter().filter(|item| matches!(item, Self::Builtin(_))).count();
-        if builtin_count == 6 && !order.contains(&WEATHER.into()) {
-            if let Some(clock) = order.iter().position(|item| *item == CLOCK.into()) {
-                order.insert(clock + 1, WEATHER.into());
+        fn decode(csv: &str) -> Option<Vec<ResidentItem>> {
+            let mut result = Vec::with_capacity(DEFAULT_ORDER.len());
+            let mut seen = 0u16;
+            for field in csv.split(',') {
+                if let Some(id) = field.strip_prefix("plugin:") {
+                    if id.is_empty() || result.iter().any(|row| matches!(row, ResidentItem::Plugin(other) if other == id)) {
+                        return None;
+                    }
+                    result.push(ResidentItem::Plugin(id.to_owned()));
+                    continue;
+                }
+                let slot = field.parse::<usize>().ok()?;
+                let bit = 1u16 << DEFAULT_ORDER.iter().position(|n| *n == slot)?;
+                if seen & bit != 0 { return None; }
+                seen |= bit;
+                result.push(ResidentItem::Builtin(slot));
             }
+            // Only the schema versions with six through eight built-ins need migration.
+            let mut builtins = seen.count_ones();
+            if (6..9).contains(&builtins) {
+                for (introduced_after, slot) in [(6, WEATHER), (7, PERFORMANCE), (8, BLUETOOTH)] {
+                    if builtins > introduced_after || result.contains(&ResidentItem::Builtin(slot)) { continue; }
+                    let pos = if slot == WEATHER {
+                        1 + result.iter().position(|row| *row == ResidentItem::Builtin(CLOCK))?
+                    } else { result.len() };
+                    result.insert(pos, ResidentItem::Builtin(slot));
+                    builtins += 1;
+                }
+            }
+            (builtins as usize == DEFAULT_ORDER.len()).then_some(result)
         }
-        if (6..=7).contains(&builtin_count) && !order.contains(&PERFORMANCE.into()) {
-            order.push(PERFORMANCE.into());
-        }
-        if (6..=8).contains(&builtin_count) && !order.contains(&BLUETOOTH.into()) {
-            order.push(BLUETOOTH.into());
-        }
-        if order.iter().any(|item| matches!(item, Self::Builtin(slot) if !DEFAULT_ORDER.contains(slot)))
-            || !DEFAULT_ORDER.iter().all(|&slot| order.contains(&slot.into())) {
-            return Vec::new();
-        }
-        order
+        decode(value).unwrap_or_default()
     }
 }
 
@@ -77,56 +92,64 @@ impl From<usize> for ResidentItem {
     fn from(slot: usize) -> Self { Self::Builtin(slot) }
 }
 
-pub(crate) fn animations_enabled()->bool {
-    #[cfg(windows)] {
-        static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-        *ENABLED.get_or_init(||{
-            use windows::Win32::{Foundation::BOOL,UI::WindowsAndMessaging::*};
-            let mut enabled=BOOL(1);
-            unsafe {let _=SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,Some((&mut enabled as *mut BOOL).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));}
-            enabled.as_bool()
-        })
+pub(crate) fn animations_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::{atomic::{AtomicU64, Ordering}, OnceLock};
+        use std::time::Instant;
+        use windows::Win32::{Foundation::BOOL, UI::WindowsAndMessaging::*};
+
+        // UI frames share a short cache so changing Windows' motion preference
+        // takes effect while the app is running, without a Win32 query per frame.
+        static START: OnceLock<Instant> = OnceLock::new();
+        static CACHED: AtomicU64 = AtomicU64::new(0);
+        let period = START.get_or_init(Instant::now).elapsed().as_secs() / 2 + 1;
+        let cached = CACHED.load(Ordering::Relaxed);
+        if cached >> 1 == period { return cached & 1 != 0; }
+        let mut enabled = BOOL(1);
+        let result = unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+                Some((&mut enabled as *mut BOOL).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+        };
+        let value = result.is_err() || enabled.as_bool();
+        CACHED.store((period << 1) | u64::from(value), Ordering::Relaxed);
+        value
     }
-    #[cfg(not(windows))] {true}
+    #[cfg(not(windows))]
+    { true }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     pub width: f32,
-    pub x: Vec<Option<f32>>,
-    pub widths:Vec<f32>,
+    pub x: SmallVec<[Option<f32>; 16]>,
+    pub widths: SmallVec<[f32; 16]>,
     quotas:usize,
 }
 
 impl Layout {
     pub fn new(battery:bool,quotas:usize,music:bool,focus:bool,bell:bool,pet:bool,weather:bool)->Self {
-        fn place(cursor:&mut f32,width:f32)->f32 {let x=*cursor+width/2.0;*cursor+=width+GROUP_GAP;x}
-        let mut widths=WIDTHS.to_vec(); widths.resize(WIDTHS.len()+quotas.saturating_sub(3),27.0);
-        let mut x=vec![None;widths.len()];let mut cursor=16.0;
-        let count=quotas;
-        let order=if battery {[BATTERY,CLOCK,QUOTA]}else{[QUOTA,CLOCK,BATTERY]};
-        for slot in order {
-            match slot {
-                BATTERY if battery=>x[slot]=Some(place(&mut cursor,WIDTHS[slot])),
-                CLOCK=>{
-                    if pet {x[PET]=Some(place(&mut cursor,WIDTHS[PET]));}
-                    x[slot]=Some(place(&mut cursor,WIDTHS[slot]));
-                    if weather {x[WEATHER]=Some(place(&mut cursor,WIDTHS[WEATHER]));}
-                },
-                QUOTA if count>0=>{
-                    let width=count as f32*27.0+(count-1) as f32*GROUP_GAP;
-                    let left=place(&mut cursor,width)-width/2.0;
-                    for i in 0..count {x[quota_slot(i)]=Some(left+13.5+i as f32*(27.0+GROUP_GAP));}
-                },
-                _=>{},
-            }
-        }
-        for (slot,on) in [(MUSIC,music&&!bell),(FOCUS,focus),(BELL,bell)] {
-            if on {x[slot]=Some(place(&mut cursor,WIDTHS[slot]));}
-        }
-        let width=cursor-GROUP_GAP+16.0;
-        for value in x.iter_mut().flatten() {*value-=width/2.0;}
-        Self {width:width.max(96.0),x,widths,quotas}
+        let len = WIDTHS.len() + quotas.saturating_sub(3);
+        let mut widths: SmallVec<[f32; 16]> = SmallVec::from_slice(&WIDTHS);
+        widths.resize(len, 27.0);
+        let mut x: SmallVec<[Option<f32>; 16]> = SmallVec::new();
+        x.resize(len, None);
+        let mut next = 16.0;
+        let mut place = |slot: usize| {
+            x[slot] = Some(next + widths[slot] * 0.5);
+            next += widths[slot] + GROUP_GAP;
+        };
+        if battery { place(BATTERY); } else { (0..quotas).map(quota_slot).for_each(&mut place); }
+        if pet { place(PET); }
+        place(CLOCK);
+        if weather { place(WEATHER); }
+        if battery { (0..quotas).map(quota_slot).for_each(&mut place); }
+        if music && !bell { place(MUSIC); }
+        if focus { place(FOCUS); }
+        if bell { place(BELL); }
+        let width = next - GROUP_GAP + 16.0;
+        for center in x.iter_mut().flatten() { *center -= width * 0.5; }
+        Self { width: width.max(96.0), x, widths, quotas }
     }
     pub fn only_music(&mut self) {
         self.x.fill(None);
@@ -150,11 +173,7 @@ impl Layout {
     }
 
     pub fn add_performance(&mut self,width:f32) {
-        let extra=width+GROUP_GAP;
-        for x in self.x.iter_mut().flatten() {*x-=extra/2.0;}
-        self.width+=extra;
-        self.widths[PERFORMANCE]=width;
-        self.x[PERFORMANCE]=Some(self.width/2.0-16.0-width/2.0);
+        self.append_slot(PERFORMANCE, width);
     }
     pub fn append_bluetooth(&mut self,width:f32){
         self.append_slot(BLUETOOTH,width);
@@ -162,22 +181,6 @@ impl Layout {
     pub(crate) fn append_slot(&mut self,slot:usize,width:f32){
         let extra=width+GROUP_GAP;for x in self.x.iter_mut().flatten(){*x-=extra/2.0;}
         self.width+=extra;self.widths[slot]=width;self.x[slot]=Some(self.width/2.0-16.0-width/2.0);
-    }
-    #[cfg(feature = "sdk-js")]
-    pub(crate) fn append_pinned(&mut self, widths: &[f32], limit: f32) {
-        let minimum: f32 = widths.iter().map(|width| width.min(58.0)).sum();
-        let extra = widths.iter().sum::<f32>() - minimum;
-        let budget = (limit - self.width - widths.len() as f32 * 12.0).max(0.0);
-        let base_fraction = if minimum > 0.0 { (budget / minimum).min(1.0) } else { 1.0 };
-        let room = budget - minimum;
-        let fraction = if extra > 0.0 { (room / extra).clamp(0.0, 1.0) } else { 1.0 };
-        for &width in widths {
-            let base = width.min(58.0);
-            let slot = self.x.len();
-            self.x.push(None);
-            self.widths.push(0.0);
-            self.append_slot(slot, base * base_fraction + (width - base) * fraction);
-        }
     }
     pub(crate) fn pinned_slots(&self) -> std::ops::Range<usize> {
         (WIDTHS.len() + self.quotas.saturating_sub(3))..self.x.len()
@@ -187,10 +190,18 @@ impl Layout {
     pub fn widen(&mut self,slot:usize,extra:f32){
         if extra>0.0{self.resize(slot,extra);}
     }
-    fn resize(&mut self,slot:usize,extra:f32) {
-        let Some(center)=self.x.get(slot).copied().flatten() else {return;};
-        for (i,x) in self.x.iter_mut().enumerate(){if i!=slot{if let Some(x)=x{*x+=if *x<center{-extra/2.0}else{extra/2.0};}}}
-        self.widths[slot]+=extra;self.width=(self.width+extra).max(96.0);
+    fn resize(&mut self, slot: usize, extra: f32) {
+        let Some(center) = self.x.get(slot).copied().flatten() else { return };
+        if !extra.is_finite() || extra == 0.0 { return; }
+        let half = extra * 0.5;
+        for (index, other) in self.x.iter_mut().enumerate() {
+            if index == slot { continue; }
+            if let Some(pos) = other {
+                *pos += if *pos < center { -half } else { half };
+            }
+        }
+        self.widths[slot] += extra;
+        self.width = (self.width + extra).max(96.0);
     }
     pub(crate) fn set_clock_width(&mut self,width:f32){
         self.resize(CLOCK,width-self.widths[CLOCK]);
@@ -210,40 +221,61 @@ impl Layout {
         for x in self.x.iter_mut().flatten() {*x+=if *x<center {removed/2.0}else{-removed/2.0};}
     }
     pub fn reorder(&mut self,order:&[usize]) {
-        if order.is_empty(){return;}
-        let original=self.x.clone();
-        let mut cursor=original.iter().enumerate().filter_map(|(i,x)|x.map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
-        let mut groups: Vec<_> = order.iter().copied().filter(|&slot| {
-            original.get(slot).is_some_and(Option::is_some)
-        }).collect();
-        let extras = [BELL, AGENT_TITLE, PAYROLL].into_iter().chain(self.pinned_slots())
-            .filter(|slot| !order.contains(slot) && original[*slot].is_some());
-        // Ongoing activities join the row without displacing the user's trailing item.
-        let before_tail = groups.len().saturating_sub(1);
-        groups.splice(before_tail..before_tail, extras);
-        for slot in groups {
-            let slots:Vec<usize>=if slot==QUOTA{self.quota_slots().collect()}else{vec![slot]};
-            let left=slots.iter().filter_map(|&i|original[i].map(|x|x-self.widths[i]/2.0)).fold(f32::INFINITY,f32::min);
-            let right=slots.iter().filter_map(|&i|original[i].map(|x|x+self.widths[i]/2.0)).fold(f32::NEG_INFINITY,f32::max);
-            if !left.is_finite(){continue;}
-            for i in slots {if let Some(x)=original[i]{self.x[i]=Some(cursor+x-left);}}
-            cursor+=right-left+GROUP_GAP;
+        if order.is_empty() { return; }
+        let mut left = self.x.iter().zip(&self.widths)
+            .filter_map(|(&center, &width)| center.map(|x| x - width * 0.5))
+            .fold(f32::INFINITY, f32::min);
+        if !left.is_finite() { return; }
+        let tail = order.iter().rposition(|&slot| self.x.get(slot).is_some_and(Option::is_some));
+        let split = tail.unwrap_or(order.len());
+        for &slot in &order[..split] {
+            self.position_group(slot, &mut left);
         }
+        // Timers and other temporary items sit immediately before the chosen last item.
+        for slot in [BELL, AGENT_TITLE, PAYROLL].into_iter().chain(self.pinned_slots()) {
+            if !order.contains(&slot) { self.position_group(slot, &mut left); }
+        }
+        if let Some(index) = tail { self.position_group(order[index], &mut left); }
+    }
+    fn position_group(&mut self, slot: usize, left: &mut f32) {
+        if self.x.get(slot).copied().flatten().is_none() { return; }
+        if slot != QUOTA {
+            let width = self.widths[slot];
+            self.x[slot] = Some(*left + 0.5 * width);
+            *left += width + GROUP_GAP;
+            return;
+        }
+        let mut start = f32::INFINITY;
+        let mut end = f32::NEG_INFINITY;
+        for index in self.quota_slots() {
+            if let Some(x) = self.x[index] {
+                let radius = self.widths[index] * 0.5;
+                start = start.min(x - radius);
+                end = end.max(x + radius);
+            }
+        }
+        let shift = *left - start;
+        for index in (0..self.quotas).map(quota_slot) {
+            if let Some(center) = &mut self.x[index] { *center += shift; }
+        }
+        *left += end - start + GROUP_GAP;
     }
     /// 圆环换边经过时钟时，暂时淡出时钟，避免移动中相互遮挡。
     pub fn clearance(&self,slot:usize)->f32 {
-        let Some(x)=self.x[slot] else{return 0.0;};
-        let distance=self.quota_slots().filter_map(|i|self.x[i].map(|other|(other-x).abs()-(self.widths[i]-27.0)/2.0)).fold(f32::INFINITY,f32::min);
-        let quota=if slot==CLOCK {smoothstep(34.0,44.0,distance)}else{smoothstep(22.0,34.0,distance)};
-        quota*self.pet_clearance(slot)
+        let Some(center) = self.x[slot] else { return 0.0 };
+        let gap = self.nearest_edge(center, self.quota_slots()) + 13.5;
+        let (hide, show) = if slot == CLOCK { (34.0, 44.0) } else { (22.0, 34.0) };
+        smoothstep(hide, show, gap) * self.pet_clearance(slot)
     }
     /// 宽度切换和拖动排序期间，日期组也避让电量、天气等相邻组件。
     pub(crate) fn date_group_clearance(&self)->f32 {
-        let Some(x)=self.x[CLOCK] else{return 0.0;};
-        let gap=self.x.iter().enumerate().filter(|(slot,_)|*slot!=CLOCK)
-            .filter_map(|(slot,other)|other.map(|other|(other-x).abs()-(self.widths[slot]+self.widths[CLOCK])/2.0))
-            .fold(f32::INFINITY,f32::min);
-        smoothstep(1.0,6.5,gap)
+        let Some(center) = self.x[CLOCK] else { return 0.0 };
+        let neighbors = (0..self.x.len()).filter(|&index| index != CLOCK);
+        smoothstep(1.0, 6.5, self.nearest_edge(center, neighbors) - self.widths[CLOCK] * 0.5)
+    }
+    fn nearest_edge(&self, center: f32, neighbors: impl Iterator<Item = usize>) -> f32 {
+        neighbors.filter_map(|i| self.x[i].map(|other| (other-center).abs() - self.widths[i]*0.5))
+            .fold(f32::INFINITY, f32::min)
     }
     pub fn pet_clearance(&self,slot:usize)->f32 {
         match (self.x[slot],self.x[PET]) {
@@ -255,34 +287,46 @@ impl Layout {
 
 pub(crate) struct Motion {
     pub target: Layout,
-    positions: Vec<Spring>,
+    positions: SmallVec<[Spring; 16]>,
     center_offset: f32,
     initialized: bool,
 }
 impl Default for Motion {
-    fn default()->Self {Self {target:Layout::new(false,0,false,false,false,false,false),positions:vec![Spring::new(0.0,360.0,0.76);WIDTHS.len()],center_offset:0.0,initialized:false}}
+    fn default() -> Self {
+        Self { target: Layout::new(false, 0, false, false, false, false, false),
+            positions: SmallVec::from_elem(Spring::new(0.0,360.0,0.76), WIDTHS.len()),
+            center_offset: 0.0, initialized: false }
+    }
 }
 impl Motion {
     pub fn step(&mut self,target:Layout,dt:f32,animate:bool,centered:bool) {
-        self.positions.resize(target.x.len(),Spring::new(0.0,360.0,0.76));
-        let (mut left,mut right)=(f32::INFINITY,f32::NEG_INFINITY);
-        for (i,x) in target.x.iter().enumerate() {
-            if let Some(x)=x {
-                let spring=&mut self.positions[i];spring.target=*x;
-                if !self.initialized || self.target.x.get(i).copied().flatten().is_none() || !animate {spring.snap(*x);}else{spring.step(dt);}
-                let half=target.widths[i]/2.0;
-                left=left.min(spring.pos-half);
-                right=right.max(spring.pos+half);
+        self.positions.resize(target.x.len(), Spring::new(0.0,360.0,0.76));
+        let mut bounds = f32::INFINITY..f32::NEG_INFINITY;
+        let moving = animate && self.initialized;
+        for (i, spring) in self.positions.iter_mut().enumerate() {
+            let Some(destination) = target.x[i] else { continue };
+            if moving && self.target.x.get(i).is_some_and(Option::is_some) {
+                spring.target = destination;
+                spring.step(dt);
+            } else {
+                spring.snap(destination);
+            }
+            if centered {
+                let radius = target.widths[i] * 0.5;
+                bounds.start = bounds.start.min(spring.pos - radius);
+                bounds.end = bounds.end.max(spring.pos + radius);
             }
         }
-        // 新组件立即出现，已有组件仍在移动。按本帧的实际边界对齐整排。
-        self.center_offset=if centered && left<=right {(left+right)/2.0}else{0.0};
-        self.target=target;self.initialized=true;
+        self.center_offset = if bounds.start <= bounds.end { (bounds.start + bounds.end)*0.5 } else { 0.0 };
+        self.initialized = true;
+        self.target = target;
     }
     pub fn current(&self)->Layout {
-        let mut layout=self.target.clone();
-        for (i,x) in layout.x.iter_mut().enumerate() {if x.is_some(){*x=Some(self.position(i));}}
-        layout
+        let mut frame = self.target.clone();
+        for (index, x) in frame.x.iter_mut().enumerate() {
+            if let Some(center) = x { *center = self.position(index); }
+        }
+        frame
     }
     pub fn position(&self,slot:usize)->f32 {self.positions[slot].pos-self.center_offset}
     pub fn settled(&self)->bool {self.target.x.iter().enumerate().all(|(i,x)|x.is_none()||self.positions[i].settled(100.0))}
@@ -290,24 +334,6 @@ impl Motion {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "sdk-js")]
-    #[test]
-    fn pinned_slots_share_available_width_without_covering_other_items() {
-        let mut layout = Layout::new(true, 4, false, false, false, false, false);
-        let available = layout.width + 420.0;
-        layout.append_pinned(&[38.0, 132.0, 88.0, 80.0, 150.0], available);
-        let slots: Vec<_> = layout.pinned_slots().collect();
-        assert_eq!(slots.len(), 5);
-        assert_eq!(layout.widths[slots[0]], 38.0);
-        assert!((layout.width - available).abs() < 0.01);
-        let boxes: Vec<_> = slots.iter().map(|&slot| {
-            let x = layout.x[slot].unwrap();
-            let half = layout.widths[slot] / 2.0;
-            (x - half, x + half)
-        }).collect();
-        assert!(boxes.windows(2).all(|slots| slots[1].0 - slots[0].1 > 11.9));
-        assert!(layout.quota_slots().all(|slot| !slots.contains(&slot)));
-    }
 
     #[test]
     fn bluetooth_slot_keeps_quotas_and_device_chips_separate(){

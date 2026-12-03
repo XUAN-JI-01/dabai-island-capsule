@@ -1,229 +1,232 @@
-//! 收起时与时钟并排的日期，按宿主日期计算，不依赖插件或网络。
-
-use chrono::{Datelike, NaiveDate};
-use eframe::egui::{self, Color32};
-
+//! One calendar label feeds the horizontal capsule, vertical dock and settings preview.
 use crate::{
     lunar_calendar::{self, LunarDate},
     model::ResidentDate,
     paint::{self, Card, H},
-    theme::{self, size, W},
+    theme::{self, W},
 };
+use chrono::{Datelike, NaiveDate};
+use eframe::egui::{Color32, Context};
+use std::{cell::RefCell, rc::Rc};
 
-const CENTER_Y: f32 = 15.0;
-const SINGLE_DATE_SIZE: f32 = 12.0;
-const DATE_SIZE: f32 = 9.0;
-const CLOCK_GAP: f32 = 12.0;
-const TERM_GAP: f32 = 3.0;
-const TERM_PAD: f32 = 6.0;
-const MUTED: Color32 = Color32::from_rgb(190, 191, 200);
-const TERM_BG: Color32 = Color32::from_rgb(27, 45, 63);
-
-struct LunarStyle {
+struct Civil {
+    label: String,
+    short: String,
+}
+struct Labels {
+    civil: Option<Civil>,
+    lunar: Option<LunarDate>,
+}
+pub(crate) struct ResidentDay(Rc<Labels>);
+struct CachedDay {
+    date: NaiveDate,
+    mode: ResidentDate,
+    english: bool,
+    label: Option<Rc<Labels>>,
+}
+thread_local! {
+    static LAST: RefCell<Option<CachedDay>> = const { RefCell::new(None) };
+}
+#[derive(Clone, Copy)]
+struct Face {
     size: f32,
     weight: W,
-    color: Color32,
-    term_size: f32,
+    ink: Color32,
 }
-
-const SINGLE_LUNAR: LunarStyle = LunarStyle {
-    size: SINGLE_DATE_SIZE,
+const FULL: Face = Face {
+    size: 12.,
     weight: W::Semibold,
-    color: theme::WHITE,
-    term_size: 8.5,
+    ink: theme::WHITE,
 };
-const DOUBLE_LUNAR: LunarStyle = LunarStyle {
+const DATE: Face = Face { size: 9., ..FULL };
+const LUNAR: Face = Face {
     size: 7.8,
     weight: W::Regular,
-    color: MUTED,
-    term_size: 7.0,
+    ink: Color32::from_rgb(190, 191, 200),
 };
+const TERM_FILL: Color32 = Color32::from_rgb(27, 45, 63);
+const CLOCK_GAP: f32 = 12.;
 
-pub(crate) enum ResidentDay {
-    Gregorian {
-        date: String,
-        short: String,
-    },
-    LunarOnly(LunarDate),
-    Combined {
-        date: String,
-        short: String,
-        lunar: LunarDate,
-    },
+impl Face {
+    fn paint(self, c: &Card, x: f32, y: f32, text: &str, align: H) {
+        c.centered_text(x, y, text, self.size, self.weight, self.ink, align);
+    }
+    fn fit(self, c: &Card, text: &str, max: f32) -> Self {
+        let width = c.text_w(text, self.size, self.weight);
+        if width > max {
+            Self {
+                size: self.size * max / width,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
 }
-
 impl ResidentDay {
     pub(crate) fn new(mode: ResidentDate, date: NaiveDate) -> Option<Self> {
-        match mode {
-            ResidentDate::Off => None,
-            ResidentDate::LunarOnly => lunar_calendar::for_date(date).map(Self::LunarOnly),
-            ResidentDate::Gregorian | ResidentDate::Lunar => {
-                let short = format!("{}/{}", date.month(), date.day());
-                let label = date.format(crate::tr!("%-m月%-d日", "%b %-d")).to_string();
-                if mode == ResidentDate::Lunar {
-                    if let Some(lunar) = lunar_calendar::for_date(date) {
-                        return Some(Self::Combined {
-                            date: label,
-                            short,
-                            lunar,
-                        });
-                    }
+        if mode == ResidentDate::Off {
+            return None;
+        }
+        let english = crate::locale::is_english();
+        LAST.with_borrow_mut(|cache| {
+            if let Some(previous) = cache {
+                if previous.date == date && previous.mode == mode && previous.english == english {
+                    return previous.label.as_ref().map(|label| Self(Rc::clone(label)));
                 }
-                Some(Self::Gregorian { date: label, short })
             }
+            let civil = (mode != ResidentDate::LunarOnly).then(|| Civil {
+                label: date.format(crate::tr!("%-m月%-d日", "%b %-d")).to_string(),
+                short: format!("{}/{}", date.month(), date.day()),
+            });
+            let lunar = if mode == ResidentDate::Gregorian {
+                None
+            } else {
+                lunar_calendar::for_date(date)
+            };
+            let label =
+                (civil.is_some() || lunar.is_some()).then(|| Rc::new(Labels { civil, lunar }));
+            *cache = Some(CachedDay {
+                date,
+                mode,
+                english,
+                label: label.clone(),
+            });
+            label.map(Self)
+        })
+    }
+    fn combined(&self) -> bool {
+        self.0.civil.is_some() && self.0.lunar.is_some()
+    }
+    fn styles(&self) -> (Face, Face, Face) {
+        if self.combined() {
+            (DATE, LUNAR, Face { size: 7., ..FULL })
+        } else {
+            (FULL, FULL, Face { size: 8.5, ..FULL })
         }
     }
-
-    pub(crate) fn group_width(&self, ctx: &egui::Context, clock: Option<&str>) -> f32 {
-        let measure = |text: &str, size: f32, weight: W| {
-            ctx.fonts(|fonts| {
+    pub(crate) fn group_width(&self, ctx: &Context, clock: Option<&str>) -> f32 {
+        let (civil, lunar, term) = self.styles();
+        let date = ctx.fonts(|fonts| {
+            let measure = |s: &str, f: Face| {
                 fonts
-                    .layout_no_wrap(text.to_owned(), theme::font(size, weight), theme::WHITE)
+                    .layout_no_wrap(s.to_owned(), theme::font(f.size, f.weight), theme::WHITE)
                     .size()
                     .x
-            })
-        };
-        let lunar_width = |lunar: &LunarDate, style: LunarStyle| {
-            measure(&lunar.label, style.size, style.weight)
-                + lunar.solar_term.map_or(0.0, |term| {
-                    TERM_GAP + TERM_PAD + measure(term, style.term_size, W::Semibold)
-                })
-        };
-        let date_width = match self {
-            Self::Gregorian { date, .. } => measure(date, SINGLE_DATE_SIZE, W::Semibold),
-            Self::LunarOnly(lunar) => lunar_width(lunar, SINGLE_LUNAR),
-            Self::Combined { date, lunar, .. } => {
-                measure(date, DATE_SIZE, W::Semibold).max(lunar_width(lunar, DOUBLE_LUNAR))
-            }
-        };
-        let clock_space=clock.map_or(0.0, |clock|paint::resident_clock_width(ctx,clock)+CLOCK_GAP);
-        clock_space + date_width
+            };
+            let first = self
+                .0
+                .civil
+                .as_ref()
+                .map_or(0., |v| measure(&v.label, civil));
+            let second = self.0.lunar.as_ref().map_or(0., |v| {
+                measure(&v.label, lunar) + v.solar_term.map_or(0., |s| 9. + measure(s, term))
+            });
+            first.max(second)
+        });
+        date + clock.map_or(0., |s| paint::resident_clock_width(ctx, s) + CLOCK_GAP)
     }
-
-    /// 和设置中的常驻排序预览使用同一套位置和色彩。
-    pub(crate) fn draw_group(&self, c: &Card, center_x: f32, clock: Option<&str>) {
-        let left = center_x - self.group_width(c.ui.ctx(), clock) / 2.0;
-        if let Some(clock) = clock {
-            paint::resident_clock(c,left,paint::RESIDENT_CENTER_Y,clock);
+    pub(crate) fn draw_group(&self, c: &Card, center: f32, clock: Option<&str>) {
+        let start = center - self.group_width(c.ui.ctx(), clock) / 2.;
+        if let Some(text) = clock {
+            paint::resident_clock(c, start, paint::RESIDENT_CENTER_Y, text);
         }
-        self.draw_after_clock(c, left, clock);
+        self.draw_after_clock(c, start, clock);
     }
-
-    pub(crate) fn draw_after_clock(&self, c: &Card, left: f32, clock: Option<&str>) {
-        let x = if let Some(clock) = clock {
-            let right = left + paint::resident_clock_width(c.ui.ctx(),clock);
+    pub(crate) fn draw_after_clock(&self, c: &Card, start: f32, clock: Option<&str>) {
+        let x = clock.map_or(start, |time| {
+            let edge = start + paint::resident_clock_width(c.ui.ctx(), time);
             c.seg(
-                (right + 6.0, 7.0),
-                (right + 6.0, 23.0),
+                (edge + 6., 7.),
+                (edge + 6., 23.),
                 0.6,
                 Color32::from_gray(68),
             );
-            right + CLOCK_GAP
-        } else {
-            left
-        };
-        match self {
-            Self::Gregorian { date, .. } => c.centered_text(
-                x,
-                CENTER_Y,
-                date,
-                SINGLE_DATE_SIZE,
-                W::Semibold,
-                theme::WHITE,
-                H::Left,
-            ),
-            Self::LunarOnly(lunar) => Self::draw_lunar(c, x, CENTER_Y, lunar, SINGLE_LUNAR),
-            Self::Combined { date, lunar, .. } => {
-                c.centered_text(x, 9.5, date, DATE_SIZE, W::Semibold, theme::WHITE, H::Left);
-                Self::draw_lunar(c, x, 20.5, lunar, DOUBLE_LUNAR);
+            edge + CLOCK_GAP
+        });
+        let (civil, lunar, term) = self.styles();
+        let pair = self.combined();
+        if let Some(label) = &self.0.civil {
+            civil.paint(c, x, if pair { 9.5 } else { 15. }, &label.label, H::Left);
+        }
+        if let Some(label) = &self.0.lunar {
+            let y = if pair { 20.5 } else { 15. };
+            lunar.paint(c, x, y, &label.label, H::Left);
+            if let Some(word) = label.solar_term {
+                let left = x + c.text_w(&label.label, lunar.size, lunar.weight) + 3.;
+                let width = c.text_w(word, term.size, term.weight) + 6.;
+                draw_term(c, left + width / 2., y, word, term, width);
             }
         }
     }
-
-    fn draw_lunar(c: &Card, x: f32, y: f32, lunar: &LunarDate, style: LunarStyle) {
-        c.centered_text(
-            x,
-            y,
-            &lunar.label,
-            style.size,
-            style.weight,
-            style.color,
-            H::Left,
-        );
-        if let Some(term) = lunar.solar_term {
-            let left = x + c.text_w(&lunar.label, style.size, style.weight) + TERM_GAP;
-            Self::term_badge(c, left, y, term, style.term_size);
-        }
-    }
-
-    fn term_badge(c: &Card, left: f32, y: f32, term: &str, size: f32) {
-        let width = c.text_w(term, size, W::Semibold) + TERM_PAD;
-        let height = size + 1.8;
-        c.fill(left, y - height / 2.0, width, height, 3.0, TERM_BG);
-        c.centered_text(
-            left + width / 2.0,
-            y,
-            term,
-            size,
-            W::Semibold,
-            theme::WHITE,
-            H::Center,
-        );
-    }
-
-    /// 侧停靠的窄条使用月/日，过宽的农历按月和日拆行。
-    pub(crate) fn draw_side(&self, c: &Card, x: f32, y: f32) {
-        let (gregorian, lunar, style, step) = match self {
-            Self::Gregorian { short, .. } => {
-                Self::side_text(c, x, y, short, SINGLE_DATE_SIZE, W::Semibold, theme::WHITE);
-                return;
-            }
-            Self::LunarOnly(lunar) => (None, lunar, SINGLE_LUNAR, if crate::locale::is_english() {11.0} else {13.0}),
-            Self::Combined { short, lunar, .. } => {
-                (Some(short.as_str()), lunar, DOUBLE_LUNAR, 10.0)
-            }
+    pub(crate) fn draw_side(&self, c: &Card, x: f32, center: f32) {
+        let (civil, lunar, term) = self.styles();
+        let mut rows = [None; 5];
+        let mut count = 0;
+        let mut add = |label, style, badge| {
+            rows[count] = Some((label, style, badge));
+            count += 1;
         };
-        let split = if c.text_w(&lunar.label, style.size, style.weight) > 30.0 {
-            if crate::locale::is_english() {
-                lunar.label.split_once(' ')
+        if let Some(value) = &self.0.civil {
+            add(value.short.as_str(), civil, false);
+        }
+        let english = crate::locale::is_english();
+        if let Some(value) = &self.0.lunar {
+            let word = value.label.as_str();
+            let parts = if c.text_w(word, lunar.size, lunar.weight) <= 30. {
+                None
+            } else if english {
+                word.split_once(' ')
             } else {
-                lunar.label.find('月').map(|i| lunar.label.split_at(i + '月'.len_utf8()))
+                word.find('月')
+                    .map(|end| word.split_at(end + '月'.len_utf8()))
+            };
+            let (head, tail) = parts.unwrap_or((word, ""));
+            add(head, lunar, false);
+            if !tail.is_empty() {
+                add(tail, lunar, false);
             }
+            if let Some(name) = value.solar_term {
+                let split = if english && c.text_w(name, term.size, term.weight) > 24. {
+                    name.rsplit_once(' ')
+                } else {
+                    None
+                };
+                let (head, tail) = split.unwrap_or((name, ""));
+                add(head, term, true);
+                if !tail.is_empty() {
+                    add(tail, term, true);
+                }
+            }
+        }
+        let step = if self.combined() {
+            10.
+        } else if english {
+            11.
         } else {
-            None
+            13.
         };
-        let term_split = lunar.solar_term.filter(|term| {
-            crate::locale::is_english() && c.text_w(term, style.term_size, W::Semibold) > 30.0 - TERM_PAD
-        }).and_then(|term| term.rsplit_once(' '));
-        let extra_rows = u8::from(gregorian.is_some())
-            + u8::from(split.is_some())
-            + u8::from(lunar.solar_term.is_some())
-            + u8::from(term_split.is_some());
-        let mut row = y - step * f32::from(extra_rows) / 2.0;
-        if let Some(date) = gregorian {
-            Self::side_text(c, x, row, date, DATE_SIZE, W::Semibold, theme::WHITE);
-            row += step;
-        }
-        let (month, day) = split.unwrap_or((&lunar.label, ""));
-        Self::side_text(c, x, row, month, style.size, style.weight, style.color);
-        row += step;
-        if !day.is_empty() {
-            Self::side_text(c, x, row, day, style.size, style.weight, style.color);
-            row += step;
-        }
-        if let Some(term) = lunar.solar_term {
-            let (first, second) = term_split.unwrap_or((term, ""));
-            for line in [first, second].into_iter().filter(|line| !line.is_empty()) {
-                let size = style.term_size * ((30.0 - TERM_PAD) / c.text_w(line, style.term_size, W::Semibold)).min(1.0);
-                let left = x - (c.text_w(line, size, W::Semibold) + TERM_PAD) / 2.0;
-                Self::term_badge(c, left, row, line, size);
-                row += step;
+        let top = center - step * (count.saturating_sub(1) as f32) / 2.;
+        for (i, (word, face, badge)) in rows.into_iter().flatten().enumerate() {
+            let y = top + i as f32 * step;
+            let style = face.fit(c, word, if badge { 24. } else { 30. });
+            if badge {
+                draw_term(
+                    c,
+                    x,
+                    y,
+                    word,
+                    style,
+                    c.text_w(word, style.size, style.weight) + 6.,
+                );
+            } else {
+                style.paint(c, x, y, word, H::Center);
             }
         }
     }
-
-    fn side_text(c: &Card, x: f32, y: f32, text: &str, size: f32, weight: W, color: Color32) {
-        let fitted_size = size * (30.0 / c.text_w(text, size, weight)).min(1.0);
-        c.centered_text(x, y, text, fitted_size, weight, color, H::Center);
-    }
+}
+fn draw_term(c: &Card, x: f32, y: f32, word: &str, style: Face, width: f32) {
+    let h = style.size + 1.8;
+    c.fill(x - width / 2., y - h / 2., width, h, 3., TERM_FILL);
+    style.paint(c, x, y, word, H::Center);
 }

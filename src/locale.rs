@@ -1,65 +1,67 @@
-//! 大白的岛的界面语言，在窗口和托盘线程间共享。
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+//! Shared UI language. The tray and the island read the same selection.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum Language {
     #[default]
     Chinese,
     English,
 }
-
 impl Language {
     pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::Chinese => "zh-CN",
-            Self::English => "en",
+        if self == Self::English {
+            "en"
+        } else {
+            "zh-CN"
         }
     }
-
-    pub(crate) fn parse(value: &str) -> Self {
-        match value {
-            "en" => Self::English,
-            _ => Self::Chinese,
+    pub(crate) fn parse(code: &str) -> Self {
+        if code == "en" {
+            Self::English
+        } else {
+            Self::Chinese
         }
     }
 }
-
 #[cfg(not(test))]
-use std::sync::atomic::{AtomicBool, Ordering};
-
-#[cfg(not(test))]
-static ENGLISH: AtomicBool = AtomicBool::new(false);
-
-// 界面测试可并行运行，语言切换只影响当前测试。
+mod selection {
+    use super::Language;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static USE_EN: AtomicBool = AtomicBool::new(false);
+    pub fn set(value: Language) {
+        USE_EN.store(matches!(value, Language::English), Ordering::Relaxed);
+    }
+    pub fn is_english() -> bool {
+        USE_EN.load(Ordering::Relaxed)
+    }
+}
 #[cfg(test)]
-thread_local! {
-    static ENGLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+mod selection {
+    use super::Language;
+    use std::cell::Cell;
+    thread_local!(
+        static CURRENT: Cell<Language> = const { Cell::new(Language::Chinese) };
+    );
+    pub fn set(value: Language) {
+        CURRENT.set(value);
+    }
+    pub fn is_english() -> bool {
+        matches!(CURRENT.get(), Language::English)
+    }
 }
-
-pub fn set(language: Language) {
-    let english = language == Language::English;
-    #[cfg(not(test))]
-    ENGLISH.store(english, Ordering::Relaxed);
-    #[cfg(test)]
-    ENGLISH.set(english);
+pub use selection::{is_english, set};
+#[doc(hidden)]
+pub fn wording(zh: &'static str, en: &'static str) -> &'static str {
+    if is_english() {
+        en
+    } else {
+        zh
+    }
 }
-
-pub fn is_english() -> bool {
-    #[cfg(not(test))]
-    return ENGLISH.load(Ordering::Relaxed);
-    #[cfg(test)]
-    ENGLISH.get()
-}
-
 #[macro_export]
 macro_rules! tr {
-    ($chinese:literal, $english:literal $(,)?) => {
-        if $crate::locale::is_english() { $english } else { $chinese }
-    };
-    ($chinese:literal, $english:literal; $($args:tt)*) => {
-        if $crate::locale::is_english() {
-            format!($english, $($args)*)
-        } else {
-            format!($chinese, $($args)*)
+    ($zh:literal,$en:literal $(,)?)=>{$crate::locale::wording($zh,$en)};
+    ($zh:literal,$en:literal;$($arg:tt)*)=>{
+        match $crate::locale::is_english() {
+            true=>format!($en,$($arg)*),false=>format!($zh,$($arg)*),
         }
     };
 }

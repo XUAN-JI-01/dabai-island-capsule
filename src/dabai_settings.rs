@@ -39,8 +39,14 @@ const EXPRESSION_SCENES: [(&str, &str); crate::dabai_face::NAMES.len()] = [
 
 impl App {
     pub(crate) fn agent_quota_controls(&mut self,ui:&mut egui::Ui) {
-        let mut rows:Vec<_>=self.quota.config.accounts.iter().filter(|a|a.enabled).map(|a|(a.id.clone(),if a.alias.is_empty(){a.provider.name().to_owned()}else{a.alias.clone()})).collect();
-        if self.settings.dabai.jimeng_enabled{rows.push(("@jimeng".into(),"即梦积分".into()));}
+        let rows: Vec<_> = self.quota.config.sources(crate::quota::SourceList::Enabled, self.settings.dabai.jimeng_enabled).into_iter().map(|source| match source {
+            crate::quota::QuotaSource::Jimeng => ("@jimeng".to_owned(), crate::tr!("即梦积分", "Jimeng credits").to_owned()),
+            crate::quota::QuotaSource::Account(index) => {
+                let account = &self.quota.config.accounts[index];
+                let label = if account.alias.is_empty() { account.provider.name() } else { &account.alias };
+                (account.id.clone(), label.to_owned())
+            }
+        }).collect();
         let mut changed=false;
         for (id,label) in rows{
             let hidden=&mut self.settings.dabai.hidden_agent_quotas;
@@ -235,17 +241,6 @@ impl App {
                         }
                     }
                     Tab::Page(i) if *i<self.settings.page_order.len()=>self.module_setting_switch(ui,*i,&title),
-                    #[cfg(feature="sdk-js")]
-                    Tab::Page(i)=>{
-                        if let Some((id,_))=self.status_pages.get(*i-crate::app::PAGE_NAMES.len()) {
-                            let independent=self.plugins.independent_status_page_preferences().any(|(key,_,enabled,_)|key==id && enabled);
-                            let mut on=true;
-                            if ui.add_enabled_ui(independent,|ui|crate::extras::setting_switch(ui,&mut on,&title)).inner {
-                                if let Err(err)=self.plugins.set_status_page_enabled(id,on) {self.desk.feedback=err.to_string();}
-                            }
-                        }
-                    }
-                    #[cfg(not(feature="sdk-js"))]
                     Tab::Page(_)=>unreachable!("toolbar contains only built-in pages"),
                 }
             })).inner.response;
@@ -280,22 +275,16 @@ impl App {
         for (target,previous) in self.settings.page_order.iter_mut().zip(old){
             if previous!=5 {if let Some(page)=builtin.next(){*target=page;}}
         }
-        let mut slot=0;
-        let mut plugins=self.settings.plugin_page_order.clone();
-        for t in tabs {if let Tab::Page(i)=t {
-            if i<self.settings.page_order.len(){slot+=1;}
-            #[cfg(feature="sdk-js")]
-            if let Some((id,_))=i.checked_sub(self.settings.page_order.len()).and_then(|n|self.status_pages.get(n)){
-                plugins.retain(|(k,_)|k!=id);plugins.push((id.clone(),slot));
-            }
-        }}
-        self.settings.plugin_page_order=plugins;
     }
 }
 
 pub(crate) fn reorder_grip(ui: &mut egui::Ui, hint: &str) -> egui::Response {
+    reorder_grip_with_id(ui, ui.make_persistent_id("reorder-grip"), hint)
+}
+
+pub(crate) fn reorder_grip_with_id(ui: &mut egui::Ui, id: egui::Id, hint: &str) -> egui::Response {
     let (_, rect) = ui.allocate_space(egui::vec2(24.0, 34.0));
-    let grip = ui.interact(rect, ui.make_persistent_id("reorder-grip"), egui::Sense::click_and_drag());
+    let grip = ui.interact(rect, id, egui::Sense::click_and_drag());
     let color = ui.visuals().weak_text_color();
     for x in [-2.2, 2.2] {
         for y in [-4.2, 0.0, 4.2] {
@@ -303,6 +292,26 @@ pub(crate) fn reorder_grip(ui: &mut egui::Ui, hint: &str) -> egui::Response {
         }
     }
     grip.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::Grab)
+}
+
+pub(crate) fn reorder_keyboard_destination(
+    ui: &egui::Ui, grip: &egui::Response, index: usize, count: usize, refocus: Option<egui::Id>,
+) -> Option<usize> {
+    if grip.clicked() { grip.request_focus(); }
+    if !grip.has_focus() { return None; }
+    if grip.gained_focus() || refocus == Some(grip.id) { grip.scroll_to_me(None); }
+    let stroke = egui::Stroke::new(1.5, crate::settings_theme::accent(ui.ctx()));
+    ui.painter().rect_stroke(grip.rect.shrink(1.0), 4.0, stroke, egui::StrokeKind::Inside);
+    ui.input_mut(|i| {
+        if i.pointer.primary_down() { return None; }
+        if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp) {
+            Some(index.saturating_sub(1))
+        } else if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown) {
+            Some((index + 1).min(count - 1))
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) fn scroll_dragged_rows(ui: &egui::Ui, pointer: Option<egui::Pos2>) {

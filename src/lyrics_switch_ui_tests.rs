@@ -21,6 +21,44 @@ fn finish(h:&mut H,release:std::sync::mpsc::Sender<()>){
     release.send(()).unwrap();h.app.ly_worker.take().unwrap().join().unwrap();
 }
 
+#[test]
+fn published_metadata_survives_losing_and_regaining_the_windows_timeline() {
+    use crate::smtc::Published;
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|err|err.into_inner());
+    for source in ["KuGou.exe","cloudmusic.exe","KwMusic.exe","汽水音乐","bodian_pc.exe"] {
+        let mut h=H::new();
+        lyrics_on(&mut h);
+        let (release,_)=busy(&mut h);
+        let mut track=song(source,"保留这首歌","歌手",0.0);
+        track.position=0.0;
+        track.published=Some(Published{status:true,toggle:true,rate:1.0,..Default::default()});
+        h.app.show_page(0);
+        showing(&mut h,&track,"[00:01]测试歌词");
+        h.hover(H::local(180.0,48.0),1.0);
+        let visible=|h:&H,needle:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==needle));
+        assert!(visible(&h,"保留这首歌") && visible(&h,"正在播放") && visible(&h,"播放器未提供进度"),"{source}");
+        h.click_card_control("current-music-player");
+        assert!(h.cmds.iter().any(|action|matches!(action,crate::app::Cmd::OpenMusicPlayer(target) if target==source)));
+        assert!(h.app.island_lyric().is_none() && h.app.ly.pending.is_none());
+        let slider=egui::Id::new(("card-drag",true,"m-seek"));
+        assert!(h.ctx.read_response(slider).is_none());
+        track.position=7.0;track.duration=120.0;track.sampled_at=Some(std::time::Instant::now());
+        track.published.as_mut().unwrap().timeline=true;
+        showing(&mut h,&track,"[00:01]测试歌词");
+        assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("测试歌词"));
+        assert!(h.ctx.read_response(slider).is_none(),"a read-only clock cannot seek");
+        track.published.as_mut().unwrap().seek=true;
+        h.media=track.clone();h.frame(vec![]);
+        assert!(h.ctx.read_response(slider).is_some(),"{source} should enable its published seek action");
+        track.published=Some(Published::default());
+        track.playing=false;track.sampled_at=None;track.duration=0.0;track.position=0.0;
+        h.media=track;h.frame(vec![]);h.frame(vec![]);
+        assert!(visible(&h,"播放状态未提供") && visible(&h,"保留这首歌"));
+        assert!(h.app.island_lyric().is_none() && h.ctx.read_response(slider).is_none());
+        finish(&mut h,release);
+    }
+}
+
 /// 模拟当前歌曲已查到同步歌词。
 fn showing(h:&mut H,media:&NowPlaying,lrc:&str){
     h.media=media.clone();h.frame(vec![]);
@@ -32,51 +70,6 @@ fn showing(h:&mut H,media:&NowPlaying,lrc:&str){
     h.frame(vec![]);
 }
 
-#[cfg(feature="sdk-js")]
-#[test]
-fn music_page_applies_only_the_selected_lyrics_palette() {
-    use crate::sdk_spike::local::appearance_assets::Kind;
-    use eframe::egui::Color32;
-    use std::fs;
-
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut h = H::new();
-    let dir = crate::model::config_dir().join("test-lyrics-palette");
-    let manifest = dir.join("plugin.json");
-    let id = "test.music-palette";
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("cover.png"), include_bytes!("../spike/examples/celadon-skin/cover.png")).unwrap();
-    fs::write(dir.join("lyrics.json"), r##"{"active":"#FFC069","inactive":"#9EA8B5"}"##).unwrap();
-    fs::write(&manifest, serde_json::json!({
-        "id": id, "name": "示例歌词配色", "author": "验收", "version": "1.0.0", "api": 1,
-        "runtime": "assets", "owner": "appearance", "entry": "lyrics.json", "cover": "cover.png",
-        "capabilities": ["appearance.lyrics"], "dataVersion": 1, "permissions": {}, "settings": [],
-    }).to_string()).unwrap();
-    h.app.plugins.install(&manifest).unwrap();
-    h.app.plugins.enable(id, true).unwrap();
-    h.app.show_page(crate::app::MUSIC_PAGE);
-    showing(
-        &mut h, &song("QQMusic.exe", "试听", "验收", 180.0),
-        "[00:05]当前歌词\n[00:09]下一句歌词",
-    );
-    h.hover(H::local(250.0, 65.0), 0.65);
-    let color = |h: &H, line: &str| -> Color32 {
-        h.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == line => {
-                Some(text.override_text_color.unwrap_or(text.fallback_color))
-            }
-            _ => None,
-        }).unwrap_or_else(|| panic!("未绘制歌词 {line}"))
-    };
-    assert_eq!(color(&h, "当前歌词"), crate::theme::WHITE);
-    h.app.plugins.select_appearance(Kind::Lyrics, Some(id)).unwrap();
-    h.frame(vec![]);
-    assert_eq!(color(&h, "当前歌词"), Color32::from_rgb(255, 192, 105));
-    assert_eq!(color(&h, "下一句歌词"), Color32::from_rgb(158, 168, 181).gamma_multiply(0.65));
-    h.app.plugins.select_appearance(Kind::Lyrics, None).unwrap();
-    h.frame(vec![]);
-    assert_eq!(color(&h, "当前歌词"), crate::theme::WHITE);
-}
 
 #[test]
 fn switching_songs_clears_old_lyrics_immediately_even_while_a_request_is_running(){
@@ -140,142 +133,13 @@ fn same_title_with_other_version_or_artist_is_a_different_song(){
     }
 }
 
-#[test]
-fn native_lyrics_polling_starts_on_switch_without_waiting_for_the_old_request(){
-    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    for source in ["汽水音乐","KuGou.exe"] {
-        let mut h=H::new();lyrics_on(&mut h);let (release,_)=busy(&mut h);
-        showing(&mut h,&song(source,"旧歌","歌手",200.0),"[00:01]旧歌词");
-        let room=crate::resources::NATIVE_LYRICS.active()<2;
-        h.media=song(source,"阶段二测试歌曲","不存在的歌手",180.0);h.frame(vec![]);
-        if room {assert!(h.app.ly.native_rx.is_some(),"{source}：本机歌词轮询应立即开始");}
-        assert!(h.app.ly.pending.is_some() && h.app.ly.rx.is_none(),"{source}：在线查询仍排队等待旧请求");
-        // 本机歌词先到：排队的在线查询取消，不再联网。
-        let (native,rx)=std::sync::mpsc::channel();h.app.ly.native_rx=Some(rx);
-        native.send(Some(crate::lyrics::parse_lrc("[00:01]本机歌词"))).unwrap();h.frame(vec![]);
-        assert_eq!(h.app.ly.lyrics.as_ref().unwrap().lines[0].text,"本机歌词");
-        assert!(!h.app.ly.loading && h.app.ly.pending.is_none(),"{source}：本机歌词到达后取消排队的在线查询");
-        finish(&mut h,release);
-    }
-}
 
-#[test]
-#[cfg(windows)]
-fn player_version_without_progress_shows_the_title_instead_of_frozen_lyrics(){
-    use crate::smtc::music_compat::{self as compat,Item,Support};
-    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();lyrics_on(&mut h);
-    let media=song("kugou","红玫瑰","陈奕迅",240.0);
-    compat::set("KuGou.exe",Item::Progress,Support::Ok);
-    showing(&mut h,&media,"[00:01]第一句\n[00:05]第二句");
-    assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("第二句"));
-    // 酷狗版本读不到进度：歌词无法同步，岛上改显示歌名（暖色），不显示停住的歌词。
-    compat::set("KuGou.exe",Item::Progress,Support::Unavailable("版本不在适配表里".into()));
-    h.frame(vec![]);
-    assert!(h.app.music_lyrics_limited());
-    assert_eq!(h.app.island_lyric(),None);
-    // 拖动跳转不可用不影响歌词。
-    compat::set("KuGou.exe",Item::Progress,Support::Learned);
-    compat::set("KuGou.exe",Item::Seek,Support::Unavailable("接口不可用".into()));
-    h.frame(vec![]);
-    assert!(!h.app.music_lyrics_limited());
-    assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("第二句"));
-    compat::clear("KuGou.exe",Item::Progress);compat::clear("KuGou.exe",Item::Seek);
-    // 其他播放器不受酷狗的结论影响。
-    compat::set("KuGou.exe",Item::Progress,Support::Unavailable("x".into()));
-    showing(&mut h,&song("QQMusic.exe","旧歌","歌手",200.0),"[00:01]旧歌词\n[00:05]第二句");
-    assert!(!h.app.music_lyrics_limited());
-    compat::clear("KuGou.exe",Item::Progress);
-}
 
-#[test]
-#[cfg(windows)]
-fn song_with_system_position_keeps_lyrics_after_player_fallback_fails(){
-    use crate::smtc::music_compat::{self as compat,Item,Support};
-    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    let mut h=H::new();lyrics_on(&mut h);
-    let (release,_)=busy(&mut h);
-    compat::set("cloudmusic.exe",Item::Progress,Support::Unavailable("备用进度读取失败".into()));
-    showing(&mut h,&song("cloudmusic.exe","缺少进度的歌","歌手",0.0),"[00:01]旧歌词");
-    let without_position=h.app.island_lyric().is_none();
-    let mut next=song("cloudmusic.exe","带系统进度的歌","歌手",220.0);
-    next.sampled_at=Some(std::time::Instant::now());
-    showing(&mut h,&next,"[00:01]新歌词");
-    let with_position=h.app.island_lyric().map(|(_,line)|line.to_owned());
-    compat::clear("cloudmusic.exe",Item::Progress);
-    finish(&mut h,release);
-    assert!(without_position,"读不到当前歌曲进度时应显示歌名");
-    assert_eq!(with_position.as_deref(),Some("新歌词"));
-}
 
-#[test]
-#[cfg(windows)]
-#[ignore="按需导出：设置音乐页、收起时读不到进度的歌名，以及播放器版本较旧时的更新提醒"]
-fn music_compat_gallery(){
-    use crate::smtc::music_compat::{self as compat,Item,Support};
-    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_MUSIC_COMPAT_PREVIEW").expect("设置导出目录"));
-    std::fs::create_dir_all(&dest).unwrap();
-    compat::set_version("QQMusic.exe","21.10.0.0");
-    compat::set_version("bodian_pc.exe","1.2.0");compat::set("bodian_pc.exe",Item::Reader,Support::Unavailable("播放组件版本不在适配表里（已适配波点 1.1.7）".into()));
-    compat::set_version("cloudmusic.exe","3.1.43.9019");compat::set("cloudmusic.exe",Item::Progress,Support::Learned);
-    compat::set_version("KuGou.exe","20.1.61.28014");
-    compat::set("KuGou.exe",Item::Progress,Support::Ok);compat::set("KuGou.exe",Item::Duration,Support::Ok);compat::set("KuGou.exe",Item::Seek,Support::Ok);
-    // 设置页：深色、浅色。
-    for (name,theme) in [("settings-music-dark",crate::settings_theme::SettingsTheme::Dark),("settings-music-light",crate::settings_theme::SettingsTheme::Light)] {
-        let mut h=H::new();h.app.settings.island_lyrics=true;h.app.settings.settings_theme=theme;h.app.settings_tab=1;h.app.open_settings();h.ctx.set_embed_viewports(false);
-        let size=egui::vec2(740.0,1180.0);let scale=1.5;
-        let mut raster=crate::preview_raster::Raster::new((size.x*scale)as usize,(size.y*scale)as usize);
-        for frame in 0..4 {
-            let children=std::sync::Arc::new(Mutex::new(Vec::new()));let capture=children.clone();h.t+=0.02;let time=h.t;
-            egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
-                let id=viewport.ids.this;
-                let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,size)),time:Some(time),
-                    viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(scale),..Default::default()})).collect(),..Default::default()};
-                let out=ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx));capture.lock().unwrap().push((id,out));
-            });
-            let root=h.ctx.run(egui::RawInput{time:Some(time),..Default::default()},|ctx|h.app.settings_ui(ctx,false));
-            raster.update_textures(&root.textures_delta);
-            let children=std::mem::take(&mut *children.lock().unwrap());
-            for (_,out) in &children{raster.update_textures(&out.textures_delta);}
-            let out=&children.iter().find(|(id,_)|*id==egui::ViewportId::from_hash_of("daozai-settings")).unwrap().1;
-            if frame==3 {
-                raster.buf.fill([0.10,0.10,0.11,1.0]);raster.draw(&h.ctx.tessellate(out.shapes.clone(),out.pixels_per_point),out.pixels_per_point);
-                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
-                image::save_buffer(dest.join(format!("{name}.png")),&rgba,(size.x*scale)as u32,(size.y*scale)as u32,image::ColorType::Rgba8).unwrap();
-            }
-            for (_,out) in &children{raster.free_textures(&out.textures_delta);}
-        }
-    }
-    // 岛上：正常同步歌词 与 读不到进度时的暖色歌名。
-    for (name,limited) in [("island-lyrics-normal",false),("island-lyrics-limited",true),("island-update-notice",true),("island-update-notice-plain",true)] {
-        let mut h=H::new();lyrics_on(&mut h);h.app.settings.pet=false;
-        compat::set("KuGou.exe",Item::Progress,if limited{Support::Unavailable("版本不在适配表里".into())}else{Support::Ok});
-        if name.starts_with("island-update-notice") {compat::set_version("KuGou.exe",if name.ends_with("plain"){"19.8.3.25813"}else{"19.8.3.25812"});compat::outdated("KuGou.exe");}
-        if name.ends_with("plain") {h.app.settings.island_lyrics=false;}
-        let media=song("kugou","七月七日晴","许慧欣",240.0);
-        showing(&mut h,&media,"[00:01]第一句\n[00:05]不能哭泣 不能放弃");
-        let ppp=2.0;let (w,hgt)=(crate::app::CANVAS_W,WIN_H);
-        let mut raster=feature_raster();
-        let frames=if name.starts_with("island-update-notice"){40}else{60};
-        for f in 0..frames {
-            h.t+=1.0/60.0;
-            let env=Env{t:h.t,clock:"09:41:00".into(),today:"2026-11-21".into(),date:"11月21日 周六".into(),media:h.media.clone(),bt_ready:true,..Default::default()};
-            let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,hgt))),time:Some(h.t),focused:true,
-                viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(ppp),..Default::default()})).collect(),..Default::default()};
-            let app=&mut h.app;
-            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{app.frame(ui,Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,WIN_H)),&env);});});
-            raster.update_textures(&output.textures_delta);
-            if f+1==frames {
-                raster.buf.fill([0.20,0.24,0.32,1.0]);raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
-                let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
-                let image=image::RgbaImage::from_raw((w*ppp) as u32,(hgt*ppp) as u32,rgba).unwrap();
-                image::imageops::crop_imm(&image,(WIN_W*ppp/2.0-360.0).max(0.0) as u32,0,720,if name.starts_with("island-update-notice"){170}else{100}).to_image().save(dest.join(format!("{name}.png"))).unwrap();
-            }
-            raster.free_textures(&output.textures_delta);
-        }
-    }
-    for exe in ["KuGou.exe","cloudmusic.exe","bodian_pc.exe"] {for item in [Item::Progress,Item::Duration,Item::Seek,Item::Reader]{compat::clear(exe,item);}}
-}
+
+
+
+
 
 #[test]
 fn artist_filled_in_later_requeries_lyrics_with_the_full_credit(){

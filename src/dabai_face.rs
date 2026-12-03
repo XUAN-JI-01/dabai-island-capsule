@@ -178,6 +178,7 @@ struct Gesture {
     press: f32,
     blink: f32,
     peek: f32,
+    listening: Option<crate::pet::MusicEyes>,
 }
 
 struct Canvas<'a> {
@@ -313,7 +314,17 @@ fn draw(painter: &Painter, rect: Rect, from: usize, to: usize, mix: f32, dark_in
         dark_ink,
         gesture,
     };
-    let eyes = [a.eyes[0].blend(b.eyes[0], mix), a.eyes[1].blend(b.eyes[1], mix)];
+    let eyes = std::array::from_fn::<_, 2, _>(|side| {
+        let sample = |id: usize| {
+            if id == 13 {
+                if let Some(mood) = gesture.listening {
+                    return EXPRESSIONS[mood.from].eyes[side].blend(EXPRESSIONS[mood.to].eyes[side], mood.amount);
+                }
+            }
+            EXPRESSIONS[id].eyes[side]
+        };
+        sample(from).blend(sample(to), mix)
+    });
     let spread = lerp(a.spread, b.spread, mix);
     let sag = lerp(a.sag, b.sag, mix);
     let heart = lerp(u8::from(from == 4) as f32, u8::from(to == 4) as f32, mix);
@@ -415,6 +426,7 @@ pub(crate) fn in_rect(
     dark_ink: bool,
     look: Vec2,
     press: f32,
+    listening: Option<crate::pet::MusicEyes>,
 ) {
     if !c.painter.clip_rect().intersects(rect) || c.painter.opacity() <= 0.001 {
         return;
@@ -423,7 +435,7 @@ pub(crate) fn in_rect(
     let look = look.clamp(Vec2::splat(-1.), Vec2::splat(1.));
     let gesture = if animated {
         let lids = scheduled_lids(c, t, face == 14 && (mix >= 1. || from == face));
-        Gesture { look, press: press.clamp(-0.15, 1.), ..lids }
+        Gesture { look, press: press.clamp(-0.15, 1.), listening, ..lids }
     } else {
         Gesture { look, ..Default::default() }
     };
@@ -437,7 +449,7 @@ pub(crate) fn in_rect(
 }
 
 pub(crate) fn paint(c: &Card<'_>, cx: f32, face: usize, t: f64, dark_ink: bool) {
-    in_rect(c, c.rect(cx - 23.5, 1., 47., 28.), face, face, 1., t, dark_ink, Vec2::ZERO, 0.);
+    in_rect(c, c.rect(cx - 23.5, 1., 47., 28.), face, face, 1., t, dark_ink, Vec2::ZERO, 0., None);
 }
 
 #[cfg(test)]

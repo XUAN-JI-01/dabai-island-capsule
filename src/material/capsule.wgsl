@@ -106,5 +106,11 @@ fn material(input: MaterialIn) -> vec4<f32> {
     let shade = hairline * (0.11 + 0.20 * bounce) + shoulder * (0.024 + 0.08 * bounce);
     rgb *= 1.0 - shade - button.shade;
     rgb = mix(rgb, vec3<f32>(1.0), clamp(glint + button.reflection, 0.0, 0.72));
-    return vec4<f32>(rgb * coverage, coverage);
+    // Protected or unavailable source windows remain visible through the OS
+    // compositor. Paint only the glass rim and a legible translucent wash there.
+    let sample_uv = clamp(sample_pos / frame.tex.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let available = textureSampleLevel(backdrop, backdrop_sampler, sample_uv, 0.0).a;
+    let rim_alpha = clamp(0.22 + shade + glint, 0.0, 0.84);
+    let pass_through = vec4<f32>(vec3<f32>(glint * 0.8), rim_alpha);
+    return mix(pass_through, vec4<f32>(rgb, 1.0), available) * coverage;
 }

@@ -113,7 +113,8 @@ fn prepare_at(root: &Path, old_roots: &[PathBuf]) -> io::Result<()> {
     }
     let version = root.join(".profile-version");
     let current = env!("CARGO_PKG_VERSION");
-    let bytes = resolve_settings(root, read_optional(&settings)?.as_deref())?
+    let primary = read_optional(&settings)?;
+    let bytes = resolve_settings(root, primary.as_deref())?
         .ok_or_else(damaged_settings)?;
     let old = read_optional(&version)?;
     if old.as_deref() != Some(current.as_bytes()) {
@@ -201,32 +202,34 @@ fn valid_settings(bytes: &[u8]) -> bool {
         .any(|line| line.split_once('=').is_some_and(|(key, _)| !key.trim().is_empty())))
 }
 
-fn resolve_settings(profile: &Path, primary: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
+fn resolve_settings<'a>(profile: &Path, primary: Option<&'a [u8]>) -> io::Result<Option<std::borrow::Cow<'a, [u8]>>> {
+    use std::borrow::Cow;
     if primary == Some(DEFAULTS) {
-        if let Some(imported) = read_settings(&profile.join(IMPORT))? { return Ok(Some(imported)); }
+        if let Some(imported) = read_settings(&profile.join(IMPORT))? { return Ok(Some(Cow::Owned(imported))); }
     }
-    if let Some(bytes) = primary.filter(|bytes| valid_settings(bytes)) { return Ok(Some(bytes.to_vec())); }
-    if let Some(snapshot) = read_settings(&profile.join(BACKUP))? { return Ok(Some(snapshot)); }
+    if let Some(bytes) = primary.filter(|bytes| valid_settings(bytes)) { return Ok(Some(Cow::Borrowed(bytes))); }
+    if let Some(snapshot) = read_settings(&profile.join(BACKUP))? { return Ok(Some(Cow::Owned(snapshot))); }
     if primary.is_some() { return Err(damaged_settings()); }
     Ok(None)
 }
 
 pub(super) fn preferences(profile: &Path) -> Vec<(String, String)> {
-    read_optional(&profile.join("settings.txt"))
-        .and_then(|primary| resolve_settings(profile, primary.as_deref()))
-        .ok().flatten().map_or_else(Vec::new, |data| super::parse_kv(std::str::from_utf8(&data).unwrap()))
+    let Ok(primary) = read_optional(&profile.join("settings.txt")) else { return Vec::new() };
+    resolve_settings(profile, primary.as_deref()).ok().flatten()
+        .map_or_else(Vec::new, |data| super::parse_kv(std::str::from_utf8(&data).unwrap()))
 }
 
 /// Preserve keys owned by newer versions through normal edit/save cycles and downgrades.
 /// Reordered shortcuts and work breaks are identified by their target or time range.
-fn keep_extensions(current: &mut serde_json::Value, old: &serde_json::Value) {
+fn keep_extensions(current: &mut serde_json::Value, old: &serde_json::Value) -> bool {
     use serde_json::Value;
+    let mut changed = false;
     match (current, old) {
         (Value::Object(fields), Value::Object(previous)) => {
             for (name, value) in previous {
                 match fields.get_mut(name) {
-                    Some(field) => keep_extensions(field, value),
-                    None => { fields.insert(name.clone(), value.clone()); }
+                    Some(field) => changed |= keep_extensions(field, value),
+                    None => { fields.insert(name.clone(), value.clone()); changed = true; }
                 }
             }
         }
@@ -236,36 +239,65 @@ fn keep_extensions(current: &mut serde_json::Value, old: &serde_json::Value) {
                     item.get("target").is_some_and(|id| v.get("target") == Some(id)) ||
                     item.get("from").is_some_and(|id| v.get("from") == Some(id) && item.get("to") == v.get("to"))
                 };
-                if let Some(prior) = previous.iter().find(same) { keep_extensions(item, prior); }
+                if let Some(prior) = previous.iter().find(same) { changed |= keep_extensions(item, prior); }
             }
         }
         _ => {}
     }
+    changed
 }
 
+#[cfg(test)]
 pub(super) fn save_preferences(profile: &Path, pairs: &[(String, String)]) -> io::Result<()> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for (key, value) in pairs { let _ = writeln!(text, "{key}={value}"); }
+    save_document(profile, &text)
+}
+
+pub(super) fn save_document(profile: &Path, settings: &str) -> io::Result<()> {
+    use std::{borrow::Cow, collections::HashSet, fmt::Write as _};
+    static WRITERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(profile)?;
     let primary = profile.join("settings.txt");
     let raw = read_optional(&primary)?;
     let previous = resolve_settings(profile, raw.as_deref())?;
-    let mut merged = pairs.to_vec();
-    let mut extensions = Vec::new();
-    if let Some(bytes) = &previous {
-        for (key, value) in super::parse_kv(std::str::from_utf8(bytes).unwrap()) {
-            if let Some((_, output)) = merged.iter_mut().find(|(name, _)| *name == key) {
-                if key == "dabai" {
-                    if let (Ok(old), Ok(mut new)) = (serde_json::from_str(&value), serde_json::from_str(output)) {
-                        keep_extensions(&mut new, &old);
-                        *output = new.to_string();
-                    }
-                }
-            } else {
-                extensions.push((key, value));
+    if previous.as_deref() == Some(settings.as_bytes()) && raw.as_deref() == previous.as_deref() { return Ok(()); }
+    let mut body = Cow::Borrowed(settings);
+    if let Some(bytes) = previous.as_deref() {
+        let old = std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let keys: HashSet<&str> = super::kv_lines(settings).map(|(key, _)| key).collect();
+        let mut extensions = String::new();
+        let mut old_island = None;
+        for (key, value) in super::kv_lines(old) {
+            if key == "dabai" && keys.contains(key) { old_island = Some(value); }
+            if !keys.contains(key) { let _ = writeln!(extensions, "{key}={value}"); }
+        }
+        let new_island = super::kv_lines(settings).find(|(key, _)| *key == "dabai").map(|(_, value)| value);
+        let mut merged = None;
+        if let Some((saved, new)) = old_island.zip(new_island).filter(|(a, b)| a != b) {
+            if let (Ok(prior), Ok(mut updated)) = (serde_json::from_str(saved), serde_json::from_str(new)) {
+                if keep_extensions(&mut updated, &prior) { merged = Some(updated); }
             }
         }
+        // Unknown keys may include older aliases. Canonical entries must come after them.
+        if !extensions.is_empty() || merged.is_some() {
+            extensions.reserve(settings.len());
+            for line in settings.lines() {
+                let Some((key, _)) = line.split_once('=') else { continue };
+                if key == "dabai" {
+                    if let Some(ref value) = merged {
+                        let _ = writeln!(extensions, "{key}={value}");
+                        continue;
+                    }
+                }
+                extensions.push_str(line);
+                extensions.push('\n');
+            }
+            body = Cow::Owned(extensions);
+        }
     }
-    // Legacy aliases such as short_minutes must appear before their canonical equivalents.
-    let body: String = extensions.iter().chain(&merged).map(|(key, val)| format!("{key}={val}\n")).collect();
     if raw.as_deref() == Some(body.as_bytes()) { return Ok(()); }
     if let Some(bad) = raw.as_ref().filter(|b| !valid_settings(b)) {
         let digest = ring::digest::digest(&ring::digest::SHA256, bad);

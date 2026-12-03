@@ -1,41 +1,66 @@
-//! 按实际绘制位置登记主岛控件，将交互和弹簧状态打包为材质输入。
-
+// Every material frame has sixteen uniform slots. Registrations use logical UI
+// coordinates until the response exists, then project once into the capture tile.
 use crate::anim::Spring;
-use eframe::egui::{Context, Id, IdMap, Pos2, Rect, Vec2};
+use eframe::egui::{Context, Id, Pos2, Rect, Vec2};
 use std::cell::RefCell;
 
-const MAX_CONTROLS: usize = 16;
-const PRESS_SCALE: f32 = 0.14;
+const SLOTS: usize = 16;
 
-/// `Frame.ctl_spring.w` 中的角色编号。新角色只在末尾追加。
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Named UI actions are independent of their shader wire tags. Group by the native screen
+/// that owns the action so adding a new action cannot renumber deployed materials.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ControlRole {
-    Unclassified = 0,
-    Gear = 1,
-    Lyric = 2,
-    Prev = 3,
-    Play = 4,
-    Next = 5,
-    Volume = 6,
-    IslandLyrics = 7,
-    NavL = 8,
-    NavR = 9,
-    Seek = 10,
-    Focus = 11,
-    Rest = 12,
-    QuotaAdd = 13,
-    CalAdd = 14,
-    CalAllDay = 15,
-    CalReminder = 16,
-    CalDelete = 17,
-    CalCancel = 18,
-    CalSave = 19,
-    MailSetup = 20,
+    Gear,
+    NavL,
+    NavR,
+    Unclassified,
+    Play,
+    Prev,
+    Next,
+    Seek,
+    Volume,
+    IslandLyrics,
+    Lyric,
+    Focus,
+    Rest,
+    QuotaAdd,
+    CalAdd,
+    CalAllDay,
+    CalCancel,
+    CalDelete,
+    CalReminder,
+    CalSave,
+    MailSetup,
 }
-
 impl ControlRole {
-    fn priority(self) -> bool {
+    /// ABI field ctl_spring[slot].w, consumed as an exactly representable integer in WGSL.
+    const fn shader_tag(self) -> u8 {
+        match self {
+            Self::Gear => 1,
+            Self::NavL => 8,
+            Self::NavR => 9,
+            Self::Unclassified => 0,
+            Self::Play => 4,
+            Self::Prev => 3,
+            Self::Next => 5,
+            Self::Seek => 10,
+            Self::Volume => 6,
+            Self::IslandLyrics => 7,
+            Self::Lyric => 2,
+            Self::Focus => 11,
+            Self::Rest => 12,
+            Self::QuotaAdd => 13,
+            Self::CalAdd => 14,
+            Self::CalAllDay => 15,
+            Self::CalCancel => 18,
+            Self::CalDelete => 17,
+            Self::CalReminder => 16,
+            Self::CalSave => 19,
+            Self::MailSetup => 20,
+        }
+    }
+
+    fn foreground(self) -> bool {
         matches!(
             self,
             Self::Gear
@@ -43,9 +68,9 @@ impl ControlRole {
                 | Self::Play
                 | Self::Next
                 | Self::Volume
+                | Self::Seek
                 | Self::NavL
                 | Self::NavR
-                | Self::Seek
         )
     }
 }
@@ -58,222 +83,268 @@ pub(super) struct Registration {
     role: ControlRole,
 }
 
-thread_local! {
-    static REGISTRATIONS: RefCell<Option<Vec<Registration>>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct ScopeStack {
+    layers: Vec<Vec<Registration>>,
+    spare: Vec<Registration>,
 }
+thread_local! { static ACTIVE:RefCell<ScopeStack> = RefCell::default(); }
 
-/// 在主岛绘制时登记控件。无材质或在其他窗口绘制时没有活动收集器。
-pub(crate) fn control(id: Id, rect: Rect, radius: f32, role: ControlRole) {
-    REGISTRATIONS.with_borrow_mut(|registrations| {
-        let Some(registrations) = registrations.as_mut() else {
-            return;
-        };
-        if !rect.is_finite() || !rect.is_positive() {
-            return;
-        }
-        let entry = Registration {
-            id,
-            rect,
-            radius,
-            role,
-        };
-        if let Some(existing) = registrations.iter_mut().find(|entry| entry.id == id) {
-            *existing = entry;
-        } else {
-            registrations.push(entry);
+fn recycle(mut entries: Vec<Registration>) {
+    entries.clear();
+    ACTIVE.with_borrow_mut(|scope| {
+        if entries.capacity() <= 128 && entries.capacity() > scope.spare.capacity() {
+            scope.spare = entries;
         }
     });
 }
 
-pub(super) fn collect<R>(draw: impl FnOnce() -> R) -> (R, Vec<Registration>) {
-    struct Restore(Option<Vec<Registration>>);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            REGISTRATIONS.with_borrow_mut(|registrations| *registrations = self.0.take());
+struct Scope(bool);
+impl Scope {
+    fn start() -> Self {
+        ACTIVE.with_borrow_mut(|stack| {
+            let buffer = std::mem::take(&mut stack.spare);
+            stack.layers.push(buffer);
+        });
+        Self(true)
+    }
+    fn take(mut self) -> Vec<Registration> {
+        self.0 = false;
+        ACTIVE.with_borrow_mut(|stack| stack.layers.pop().unwrap_or_default())
+    }
+}
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if self.0 {
+            recycle(ACTIVE.with_borrow_mut(|stack| stack.layers.pop().unwrap_or_default()));
         }
     }
+}
 
-    let _restore = Restore(REGISTRATIONS.with_borrow_mut(|slot| slot.replace(Vec::new())));
-    let output = draw();
-    let registrations = REGISTRATIONS.with_borrow_mut(|slot| slot.take().unwrap_or_default());
-    (output, registrations)
+pub(super) fn collect<R>(draw: impl FnOnce() -> R) -> (R, Vec<Registration>) {
+    let scope = Scope::start();
+    let result = draw();
+    (result, scope.take())
+}
+
+pub(crate) fn control(id: Id, rect: Rect, radius: f32, role: ControlRole) {
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    ACTIVE.with_borrow_mut(|stack| {
+        if let Some(entries) = stack.layers.last_mut() {
+            let item = Registration {
+                id,
+                rect,
+                radius,
+                role,
+            };
+            match entries.iter_mut().find(|item| item.id == id) {
+                Some(existing) => *existing = item,
+                None => entries.push(item),
+            }
+        }
+    });
 }
 
 #[derive(Default)]
 pub(super) struct ControlFrame {
     pub(super) count: u32,
-    pub(super) rects: [[f32; 4]; MAX_CONTROLS],
-    pub(super) shapes: [[f32; 4]; MAX_CONTROLS],
-    pub(super) springs: [[f32; 4]; MAX_CONTROLS],
+    pub(super) rects: [[f32; 4]; SLOTS],
+    pub(super) shapes: [[f32; 4]; SLOTS],
+    pub(super) springs: [[f32; 4]; SLOTS],
     pub(super) animating: bool,
 }
 
 #[derive(Clone, Default)]
-struct ControlScales {
+struct Scales {
     pass: u64,
-    entries: [Option<(Id, f32)>; MAX_CONTROLS],
+    items: [Option<(Id, f32)>; SLOTS],
 }
-
-/// 读取最近一帧的缩放，让前景图标跟随同一个弹簧。
+fn scale_key() -> Id {
+    Id::new("material-control-scales")
+}
 pub(crate) fn control_scale(ctx: &Context, id: Id) -> Option<f32> {
     let pass = ctx.cumulative_pass_nr();
-    let scales =
-        ctx.data(|data| data.get_temp::<ControlScales>(Id::new("material-control-scales")))?;
-    if pass.saturating_sub(scales.pass) > 1 {
-        return None;
-    }
-    scales
-        .entries
-        .into_iter()
-        .flatten()
-        .find_map(|(entry_id, scale)| (entry_id == id).then_some(scale))
-}
-
-struct Motion {
-    springs: [Spring; 4],
-    seek_drag: Option<Spring>,
-}
-
-impl Motion {
-    fn advance(
-        &mut self,
-        offset: Vec2,
-        hovered: bool,
-        pressed: bool,
-        dt: f32,
-        stiffness: f32,
-        damping: f32,
-    ) -> bool {
-        let targets = [
-            offset.x,
-            offset.y,
-            u8::from(hovered) as f32,
-            u8::from(pressed) as f32,
-        ];
-        let mut animating = false;
-        for (spring, target) in self.springs.iter_mut().zip(targets) {
-            spring.target = target;
-            spring.tune(stiffness, damping);
-            spring.step(dt);
-            if spring.settled(1.0) {
-                spring.snap(target);
-            } else {
-                animating = true;
-            }
+    ctx.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<Scales>(scale_key());
+        if pass.saturating_sub(cache.pass) > 1 {
+            return None;
         }
-        animating
+        cache
+            .items
+            .iter()
+            .flatten()
+            .find(|(key, _)| *key == id)
+            .map(|(_, value)| *value)
+    })
+}
+
+fn advance(s: &mut Spring, goal: f32, dt: f32, k: f32, z: f32) -> bool {
+    s.target = goal;
+    s.tune(k, z);
+    s.step(dt);
+    if s.settled(1.0) {
+        s.snap(goal);
+        false
+    } else {
+        true
     }
 }
 
+struct State {
+    id: Id,
+    axes: [Spring; 4],
+    scrub: Option<Spring>,
+}
+impl State {
+    fn new(id: Id) -> Self {
+        Self {
+            id,
+            axes: [Spring::new(0.0, 300.0, 0.5); 4],
+            scrub: None,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Controls {
-    motions: IdMap<Motion>,
+    states: Vec<State>,
 }
 
+#[derive(Clone, Copy)]
+struct Tuning {
+    factor: f32,
+    damping: f32,
+    dt: f32,
+}
+impl ControlFrame {
+    fn pack(
+        &mut self,
+        entry: Registration,
+        response: &eframe::egui::Response,
+        state: &mut State,
+        origin: Pos2,
+        ppp: f32,
+        tuning: Tuning,
+    ) -> f32 {
+        let active = response.enabled();
+        let down = active && response.is_pointer_button_down_on();
+        let hover = active && response.hovered();
+        let seek = entry.role == ControlRole::Seek;
+        let nudge = if down && !seek {
+            response
+                .interact_pointer_pos()
+                .map(|p| {
+                    ((p - entry.rect.center()) * 0.14).clamp(Vec2::splat(-3.0), Vec2::splat(3.0))
+                })
+                .unwrap_or_default()
+        } else {
+            Vec2::ZERO
+        };
+        let targets = [nudge.x, nudge.y, hover as u8 as f32, down as u8 as f32];
+        for (axis, target) in state.axes.iter_mut().zip(targets) {
+            self.animating |= advance(
+                axis,
+                target,
+                tuning.dt,
+                300.0 * tuning.factor,
+                tuning.damping,
+            );
+        }
+        let [dx, dy, hot, press] = state.axes.map(|axis| axis.pos);
+        let (magnify, strength, compression) = if seek {
+            let goal =
+                (active && (down || response.clicked() || response.drag_stopped())) as u8 as f32;
+            let spring = state
+                .scrub
+                .get_or_insert_with(|| Spring::new(0.0, 1000.0 * tuning.factor, 1.0));
+            self.animating |= advance(spring, goal, tuning.dt, 1000.0 * tuning.factor, 1.0);
+            let intensity = spring.pos.clamp(0.0, 1.0);
+            (1.0 + 0.9 * intensity, intensity, 0.07)
+        } else {
+            (1.0, press.clamp(0.0, 1.0), 0.14)
+        };
+        let extent = entry.rect.size() * ppp * magnify;
+        let corner = entry.rect.center().to_vec2() * ppp - origin.to_vec2() - 0.5 * extent;
+        let radius = entry.radius.clamp(0.0, 0.5 * entry.rect.size().min_elem());
+        let foreground = 1.0 + tuning.factor * compression * press.clamp(0.0, 1.3);
+        let slot = self.count as usize;
+        self.rects[slot] = [corner.x, corner.y, extent.x, extent.y];
+        self.shapes[slot] = [
+            radius * ppp * magnify,
+            active as u8 as f32,
+            hot.clamp(0.0, 1.0),
+            strength,
+        ];
+        self.springs[slot] = [
+            dx * ppp,
+            dy * ppp,
+            foreground,
+            f32::from(entry.role.shader_tag()),
+        ];
+        self.count += 1;
+        foreground
+    }
+}
 impl Controls {
     pub(super) fn frame(
         &mut self,
         ctx: &Context,
-        mut registrations: Vec<Registration>,
+        mut items: Vec<Registration>,
         ppp: f32,
-        capture_origin_px: Pos2,
+        origin: Pos2,
         dt: f32,
         stiffness: f32,
         damping: f32,
     ) -> ControlFrame {
-        let by_area = |a: &Registration, b: &Registration| b.rect.area().total_cmp(&a.rect.area());
-        if registrations.len() > MAX_CONTROLS {
-            registrations.sort_by(|a, b| {
+        let largest = |a: &Registration, b: &Registration| b.rect.area().total_cmp(&a.rect.area());
+        if items.len() > SLOTS {
+            items.sort_by(|a, b| {
                 b.role
-                    .priority()
-                    .cmp(&a.role.priority())
-                    .then_with(|| by_area(a, b))
+                    .foreground()
+                    .cmp(&a.role.foreground())
+                    .then_with(|| largest(a, b))
             });
-            registrations.truncate(MAX_CONTROLS);
+            items.truncate(SLOTS);
         }
-        // 小控件最后交给着色器，重叠时位于较大的底板上层。
-        registrations.sort_by(by_area);
-        self.motions
-            .retain(|id, _| registrations.iter().any(|entry| entry.id == *id));
-        let mut frame = ControlFrame::default();
-        let mut scales = ControlScales {
+        items.sort_by(largest);
+        self.states.retain(|s| items.iter().any(|r| r.id == s.id));
+        let mut output = ControlFrame::default();
+        let mut cache = Scales {
             pass: ctx.cumulative_pass_nr(),
             ..Default::default()
         };
-        let stiffness_factor = stiffness.clamp(0.2, 3.0);
-        let stiffness = 300.0 * stiffness_factor;
-        let damping = damping.clamp(0.1, 1.0);
-
-        for entry in registrations {
+        let tuning = Tuning {
+            factor: stiffness.clamp(0.2, 3.0),
+            damping: damping.clamp(0.1, 1.0),
+            dt,
+        };
+        for entry in items.iter().copied() {
             let Some(response) = ctx.read_response(entry.id) else {
                 continue;
             };
-            let pressed = response.enabled() && response.is_pointer_button_down_on();
-            let hovered = response.enabled() && response.hovered();
-            let offset = response
-                .interact_pointer_pos()
-                .filter(|_| pressed && entry.role != ControlRole::Seek)
-                .map_or(Vec2::ZERO, |pointer| {
-                    ((pointer - entry.rect.center()) * 0.14)
-                        .clamp(Vec2::splat(-3.0), Vec2::splat(3.0))
+            let index = self
+                .states
+                .iter()
+                .position(|s| s.id == entry.id)
+                .unwrap_or_else(|| {
+                    self.states.push(State::new(entry.id));
+                    self.states.len() - 1
                 });
-            let motion = self.motions.entry(entry.id).or_insert_with(|| Motion {
-                springs: [Spring::new(0.0, stiffness, damping); 4],
-                seek_drag: None,
-            });
-            frame.animating |= motion.advance(offset, hovered, pressed, dt, stiffness, damping);
-            let [x, y, hover, press] = motion.springs.map(|spring| spring.pos);
-            let (drag_scale, press_state, press_scale) = if entry.role == ControlRole::Seek {
-                let drag_stiffness = 1000.0 * stiffness_factor;
-                let drag = motion
-                    .seek_drag
-                    .get_or_insert_with(|| Spring::new(0.0, drag_stiffness, 1.0));
-                drag.tune(drag_stiffness, 1.0);
-                drag.target = u8::from(
-                    response.enabled()
-                        && (pressed || response.clicked() || response.drag_stopped()),
-                ) as f32;
-                drag.step(dt);
-                if drag.settled(1.0) {
-                    drag.snap(drag.target);
-                } else {
-                    frame.animating = true;
-                }
-                let drag = drag.pos.clamp(0.0, 1.0);
-                (1.0 + 0.9 * drag, drag, PRESS_SCALE * 0.5)
-            } else {
-                (1.0, press.clamp(0.0, 1.0), PRESS_SCALE)
-            };
-            let index = frame.count as usize;
-            let rect = Rect::from_center_size(entry.rect.center(), entry.rect.size() * drag_scale);
-            let min = rect.min.to_vec2() * ppp - capture_origin_px.to_vec2();
-            let size = rect.size() * ppp;
-            frame.rects[index] = [min.x, min.y, size.x, size.y];
-            frame.shapes[index] = [
-                entry
-                    .radius
-                    .clamp(0.0, entry.rect.width().min(entry.rect.height()) * 0.5)
-                    * ppp
-                    * drag_scale,
-                u8::from(response.enabled()) as f32,
-                hover.clamp(0.0, 1.0),
-                press_state,
-            ];
-            frame.springs[index] = [
-                x * ppp,
-                y * ppp,
-                1.0 + press_scale * stiffness_factor * press.clamp(0.0, 1.3),
-                entry.role as u8 as f32,
-            ];
-            scales.entries[index] = Some((entry.id, frame.springs[index][2]));
-            frame.count += 1;
+            let slot = output.count as usize;
+            let scale = output.pack(
+                entry,
+                &response,
+                &mut self.states[index],
+                origin,
+                ppp,
+                tuning,
+            );
+            cache.items[slot] = Some((entry.id, scale));
         }
-        ctx.data_mut(|data| {
-            *data.get_temp_mut_or_default(Id::new("material-control-scales")) = scales
-        });
-
-        frame
+        recycle(items);
+        ctx.data_mut(|data| *data.get_temp_mut_or_default(scale_key()) = cache);
+        output
     }
 }
 
@@ -283,110 +354,83 @@ mod tests {
     use eframe::egui::{pos2, vec2, CentralPanel, RawInput, Sense};
 
     #[test]
-    fn registration_is_scoped_and_reentrant() {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(16.0));
-        control(Id::new("outside"), rect, 2.0, ControlRole::Unclassified);
-        let (_, outer) = collect(|| {
-            control(Id::new("outer"), rect, 2.0, ControlRole::Gear);
-            let (_, inner) = collect(|| control(Id::new("inner"), rect, 3.0, ControlRole::Lyric));
-            assert_eq!(inner.len(), 1);
-            assert_eq!(inner[0].id, Id::new("inner"));
-            control(Id::new("outer"), rect, 4.0, ControlRole::Play);
-        });
-        assert_eq!(outer.len(), 1);
-        assert_eq!(outer[0].id, Id::new("outer"));
-        assert_eq!(outer[0].radius, 4.0);
-        assert!(outer[0].role == ControlRole::Play);
-        assert!(collect(|| {}).1.is_empty());
-    }
-
-    #[test]
-    fn keeps_largest_controls_and_uses_physical_capture_origin() {
-        let ctx = Context::default();
-        let mut controls = Controls::default();
-        let _ = ctx.run(RawInput::default(), |ctx| {
-            CentralPanel::default().show(ctx, |ui| {
-                let (_, registrations) = collect(|| {
-                    for width in 1..=20 {
-                        let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(width as f32, 8.0));
-                        let actual = ui.interact(rect, Id::new(width), Sense::click());
-                        control(actual.id, rect, 3.0, ControlRole::Unclassified);
-                    }
-                });
-                let frame =
-                    controls.frame(ctx, registrations, 1.25, pos2(12.0, 4.0), 0.016, 1.0, 0.5);
-                assert_eq!(frame.count, 16);
-                assert_eq!(frame.rects[0], [13.0, 8.5, 25.0, 10.0]);
-                assert_eq!(frame.rects[15][2], 6.25);
-                assert_eq!(frame.shapes[0][0..2], [3.75, 1.0]);
-                assert_eq!(frame.springs[0], [0.0, 0.0, 1.0, 0.0]);
-            });
-        });
-    }
-
-    #[test]
-    fn retains_priority_roles_before_larger_ordinary_controls() {
-        let ctx = Context::default();
-        let mut controls = Controls::default();
-        let important = [
-            ControlRole::Gear,
-            ControlRole::Prev,
-            ControlRole::Play,
-            ControlRole::Next,
-            ControlRole::Volume,
-            ControlRole::NavL,
-            ControlRole::NavR,
-            ControlRole::Seek,
+    fn deployed_shader_roles_keep_their_wire_values() {
+        use ControlRole::*;
+        let protocol = [
+            Unclassified,
+            Gear,
+            Lyric,
+            Prev,
+            Play,
+            Next,
+            Volume,
+            IslandLyrics,
+            NavL,
+            NavR,
+            Seek,
+            Focus,
+            Rest,
+            QuotaAdd,
+            CalAdd,
+            CalAllDay,
+            CalReminder,
+            CalDelete,
+            CalCancel,
+            CalSave,
+            MailSetup,
         ];
+        for (wire, role) in protocol.into_iter().enumerate() {
+            assert_eq!(usize::from(role.shader_tag()), wire, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn nested_registration_does_not_leak_and_duplicate_id_uses_final_geometry() {
+        let id = Id::new("parent");
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(12.0));
+        let (_, list) = collect(|| {
+            control(id, rect, 2.0, ControlRole::Gear);
+            let (_, child) = collect(|| control(id, rect, 3.0, ControlRole::Play));
+            assert_eq!(child[0].radius, 3.0);
+            control(id, rect, 4.0, ControlRole::Volume);
+        });
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].radius, 4.0);
+    }
+
+    #[test]
+    fn priority_controls_survive_uniform_limit_and_scale_expires() {
+        let ctx = Context::default();
+        let mut controls = Controls::default();
         let _ = ctx.run(RawInput::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                let (_, registrations) = collect(|| {
-                    for index in 0..24 {
-                        let width = index as f32 + 1.0;
-                        let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(width, 8.0));
-                        let response = ui.interact(rect, Id::new(index), Sense::click());
-                        let role = important
-                            .get(index)
-                            .copied()
-                            .unwrap_or(ControlRole::Unclassified);
-                        control(response.id, rect, 2.0, role);
+                let (_, items) = collect(|| {
+                    for width in 1..=24 {
+                        let rect = Rect::from_min_size(pos2(8.0, 6.0), vec2(width as f32, 3.0));
+                        let id = Id::new(width);
+                        let _ = ui.interact(rect, id, Sense::click());
+                        control(
+                            id,
+                            rect,
+                            2.0,
+                            if width == 1 {
+                                ControlRole::Seek
+                            } else {
+                                ControlRole::Lyric
+                            },
+                        );
                     }
                 });
-                let frame = controls.frame(ctx, registrations, 1.0, Pos2::ZERO, 0.016, 1.0, 0.5);
+                let frame = controls.frame(ctx, items, 2.0, pos2(3.0, 1.0), 0.016, 1.0, 0.5);
                 assert_eq!(frame.count, 16);
-                assert_eq!(
-                    frame.rects.map(|rect| rect[2]),
-                    [24., 23., 22., 21., 20., 19., 18., 17., 8., 7., 6., 5., 4., 3., 2., 1.]
-                );
-                assert_eq!(
-                    frame.springs.map(|spring| spring[3]),
-                    [0., 0., 0., 0., 0., 0., 0., 0., 10., 9., 8., 6., 5., 4., 3., 1.]
-                );
-                assert_eq!(control_scale(ctx, Id::new(7usize)), Some(1.0));
-                assert_eq!(control_scale(ctx, Id::new(15usize)), None);
+                assert_eq!(frame.rects[0], [13., 11., 48., 6.]);
+                assert_eq!(frame.springs[15][3], 10.0);
+                assert_eq!(control_scale(ctx, Id::new(1)), Some(1.0));
+                assert_eq!(control_scale(ctx, Id::new(2)), None);
             });
         });
         let _ = ctx.run(RawInput::default(), |_| {});
         let _ = ctx.run(RawInput::default(), |_| {});
-        assert_eq!(control_scale(&ctx, Id::new(7usize)), None);
-    }
-
-    #[test]
-    fn a_steady_hover_stops_the_spring_repaint() {
-        let mut motion = Motion {
-            springs: [Spring::new(0.0, 300.0, 0.5); 4],
-            seek_drag: None,
-        };
-        let dt = 1.0 / 60.0;
-        assert!(motion.advance(vec2(2.0, -1.5), true, true, dt, 300.0, 0.5));
-        assert_ne!(motion.springs[0].pos, 0.0);
-        for _ in 0..120 {
-            motion.advance(Vec2::ZERO, true, false, dt, 300.0, 0.5);
-        }
-        assert!(!motion.advance(Vec2::ZERO, true, false, dt, 300.0, 0.5));
-        assert_eq!(
-            motion.springs.map(|spring| spring.pos),
-            [0.0, 0.0, 1.0, 0.0]
-        );
+        assert_eq!(control_scale(&ctx, Id::new(1)), None);
     }
 }

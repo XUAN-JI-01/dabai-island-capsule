@@ -1,7 +1,7 @@
-//! Windows 通知的唤醒信号，事件日志只用来判断何时查询。
-
+//! Waitable signals used by the notification listener. The event log is a change notification only.
+use std::num::NonZeroIsize;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use windows::core::{w, Error, Result, PCWSTR};
+use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::System::EventLog::{
@@ -9,10 +9,9 @@ use windows_sys::Win32::System::EventLog::{
 };
 
 pub(crate) struct NotificationEvent(OwnedHandle);
-
 impl NotificationEvent {
     pub(crate) fn new(manual_reset: bool) -> Result<Self> {
-        let event = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null())? };
+        let event = unsafe { CreateEventW(None, manual_reset, false, None)? };
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(event.0) }))
     }
 
@@ -21,9 +20,7 @@ impl NotificationEvent {
     }
 
     pub(crate) fn signal(&self) {
-        unsafe {
-            let _ = SetEvent(self.handle());
-        }
+        let _ = unsafe { SetEvent(self.handle()) };
     }
 
     pub(crate) fn is_signaled(&self) -> bool {
@@ -31,112 +28,99 @@ impl NotificationEvent {
     }
 }
 
-pub(super) struct NotificationLog {
-    subscription: EVT_HANDLE,
-    ready: NotificationEvent,
+struct Subscription(NonZeroIsize);
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        unsafe {
+            EvtClose(self.0.get());
+        }
+    }
 }
 
+// The API returns event handles, including when the consumer never renders an event.
+// Own every returned slot immediately so even an early error closes what the service supplied.
+#[derive(Default)]
+struct Batch([EVT_HANDLE; 32]);
+impl Drop for Batch {
+    fn drop(&mut self) {
+        for &record in self.0.iter().take_while(|&&value| value != 0) {
+            unsafe {
+                EvtClose(record);
+            }
+        }
+    }
+}
+
+impl Subscription {
+    fn discard_ready(&self) -> Result<usize> {
+        let mut batch = Batch::default();
+        let mut received = 0;
+        let ok = unsafe {
+            EvtNext(
+                self.0.get(),
+                batch.0.len() as u32,
+                batch.0.as_mut_ptr(),
+                0,
+                0,
+                &mut received,
+            )
+        };
+        if ok != 0 {
+            return Ok(received as usize);
+        }
+        let cause = Error::from_win32();
+        if cause.code() == ERROR_NO_MORE_ITEMS.to_hresult()
+            || cause.code() == ERROR_TIMEOUT.to_hresult()
+        {
+            Ok(0)
+        } else {
+            Err(cause)
+        }
+    }
+}
+
+pub(super) struct NotificationLog {
+    subscription: Subscription, // Drop the subscription before closing its waitable signal.
+    ready: NotificationEvent,
+}
 impl NotificationLog {
     pub(super) fn subscribe() -> Result<Self> {
         let ready = NotificationEvent::new(true)?;
-        // 仅关注 Toast 送达、取消和清除，排除读取过程可能伴随的端点清理事件。
-        let subscription = unsafe {
-            EvtSubscribe(
-                0,
-                ready.handle().0,
+        let handle = unsafe {
+            EvtSubscribe(0,ready.handle().0,
                 w!("Microsoft-Windows-PushNotification-Platform/Operational").as_ptr(),
                 w!("*[System[(EventID=3052 or EventID=3054 or EventID=3055 or EventID=3056 or EventID=3153)]]").as_ptr(),
-                0,
-                std::ptr::null(),
-                None,
-                EvtSubscribeToFutureEvents,
-            )
+                0,std::ptr::null(),None,EvtSubscribeToFutureEvents)
         };
-        if subscription == 0 {
-            return Err(Error::from_win32());
-        }
         let log = Self {
-            subscription,
+            subscription: Subscription(NonZeroIsize::new(handle).ok_or_else(Error::from_win32)?),
             ready,
         };
-        // EvtNext 读到队列为空后，Windows 才会为后续事件置位通知信号。
         log.drain()?;
         Ok(log)
     }
-
     pub(super) fn event(&self) -> HANDLE {
         self.ready.handle()
     }
 
     pub(super) fn drain(&self) -> Result<bool> {
-        // 先复位再读取，以免覆盖读取期间到达的新事件信号。
+        // Reset first: an arrival between the last EvtNext and the consumer's wait remains signaled.
         unsafe {
             ResetEvent(self.event())?;
         }
-        let mut changed = false;
-        for _ in 0..4 {
-            let mut events = [0; 16];
-            let mut count = 0;
-            if unsafe {
-                EvtNext(
-                    self.subscription,
-                    events.len() as u32,
-                    events.as_mut_ptr(),
-                    0,
-                    0,
-                    &mut count,
-                )
-            } == 0
-            {
-                let error = Error::from_win32();
-                return if [ERROR_NO_MORE_ITEMS.to_hresult(), ERROR_TIMEOUT.to_hresult()]
-                    .contains(&error.code())
-                {
-                    Ok(changed)
-                } else {
-                    Err(error)
-                };
+        let mut total = 0;
+        loop {
+            let available = self.subscription.discard_ready()?;
+            if available == 0 {
+                return Ok(total != 0);
             }
-            for &event in &events[..count as usize] {
-                unsafe {
-                    let _ = EvtClose(event);
-                }
+            total += available;
+            if total >= 64 {
+                self.ready.signal();
+                return Ok(true);
             }
-            changed |= count != 0;
-            if count == 0 {
-                return Ok(changed);
-            }
-        }
-        // 限制单次处理量，让停止信号能及时被处理，剩余事件留给下一次唤醒。
-        self.ready.signal();
-        Ok(changed)
-    }
-}
-
-impl Drop for NotificationLog {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = EvtClose(self.subscription);
         }
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notification_wake_events_keep_stop_and_coalesce_wakes() {
-        let stop = NotificationEvent::new(true).unwrap();
-        assert!(!stop.is_signaled());
-        stop.signal();
-        assert!(stop.is_signaled());
-        assert!(stop.is_signaled());
-
-        let wake = NotificationEvent::new(false).unwrap();
-        wake.signal();
-        wake.signal();
-        assert!(wake.is_signaled());
-        assert!(!wake.is_signaled());
-    }
-}
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compat_v305/notification_wake.rs"));

@@ -1,127 +1,321 @@
-//! 系统跳转不可用时，定位播放器自己的进度控件并向该窗口发送消息。
-use windows::{core::{Interface,VARIANT},Win32::{Foundation::*,System::{Com::*,Threading::*},UI::{Accessibility::*,WindowsAndMessaging::*},Graphics::Gdi::ScreenToClient}};
-use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext,DPI_AWARENESS_CONTEXT,DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+//! Seek in a published accessibility control when the media session lacks transport support.
+use windows::{
+    core::{Interface, VARIANT},
+    Win32::{
+        Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::ScreenToClient,
+        System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::{
+            Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::IsWindowEnabled,
+            WindowsAndMessaging::*,
+        },
+    },
+};
 
-struct DpiContext(DPI_AWARENESS_CONTEXT);
-impl Drop for DpiContext{fn drop(&mut self){if !self.0.0.is_null(){unsafe{SetThreadDpiAwarenessContext(self.0);}}}}
+use super::player_process;
 
-fn seconds(text:&str)->Option<f64>{
-    let parts=text.trim().split(':').map(str::parse::<u32>).collect::<Result<Vec<_>,_>>().ok()?;
-    match parts.as_slice(){[m,s] if *s<60=>Some((m*60+s)as f64),[h,m,s] if *m<60&&*s<60=>Some((h*3600+m*60+s)as f64),_=>None}
+fn seconds(label: &str) -> Option<f64> {
+    let mut parts = label.trim().rsplit(':');
+    let parse = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+            .map(f64::from)
+    };
+    let ss = parse(parts.next()?)?;
+    let mm = parse(parts.next()?)?;
+    let hh = match parts.next() {
+        Some(hours) if mm < 60.0 => parse(hours)?,
+        Some(_) => return None,
+        None => 0.0,
+    };
+    (ss < 60.0 && parts.next().is_none()).then_some(3600.0 * hh + 60.0 * mm + ss)
 }
 
-fn point(rect:RECT,position:f64,duration:f64,inset:f64)->Option<POINT>{
-    let width=(rect.right-rect.left)as f64;
-    if !position.is_finite() || !duration.is_finite() || duration<=0.0 || position<0.0 || position>duration
-        || width<=inset*2.0+10.0 || rect.bottom<=rect.top{return None;}
-    Some(POINT{x:((rect.left as f64+inset+(width-2.0*inset)*position/duration).round()as i32).min(rect.right-1),y:rect.top+(rect.bottom-rect.top)/2})
-}
-
-unsafe fn matches_player(hwnd:HWND,source:&str)->bool{
-    let mut pid=0;GetWindowThreadProcessId(hwnd,Some(&mut pid));
-    let Ok(process)=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid)else{return false;};
-    let mut name=[0u16;32768];let mut len=name.len()as u32;
-    let result=QueryFullProcessImageNameW(process,PROCESS_NAME_WIN32,windows::core::PWSTR(name.as_mut_ptr()),&mut len);
-    let _=CloseHandle(process);
-    result.is_ok() && String::from_utf16_lossy(&name[..len as usize]).rsplit('\\').next().is_some_and(|name|name.eq_ignore_ascii_case(source))
-}
-
-unsafe fn window(source:&str)->Option<HWND>{
-    struct Search<'a>{source:&'a str,apple:bool,found:Option<HWND>}
-    unsafe extern "system" fn visit(hwnd:HWND,param:LPARAM)->BOOL{
-        let search=&mut *(param.0 as *mut Search<'_>);
-        let mut name=[0u16;80];let n=if search.apple{GetWindowTextW(hwnd,&mut name)}else{GetClassNameW(hwnd,&mut name)};
-        let name=String::from_utf16_lossy(&name[..n.max(0)as usize]);
-        if name==(if search.apple{"Apple Music"}else{"TXGuiFoundation"}) && IsWindowVisible(hwnd).as_bool() && GetWindow(hwnd,GW_OWNER).is_err() && GetWindowTextLengthW(hwnd)>0 && matches_player(hwnd,search.source){search.found=Some(hwnd);return BOOL(0);}
-        BOOL(1)
+fn point(bounds: RECT, position: f64, duration: f64, inset: f64) -> Option<POINT> {
+    if !duration.is_finite()
+        || duration <= 0.0
+        || !(0.0..=duration).contains(&position)
+        || !inset.is_finite()
+        || inset < 0.0
+        || bounds.bottom <= bounds.top
+    {
+        return None;
     }
-    let apple=super::apple_music::is_source(source);
-    let mut search=Search{source:if apple{"AppleMusic.exe"}else{source},apple,found:None};let _=EnumWindows(Some(visit),LPARAM(&mut search as *mut _ as isize));search.found
+    let width = f64::from(bounds.right) - f64::from(bounds.left);
+    let travel = width - 2.0 * inset;
+    if travel <= 10.0 {
+        return None;
+    }
+    let x = f64::from(bounds.left) + inset + travel * (position / duration);
+    Some(POINT {
+        x: (x.round() as i32).min(bounds.right - 1),
+        y: (i64::from(bounds.top) + (i64::from(bounds.bottom) - i64::from(bounds.top)) / 2) as i32,
+    })
 }
 
-unsafe fn qq_bar(ui:&IUIAutomation,root:&IUIAutomationElement,duration:f64)->Option<IUIAutomationElement>{
-    let condition=ui.CreatePropertyCondition(UIA_ControlTypePropertyId,&VARIANT::from(UIA_TextControlTypeId.0)).ok()?;
-    let texts=root.FindAll(TreeScope_Descendants,&condition).ok()?;
-    let walker=ui.ControlViewWalker().ok()?;let all=ui.CreateTrueCondition().ok()?;
-    for i in 0..texts.Length().ok()? {
-        let text=texts.GetElement(i).ok()?;
-        if !seconds(&text.CurrentName().ok()?.to_string()).is_some_and(|v|(v-duration).abs()<1.5){continue;}
-        let parent=walker.GetParentElement(&text).ok()?;
-        let children=parent.FindAll(TreeScope_Children,&all).ok()?;
-        if children.Length().ok()?!=3{continue;}
-        let first=children.GetElement(0).ok()?;let last=children.GetElement(2).ok()?;
-        if seconds(&first.CurrentName().ok()?.to_string()).is_none() || !ui.CompareElements(&last,&text).ok()?.as_bool(){continue;}
-        let bar=children.GetElement(1).ok()?;
-        let r=bar.CurrentBoundingRectangle().ok()?;
-        let left=first.CurrentBoundingRectangle().ok()?;let right=last.CurrentBoundingRectangle().ok()?;
-        if r.left>=left.right && r.right<=right.left && r.bottom-r.top<=60 && r.right-r.left>40{return Some(bar);}
+#[derive(Copy, Clone, PartialEq)]
+enum Player {
+    Qq,
+    Apple,
+}
+impl Player {
+    fn from_id(source: &str) -> Option<Self> {
+        if super::is_qqmusic(source) {
+            return Some(Self::Qq);
+        }
+        super::apple_music::is_source(source).then_some(Self::Apple)
+    }
+    unsafe fn accepts_window(self, window: HWND) -> bool {
+        if !IsWindowVisible(window).as_bool()
+            || GetWindow(window, GW_OWNER).is_ok()
+            || GetWindowTextLengthW(window) <= 0
+        {
+            return false;
+        }
+        let mut buffer = [0u16; 100];
+        let (count, selector, executable) = match self {
+            Self::Apple => (
+                GetWindowTextW(window, &mut buffer),
+                "Apple Music",
+                "AppleMusic.exe",
+            ),
+            Self::Qq => (
+                GetClassNameW(window, &mut buffer),
+                "TXGuiFoundation",
+                "QQMusic.exe",
+            ),
+        };
+        if count <= 0
+            || !buffer[..count as usize]
+                .iter()
+                .copied()
+                .eq(selector.encode_utf16())
+        {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        player_process::image_is(pid, executable)
+    }
+    unsafe fn window(self) -> Option<HWND> {
+        struct Search {
+            player: Player,
+            window: Option<HWND>,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+            let search = &mut *(param.0 as *mut Search);
+            if search.player.accepts_window(hwnd) {
+                search.window = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut search = Search {
+            player: self,
+            window: None,
+        };
+        let _ = EnumWindows(Some(visit), LPARAM(std::ptr::addr_of_mut!(search) as isize));
+        search
+            .window
+            .filter(|window| IsWindowEnabled(*window).as_bool())
+    }
+}
+
+unsafe fn qq_timeline(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    duration: f64,
+) -> Option<RECT> {
+    let condition = ui
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TextControlTypeId.0),
+        )
+        .ok()?;
+    let labels = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+    let walker = ui.ControlViewWalker().ok()?;
+    let any_child = ui.CreateTrueCondition().ok()?;
+    // The QQ transport exposes elapsed time, timeline, and total time as adjacent siblings.
+    for index in 0..labels.Length().ok()? {
+        let Ok(total) = labels.GetElement(index) else {
+            continue;
+        };
+        let time =
+            |element: &IUIAutomationElement| seconds(&element.CurrentName().ok()?.to_string());
+        if !time(&total).is_some_and(|seconds| (seconds - duration).abs() < 1.5) {
+            continue;
+        }
+        let Ok(container) = walker.GetParentElement(&total) else {
+            continue;
+        };
+        let Ok(children) = container.FindAll(TreeScope_Children, &any_child) else {
+            continue;
+        };
+        if children.Length().ok() != Some(3) {
+            continue;
+        }
+        let (Ok(elapsed), Ok(timeline), Ok(end)) = (
+            children.GetElement(0),
+            children.GetElement(1),
+            children.GetElement(2),
+        ) else {
+            continue;
+        };
+        if time(&elapsed).is_none()
+            || !ui
+                .CompareElements(&end, &total)
+                .is_ok_and(|same| same.as_bool())
+        {
+            continue;
+        }
+        let (Ok(left), Ok(bounds), Ok(right)) = (
+            elapsed.CurrentBoundingRectangle(),
+            timeline.CurrentBoundingRectangle(),
+            total.CurrentBoundingRectangle(),
+        ) else {
+            continue;
+        };
+        if left.right <= bounds.left
+            && bounds.right <= right.left
+            && bounds.right.saturating_sub(bounds.left) > 40
+            && (1..=60).contains(&bounds.bottom.saturating_sub(bounds.top))
+        {
+            return Some(bounds);
+        }
     }
     None
 }
 
-unsafe fn automation()->Option<IUIAutomation>{
-    let ui:IUIAutomation=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER).ok()?;
-    if let Ok(timed)=ui.cast::<IUIAutomation2>(){let _=timed.SetConnectionTimeout(800);let _=timed.SetTransactionTimeout(800);}
-    Some(ui)
+unsafe fn set_apple_position(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    position: f64,
+    duration: f64,
+) -> Option<()> {
+    let id = ui
+        .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("LCDScrubber"))
+        .ok()?;
+    let element = root.FindFirst(TreeScope_Descendants, &id).ok()?;
+    let range: IUIAutomationRangeValuePattern = element
+        .GetCurrentPattern(UIA_RangeValuePatternId)
+        .ok()?
+        .cast()
+        .ok()?;
+    let minimum = range.CurrentMinimum().ok()?;
+    let maximum = range.CurrentMaximum().ok()?;
+    if range.CurrentIsReadOnly().ok()?.as_bool()
+        || minimum != 0.0
+        || !maximum.is_finite()
+        || (maximum - duration).abs() >= 1.5
+        || !(minimum..=maximum).contains(&range.CurrentValue().ok()?)
+        || !(minimum..=maximum).contains(&position)
+    {
+        return None;
+    }
+    range.SetValue(position).ok()
 }
-unsafe fn apple_bar(ui:&IUIAutomation,root:&IUIAutomationElement)->Option<IUIAutomationRangeValuePattern>{
-    let condition=ui.CreatePropertyCondition(UIA_AutomationIdPropertyId,&VARIANT::from("LCDScrubber")).ok()?;
-    root.FindFirst(TreeScope_Descendants,&condition).ok()?.GetCurrentPattern(UIA_RangeValuePatternId).ok()?.cast().ok()
+
+unsafe fn click_bar(window: HWND, mut screen: POINT) -> Option<()> {
+    if !ScreenToClient(window, &mut screen).as_bool()
+        || screen.x < 0
+        || screen.y < 0
+        || screen.x > i16::MAX.into()
+        || screen.y > i16::MAX.into()
+    {
+        return None;
+    }
+    let mut rect = RECT::default();
+    GetClientRect(window, &mut rect).ok()?;
+    if !IsIconic(window).as_bool() && (screen.x >= rect.right || screen.y >= rect.bottom) {
+        return None;
+    }
+    let coords = LPARAM(((screen.y as u32) << 16 | screen.x as u32) as isize);
+    let send = |event, keys| {
+        SendMessageTimeoutW(
+            window,
+            event,
+            WPARAM(keys),
+            coords,
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            500,
+            None,
+        )
+        .0 != 0
+    };
+    if !send(WM_MOUSEMOVE, 0) {
+        return None;
+    }
+    let pressed = send(WM_LBUTTONDOWN, 1);
+    let released = send(WM_LBUTTONUP, 0);
+    (pressed && released).then_some(())
 }
-fn apple_value(range:&IUIAutomationRangeValuePattern,duration:f64)->Option<(f64,f64)>{
-    unsafe {
-        let (min,max,value)=(range.CurrentMinimum().ok()?,range.CurrentMaximum().ok()?,range.CurrentValue().ok()?);
-        (duration.is_finite() && duration>0.0 && min==0.0 && max.is_finite() && (max-duration).abs()<1.5
-            && value.is_finite() && (min..=max).contains(&value)).then_some((value,max))
+
+struct DpiScope(DPI_AWARENESS_CONTEXT);
+impl Drop for DpiScope {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
     }
 }
-pub(super) fn seek(source:&str,position:f64,duration:f64)->bool{
-    let apple=super::apple_music::is_source(source);
-    if !apple && !super::is_qqmusic(source){return false;}
-    // 窗口按进程映像名核对：新版的会话身份名（Tencent.QQMusic）不是文件名，统一换成 QQMusic.exe。
-    let source=if apple {source} else {"QQMusic.exe"};
-    unsafe { (||->Option<()> {
-        let _dpi=DpiContext(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
-        let hwnd=window(source)?;
-        if !IsWindowEnabled(hwnd).as_bool(){return None;}
-        let ui=automation()?;
-        let root=ui.ElementFromHandle(hwnd).ok()?;
-        if apple {
-            let range=apple_bar(&ui,&root)?;let (_,max)=apple_value(&range,duration)?;
-            if range.CurrentIsReadOnly().ok()?.as_bool() || !position.is_finite() || !(0.0..=max).contains(&position){return None;}
-            // 直接设置原生滑块；无需移动鼠标、激活窗口或扫描歌词区域。
-            return range.SetValue(position).ok();
+pub(super) fn seek(source: &str, position: f64, duration: f64) -> bool {
+    let Some(player) = Player::from_id(source) else {
+        return false;
+    };
+    if !duration.is_finite() || duration <= 0.0 || !(0.0..=duration).contains(&position) {
+        return false;
+    }
+    let run = || unsafe {
+        let _dpi = DpiScope(SetThreadDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ));
+        let window = player.window()?;
+        let ui: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(timeouts) = ui.cast::<IUIAutomation2>() {
+            let _ = timeouts.SetConnectionTimeout(800);
+            let _ = timeouts.SetTransactionTimeout(800);
         }
-        let bar=qq_bar(&ui,&root,duration)?;
-        let target=hwnd;
-        // 坐标来自无障碍控件，不依赖窗口位置；不移动鼠标，也不激活播放器。
-        let mut p=point(bar.CurrentBoundingRectangle().ok()?,position,duration,5.0)?;
-        if !ScreenToClient(target,&mut p).as_bool(){return None;}
-        let mut client=RECT::default();GetClientRect(target,&mut client).ok()?;
-        if p.x<0 || p.y<0 || (!IsIconic(hwnd).as_bool() && (p.x>=client.right || p.y>=client.bottom)){return None;}
-        let lp=LPARAM(((p.y as u32&0xffff)<<16 | (p.x as u32&0xffff))as isize);
-        let send=|msg,buttons|SendMessageTimeoutW(target,msg,WPARAM(buttons),lp,SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,500,None).0!=0;
-        if !send(WM_MOUSEMOVE,0){return None;}
-        let down=send(WM_LBUTTONDOWN,1);
-        let up=send(WM_LBUTTONUP,0);
-        (down&&up).then_some(())
-    })().is_some() }
+        let root = ui.ElementFromHandle(window).ok()?;
+        match player {
+            Player::Apple => set_apple_position(&ui, &root, position, duration),
+            Player::Qq => click_bar(
+                window,
+                point(qq_timeline(&ui, &root, duration)?, position, duration, 5.0)?,
+            ),
+        }
+    };
+    run().is_some()
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
-    #[test] fn progress_coordinates_follow_control_bounds_and_reject_invalid_input(){
-        for left in [-31000,100,2300]{let r=RECT{left,top:500,right:left+260,bottom:524};
-            assert_eq!(point(r,0.0,200.0,5.0).unwrap().x,left+5);
-            assert_eq!(point(r,100.0,200.0,5.0).unwrap().x,left+130);
-            assert_eq!(point(r,200.0,200.0,5.0).unwrap().x,left+255);
-            assert_eq!(point(r,200.0,200.0,0.0).unwrap().x,r.right-1);
-            for p in [f64::NAN,-1.0,201.0]{assert!(point(r,p,200.0,5.0).is_none());}
-            assert!(point(r,0.0,0.0,5.0).is_none());
+    #[test]
+    fn progress_coordinates_follow_control_bounds_and_reject_invalid_input() {
+        for left in [-31000, 100, 2300] {
+            let r = RECT {
+                left,
+                top: 500,
+                right: left + 260,
+                bottom: 524,
+            };
+            assert_eq!(point(r, 0.0, 200.0, 5.0).unwrap().x, left + 5);
+            assert_eq!(point(r, 100.0, 200.0, 5.0).unwrap().x, left + 130);
+            assert_eq!(point(r, 200.0, 200.0, 5.0).unwrap().x, left + 255);
+            assert_eq!(point(r, 200.0, 200.0, 0.0).unwrap().x, r.right - 1);
+            for p in [f64::NAN, -1.0, 201.0] {
+                assert!(point(r, p, 200.0, 5.0).is_none());
+            }
+            assert!(point(r, 0.0, 0.0, 5.0).is_none());
         }
-        assert_eq!(seconds(" 04:41"),Some(281.0));assert_eq!(seconds("01:02:03"),Some(3723.0));
-        for text in ["播放","04:99","", "1:2:3:4"]{assert!(seconds(text).is_none());}
+        assert_eq!(seconds(" 04:41"), Some(281.0));
+        assert_eq!(seconds("01:02:03"), Some(3723.0));
+        for text in ["播放", "04:99", "", "1:2:3:4"] {
+            assert!(seconds(text).is_none());
+        }
     }
 }

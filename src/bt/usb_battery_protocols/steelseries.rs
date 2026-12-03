@@ -1,137 +1,115 @@
-//! SteelSeries Arctis Nova 7 原配接收器与 Nova Elite 基站的电量查询。
-//!
-//! 字段和 Windows 真机回包参考 HaloBattery 1.17.0（MIT）。完整许可见 THIRD_PARTY_NOTICES.txt。
-//! https://github.com/HeyOkay/HaloBattery/blob/v1.17.0/tests/test_steelseries.py
-//! https://github.com/HeyOkay/HaloBattery/blob/v1.17.0/providers/steelseries_elite.py
-//! https://github.com/HeyOkay/HaloBattery/issues/138
+//! Arctis status reports. Hardware field reference: HaloBattery's published
+//! Nova 7 and Elite captures, https://github.com/HeyOkay/HaloBattery/tree/v1.17.0
+use super::channel::{deadline, open, reading, receive, Reading};
 
-use super::super::usb_hid;
-use std::time::{Duration, Instant};
-
-const COMMAND: u8 = 0xb0;
-const TIMEOUT: Duration = Duration::from_millis(600);
-
-pub(super) fn read_nova_7(instance: &str) -> Option<(u8, Option<bool>)> {
-    let report = query(instance, 0, 4)?;
-    parse_nova_7(&report)
+#[derive(Clone, Copy)]
+enum Receiver {
+    Nova7,
+    Elite,
 }
 
-pub(super) fn read_nova_elite(instance: &str) -> Option<(u8, Option<bool>)> {
-    let report = query(instance, 1, 16)?;
-    parse_nova_elite(&report)
-}
-
-fn query(instance: &str, report_id: u8, min_reply_len: usize) -> Option<Vec<u8>> {
-    let mut candidates = usb_hid::collections(instance).into_iter().filter(|c| {
-        c.interface == Some(3)
-            && (c.usage_page, c.usage) == (0xffc0, 0x0001)
-            && c.input_len >= min_reply_len
-            && c.supports_report(report_id, true)
-            && (c.supports_report(report_id, false)
-                || report_id == 0 && c.supports_report(COMMAND, false))
-    });
-    let collection = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
-    let mut handle = collection.open()?;
-    let deadline = Instant::now() + TIMEOUT;
-    let request = [report_id, COMMAND];
-    if !handle.write(&request, deadline) {
-        return None;
-    }
-    while let Some(report) = handle.read(deadline) {
-        let has_reply = if report_id == 0 {
-            unnumbered_report(&report).first() == Some(&COMMAND)
-        } else {
-            report.starts_with(&request)
-        };
-        if has_reply {
-            return Some(report);
+impl Receiver {
+    fn report(self) -> u8 {
+        match self {
+            Self::Nova7 => 0,
+            Self::Elite => 1,
         }
     }
-    None
-}
 
-fn unnumbered_report(report: &[u8]) -> &[u8] {
-    report.strip_prefix(&[0]).unwrap_or(report)
-}
-
-fn parse_nova_7(report: &[u8]) -> Option<(u8, Option<bool>)> {
-    let &[COMMAND, 0x03, level, state, ..] = unnumbered_report(report) else {
-        return None;
-    };
-    let charging = match state {
-        0x01 | 0x02 => true,
-        0x03 => false,
-        _ => return None,
-    };
-    (level <= 100).then_some((level, Some(charging)))
-}
-
-fn parse_nova_elite(report: &[u8]) -> Option<(u8, Option<bool>)> {
-    if report.len() < 16 || !report.starts_with(&[1, COMMAND]) {
-        return None;
+    fn decode(self, data: &[u8]) -> Option<Reading> {
+        match self {
+            Self::Nova7 => {
+                let data = data.strip_prefix(&[0]).unwrap_or(data);
+                let payload = data.strip_prefix(&[0xb0, 3])?;
+                let charging = match payload.get(1)? {
+                    1 | 2 => true,
+                    3 => false,
+                    _ => return None,
+                };
+                reading(payload[0], Some(charging))
+            }
+            Self::Elite => {
+                // An offline base still reports a cached percentage, including zero.
+                let payload = data.strip_prefix(&[1, 0xb0])?;
+                let (&link, &power) = (payload.get(12)?, payload.get(13)?);
+                if ![2, 8].contains(&link) {
+                    return None;
+                }
+                reading(
+                    payload[4],
+                    match power {
+                        2 => Some(true),
+                        8 => Some(false),
+                        _ => None,
+                    },
+                )
+            }
+        }
     }
-    let level = report[6];
-    // 真机关机时仍回状态 0x04 和电量 0。只有通电连接状态下的电量才有效。
-    if level > 100 || !matches!(report[14], 0x02 | 0x08) {
-        return None;
+
+    fn poll(self, instance: &str) -> Option<Reading> {
+        let id = self.report();
+        let min_input = match self {
+            Self::Nova7 => 4,
+            Self::Elite => 16,
+        };
+        let mut device = open(instance, |c| {
+            let input = c.supports_report(id, false) || (id == 0 && c.supports_report(0xb0, false));
+            c.interface == Some(3)
+                && c.usage_page == 0xffc0
+                && c.usage == 1
+                && c.input_len >= min_input
+                && c.supports_report(id, true)
+                && input
+        })?;
+        let until = deadline(600);
+        device.write(&[id, 0xb0], until).then_some(())?;
+        receive(&mut device, until, |bytes| self.decode(bytes))
     }
-    let charging = match report[15] {
-        0x02 => Some(true),
-        0x08 => Some(false),
-        _ => None,
-    };
-    Some((level, charging))
+}
+
+pub(super) fn read_nova_7(instance: &str) -> Option<Reading> {
+    Receiver::Nova7.poll(instance)
+}
+pub(super) fn read_nova_elite(instance: &str) -> Option<Reading> {
+    Receiver::Elite.poll(instance)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn nova_7_reads_captured_percent_and_charging_only_while_linked() {
-        let on_battery = [0xb0, 0x03, 0x49, 0x03, 0x1e, 0x64, 0, 0];
-        let charging_with_report_id = [0, 0xb0, 0x03, 0x45, 0x01, 0x22, 0x64, 0, 0];
-        assert_eq!(parse_nova_7(&on_battery), Some((73, Some(false))));
-        assert_eq!(
-            parse_nova_7(&charging_with_report_id),
-            Some((69, Some(true)))
-        );
-        assert_eq!(parse_nova_7(&[0xb0, 0x02, 0x49, 0x00]), None);
-        assert_eq!(parse_nova_7(&[0xb0, 0x02, 0x49, 0x03]), None);
-        assert_eq!(parse_nova_7(&[0xb0, 0x03, 0, 0x03]), Some((0, Some(false))));
-        assert_eq!(parse_nova_7(&[0xb0, 0x03, 101, 0x03]), None);
-        assert_eq!(parse_nova_7(&[0xb0, 0x03, 73, 0xff]), None);
-        assert_eq!(parse_nova_7(&[0x01, 0x00, 0x63, 0x02]), None);
-        assert_eq!(parse_nova_7(&on_battery[..3]), None);
+    fn nova7_handles_windows_report_padding_and_requires_an_active_link() {
+        for level in [0, 36, 100, 255] {
+            for (power, expected) in [
+                (1, Some(true)),
+                (2, Some(true)),
+                (3, Some(false)),
+                (0, None),
+            ] {
+                let native = [0xb0, 3, level, power];
+                let padded = [0, 0xb0, 3, level, power];
+                let want = expected.and_then(|b| reading(level, Some(b)));
+                assert_eq!(Receiver::Nova7.decode(&native), want);
+                assert_eq!(Receiver::Nova7.decode(&padded), want);
+                assert!(Receiver::Nova7.decode(&native[..3]).is_none());
+            }
+        }
     }
-
     #[test]
-    fn nova_elite_reads_captured_headset_report_and_suppresses_offline_zero() {
-        let charging = [
-            0x01, 0xb0, 0, 0, 1, 0, 0x1e, 0x64, 8, 0, 2, 3, 5, 0, 8, 2, 3,
-        ];
-        let switched_off = [0x01, 0xb0, 0, 0, 1, 0, 0, 0x64, 8, 0, 2, 3, 5, 0, 4, 1, 3];
-        assert_eq!(parse_nova_elite(&charging), Some((30, Some(true))));
-        assert_eq!(parse_nova_elite(&switched_off), None);
-        assert_eq!(parse_nova_elite(&charging[..15]), None);
-
-        let mut report = charging;
-        report[15] = 8;
-        assert_eq!(parse_nova_elite(&report), Some((30, Some(false))));
-        report[6] = 0;
-        assert_eq!(parse_nova_elite(&report), Some((0, Some(false))));
-        report[14] = 1;
-        assert_eq!(parse_nova_elite(&report), None);
-        report[14] = 8;
-        report[6] = 101;
-        assert_eq!(parse_nova_elite(&report), None);
-        report[6] = 31;
-        report[15] = 0xff;
-        assert_eq!(parse_nova_elite(&report), Some((31, None)));
-        report[1] = 0xb7;
-        assert_eq!(parse_nova_elite(&report), None);
+    fn an_offline_elite_base_and_a_flat_battery_are_distinct() {
+        let mut frame = [0; 16];
+        frame[..2].copy_from_slice(&[1, 0xb0]);
+        for link in 0..=10 {
+            frame[14] = link;
+            for (raw, charge) in [(2, Some(true)), (8, Some(false)), (3, None)] {
+                frame[15] = raw;
+                assert_eq!(
+                    Receiver::Elite.decode(&frame),
+                    [2, 8].contains(&link).then_some((0, charge))
+                );
+            }
+        }
+        assert!(Receiver::Elite.decode(&frame[..15]).is_none());
     }
 }

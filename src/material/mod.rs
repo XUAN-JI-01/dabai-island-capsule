@@ -5,17 +5,21 @@ mod controls;
 mod pipeline;
 pub use backdrop::{Backdrop, CleanPlate, Geometry, ScreenRect};
 pub(crate) use controls::{control, control_scale, ControlRole};
-#[cfg(feature = "sdk-js")]
-pub(crate) use pipeline::validate_plugin_shader;
 
-use std::sync::Arc;
+mod options;
+mod plan;
+mod scene;
+pub(crate) use options::LIQUID_SHADER;
+pub use options::{Appearance, Builtin, Options};
+use plan::{Cadence, Motion};
+pub(crate) use scene::Layer;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Pos2, Rect};
+use eframe::egui::{self, Pos2};
 
-use crate::{app::FrameOut, model::Dock};
+use crate::app::FrameOut;
 use controls::{Controls, Registration};
-use pipeline::{Frame, Pipeline};
+use pipeline::Pipeline;
 
 pub const FALLBACK_ARG: &str = "--material-fallback";
 
@@ -37,21 +41,18 @@ pub fn configure_startup(
 }
 
 pub fn take_startup_failure() -> Option<String> {
-    let error = eframe::egui_wgpu::winit::take_direct_composition_error();
-    if let Some(error) = &error {
-        log(&format!("透明交换链初始化失败，退回普通绘制：{error}"));
-    }
-    error
+    eframe::egui_wgpu::winit::take_direct_composition_error()
+        .inspect(|reason| log(&format!("透明交换链初始化失败，退回普通绘制：{reason}")))
 }
 
 pub fn report_run_failure(result: &eframe::Result<()>) -> bool {
-    let _ = take_startup_failure();
-    if let Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(error))) = result
-    {
-        log(&format!("透明交换链运行失败，退回普通绘制：{error}"));
-        true
-    } else {
-        false
+    take_startup_failure();
+    match result {
+        Err(eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::DirectComposition(reason))) => {
+            log(&format!("透明交换链运行失败，退回普通绘制：{reason}"));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -63,236 +64,93 @@ fn log(message: &str) {
     );
 }
 
-pub struct Builtin { pub id:&'static str, pub source:&'static str, pub options:Options }
-
-pub(crate) const LIQUID_SHADER: &str = include_str!("capsule.wgsl");
-impl Builtin {
-    pub fn liquid() -> Self {
-        Self {
-            id: "dabai.capsule-optics",
-            source: LIQUID_SHADER,
-            options: Options {
-                shadow: Some(1.0),
-                glass_foreground: true,
-                ..Options::default()
-            },
-        }
-    }
-}
-#[derive(Clone)]
-pub struct Options {
-    pub controls: bool,
-    pub stiffness: f32,
-    pub damping: f32,
-    pub params: [f32; 32],
-    pub shadow: Option<f32>,
-    pub glass_foreground: bool,
-}
-
-#[cfg(feature = "sdk-js")]
-impl From<&crate::sdk_spike::local::MaterialSpec<'_>> for Options {
-    fn from(spec: &crate::sdk_spike::local::MaterialSpec<'_>) -> Self {
-        Self {
-            controls: spec.controls,
-            stiffness: spec.stiffness,
-            damping: spec.damping,
-            params: spec.params,
-            shadow: spec.shadow,
-            glass_foreground: spec.glass_foreground,
-        }
-    }
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            controls: true,
-            stiffness: 1.0,
-            damping: 0.5,
-            params: [0.0; 32],
-            shadow: None,
-            glass_foreground: false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Appearance {
-    pub shadow: Option<f32>,
-    pub glass_foreground: bool,
-    pub light: bool,
-    pub controls: bool,
-    pub ready: bool,
-}
-
-pub(crate) struct Layer {
-    painter: egui::Painter,
-    slot: egui::layers::ShapeIdx,
-    body: Rect,
-    capture: Rect,
-    radius: f32,
-    expansion: f32,
-    notch: Option<(f32, f32)>,
-    dock: Dock,
-    artwork: Option<(egui::TextureId, Arc<egui::ColorImage>)>,
-}
-
-impl Layer {
-    pub(crate) fn reserve(
-        painter: &egui::Painter,
-        canvas: Rect,
-        body: Rect,
-        radius: f32,
-        expansion: f32,
-        notch: Option<(f32, f32)>,
-        dock: Dock,
-        artwork: Option<&(Arc<egui::ColorImage>, egui::TextureHandle)>,
-        fallback: egui::Shape,
-    ) -> Self {
-        let padding = if dock.is_side() {
-            egui::vec2(48.0, 64.0)
-        } else {
-            egui::vec2(64.0, 48.0)
-        };
-        Self {
-            painter: painter.clone(),
-            slot: painter.add(fallback),
-            body,
-            capture: body.expand2(padding).intersect(canvas),
-            radius,
-            expansion,
-            notch,
-            dock,
-            artwork: artwork.map(|(image, texture)| (texture.id(), Arc::clone(image))),
-        }
-    }
-}
-
+/// Retry native surface creation without tying renderer recovery to a theme click.
 #[derive(Default)]
-struct Cadence {
-    last_activity: Option<Instant>,
-    last_sample: Option<Instant>,
+pub struct Retry {
+    attempts: u8,
+    at: Option<Instant>,
 }
-
-impl Cadence {
-    fn interval(&mut self, now: Instant, active: bool) -> Duration {
-        let last = self.last_activity.get_or_insert(now);
-        if active {
-            *last = now;
-            Duration::from_secs_f64(1.0 / 60.0)
-        } else if now.duration_since(*last) >= Duration::from_secs(8) {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs_f64(1.0 / 12.0)
-        }
+impl Retry {
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.at
+            .and_then(|at| at.checked_duration_since(now))
+            .filter(|wait| !wait.is_zero())
     }
-
-    fn remaining(&self, now: Instant, interval: Duration) -> Duration {
-        self.last_sample.map_or(Duration::ZERO, |at| {
-            interval.saturating_sub(now.duration_since(at))
-        })
+    pub fn failed(&mut self, now: Instant) -> bool {
+        let delay = (1u64 << self.attempts.min(5)).min(30);
+        let first = self.attempts == 0;
+        self.attempts = self.attempts.saturating_add(1);
+        self.at = Some(now + Duration::from_secs(delay));
+        first
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
+// A busy GPU lowers the sampling frequency while the independent foreground animation continues.
 #[derive(Default)]
-struct Budget(u32);
-
+struct Budget {
+    pressure: u8,
+}
 impl Budget {
-    fn exceeded(&mut self, elapsed: Duration) -> bool {
+    fn observe(&mut self, elapsed: Duration) {
         if elapsed > Duration::from_millis(4) {
-            self.0 += 1;
+            self.pressure = self.pressure.saturating_add(2).min(48);
         } else {
-            self.0 = 0;
-        }
-        self.0 >= 120
-    }
-}
-
-struct Motion {
-    expansion: Option<f32>,
-    light: f32,
-    morph: f32,
-}
-
-impl Default for Motion {
-    fn default() -> Self {
-        Self {
-            expansion: None,
-            light: 1.0,
-            morph: 0.0,
+            self.pressure = self.pressure.saturating_sub(1);
         }
     }
-}
-
-impl Motion {
-    fn sample_expansion(&mut self, expansion: f32, dt: f32) -> (f32, f32) {
-        let speed = self
-            .expansion
-            .replace(expansion)
-            .map_or(0.0, |previous| (expansion - previous) / dt.max(0.001));
-        // 沿用 #235：取本帧速度贡献和上一帧衰减值中的较大者。
-        self.morph = (self.morph * 0.74).max((speed.abs() * 0.30).min(1.0));
-        (speed, self.morph)
-    }
-
-    fn update_light(&mut self, brightness: f32, dt: f32) -> bool {
-        let target = if brightness > 0.66 {
-            1.0
-        } else if brightness < 0.52 {
-            0.0
-        } else {
-            self.light
+    fn interval(&self, requested: Duration) -> Duration {
+        let floor = match self.pressure {
+            0..=7 => 0,
+            8..=19 => 33,
+            20..=35 => 84,
+            _ => 250,
         };
-        self.light += (target - self.light) * (dt.clamp(0.0, 0.1) * 6.0);
-        (target - self.light).abs() > 0.001
+        requested.max(Duration::from_millis(floor))
     }
 }
 
+#[derive(Default)]
+struct Epoch {
+    backdrop: Option<Backdrop>,
+    screen: Option<ScreenRect>,
+    controls: Controls,
+    registrations: Vec<Registration>,
+    motion: Motion,
+    pointer: Option<Pos2>,
+    last_frame: Option<Instant>,
+    cadence: Cadence,
+    budget: Budget,
+    ready: bool,
+}
 pub struct Runtime {
     pipeline: Pipeline,
     options: Options,
-    backdrop: Option<Backdrop>,
-    controls: Controls,
-    registrations: Vec<Registration>,
-    cadence: Cadence,
-    budget: Budget,
-    last_frame: Option<Instant>,
-    pointer: Option<Pos2>,
-    screen: Option<ScreenRect>,
+    epoch: Epoch,
     tint: Option<(egui::TextureId, [f32; 3])>,
-    motion: Motion,
-    ready: bool,
-    capture_ready: bool,
     has_drawn: bool,
 }
-
 impl Runtime {
-    /// 用宿主已选定的材质创建管线。调用方负责先建立主岛透明交换链。
     pub fn load(
-        render_state: &eframe::egui_wgpu::RenderState,
-        shader: &str,
+        gpu: &eframe::egui_wgpu::RenderState,
+        source: &str,
         options: Options,
     ) -> Result<Self, String> {
-        if render_state.adapter.get_info().backend != eframe::wgpu::Backend::Dx12 {
-            return Err("材质需要 Direct3D 12 兼容渲染".into());
+        match gpu.adapter.get_info().backend {
+            eframe::wgpu::Backend::Dx12 => {
+                let pipeline = Pipeline::new(gpu, source)?;
+                Ok(Self {
+                    pipeline,
+                    epoch: Epoch::default(),
+                    options,
+                    tint: None,
+                    has_drawn: false,
+                })
+            }
+            _ => Err("材质需要 Direct3D 12 兼容渲染".into()),
         }
-        Ok(Self {
-            pipeline: Pipeline::new(render_state, shader)?,
-            options,
-            backdrop: None,
-            controls: Controls::default(),
-            registrations: Vec::new(),
-            cadence: Cadence::default(),
-            budget: Budget::default(),
-            last_frame: None,
-            pointer: None,
-            screen: None,
-            tint: None,
-            motion: Motion::default(),
-            ready: false,
-            capture_ready: false,
-            has_drawn: false,
-        })
     }
 
     pub fn debug(render_state: &eframe::egui_wgpu::RenderState) -> Result<Self, String> {
@@ -305,31 +163,20 @@ impl Runtime {
         self.options = options;
     }
 
-    pub fn capture_ready(&self) -> bool {
-        self.capture_ready
-    }
-
     pub fn appearance(&self) -> Appearance {
         Appearance {
             shadow: self.options.shadow,
             glass_foreground: self.options.glass_foreground,
-            light: self.motion.light > 0.5,
+            light: self.epoch.motion.light > 0.5,
             controls: self.options.controls,
-            ready: self.ready,
+            ready: self.epoch.ready,
         }
-    }
-
-    fn clear_backdrop(&mut self) {
-        self.backdrop = None;
-        self.pipeline.clear_backdrop();
-        self.screen = None;
-        self.ready = false;
     }
 
     pub fn draw(&mut self, draw_island: impl FnOnce() -> FrameOut) -> FrameOut {
         if self.options.controls {
             let (out, registrations) = controls::collect(draw_island);
-            self.registrations = registrations;
+            self.epoch.registrations = registrations;
             out
         } else {
             draw_island()
@@ -338,16 +185,12 @@ impl Runtime {
 
     /// 隐藏或锁屏期间释放桌面捕获，并在恢复后重新定位底片。
     pub fn suspend(&mut self) {
-        if self.backdrop.is_some() {
-            self.clear_backdrop();
-            self.controls = Controls::default();
-            self.registrations.clear();
-            self.cadence = Cadence::default();
-            self.budget = Budget::default();
-            self.last_frame = None;
-            self.motion.expansion = None;
-            self.motion.morph = 0.0;
-            self.pointer = None;
+        if self.epoch.backdrop.is_some() {
+            let light = self.epoch.motion.light;
+            self.epoch = Epoch::default();
+            self.epoch.motion.light = light;
+            self.pipeline.clear_backdrop();
+            log("已释放窗口取样及缓存");
         }
     }
 
@@ -359,56 +202,46 @@ impl Runtime {
         time: f64,
         screen_pointer: Option<(i32, i32)>,
     ) -> Result<Option<Duration>, String> {
-        let Some(layer) = out.material_layer.take() else {
-            return Ok(None);
+        let layer = match out.material_layer.take() {
+            Some(l) if !ctx.will_discard() => l,
+            _ => return Ok(None),
         };
-        if ctx.will_discard() {
-            return Ok(None);
-        }
         let hwnd = window.material_window().ok_or("透明交换链不可用")?;
-        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool() {
+        let visible =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();
+        if !visible {
+            self.suspend();
+            self.epoch.ready = false;
             return Ok(Some(Duration::from_millis(20)));
         }
-        let started = Instant::now();
-        if window.ensure_material_capture_exclusion()? {
-            // 原生样式恢复后，旧的抓屏会话可能含有岛体画面。
-            self.clear_backdrop();
-        }
-        self.capture_ready = true;
-        let ppp = ctx.pixels_per_point();
-        let Some((geometry, viewport)) =
-            Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
-        else {
-            self.ready = false;
-            return Ok(Some(self.cadence.interval(started, out.animating)));
+        let (started, ppp) = (Instant::now(), ctx.pixels_per_point());
+        let (geometry, viewport) = match Geometry::for_window(hwnd, layer.body, layer.capture, ppp)?
+        {
+            Some(pair) => pair,
+            None => {
+                self.epoch.ready = false;
+                let next = self.epoch.cadence.interval(started, out.animating);
+                return Ok(Some(next));
+            }
         };
-        let [bx, by, bw, bh] = geometry.body;
-        let body_pixels = Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh));
-        let pointer = screen_pointer.map(|(x, y)| {
-            egui::pos2(
-                (x - geometry.screen.x) as f32,
-                (y - geometry.screen.y) as f32,
-            )
-        });
-        let pointer_in_island = pointer.filter(|&p| body_pixels.contains(p));
-        let moved = self.pointer != pointer_in_island;
-        self.pointer = pointer_in_island;
+        let contact = plan::Interaction::locate(geometry, screen_pointer, self.epoch.pointer, ctx);
+        self.epoch.pointer = contact.hover;
+        let pointer = contact.position;
         let dt = self
+            .epoch
             .last_frame
             .replace(started)
-            .map_or(1.0 / 60.0, |at| (started - at).as_secs_f32());
-        let (speed, morph) = self.motion.sample_expansion(layer.expansion, dt);
-        let moving = out.animating
-            || morph > 0.01
-            || moved
-            || pointer_in_island.is_some()
-                && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+            .and_then(|past| started.checked_duration_since(past))
+            .map(|elapsed| elapsed.as_secs_f32())
+            .unwrap_or(1. / 60.);
+        let (speed, morph) = self.epoch.motion.sample_expansion(layer.expansion, dt);
+        let moving = out.animating || morph > 0.01 || contact.active;
         let capture_origin = (viewport.min.to_vec2() * ppp).round().to_pos2();
-        let mut registrations = std::mem::take(&mut self.registrations);
+        let mut registrations = std::mem::take(&mut self.epoch.registrations);
         if self.options.glass_foreground && layer.expansion < 0.985 {
             registrations.clear();
         }
-        let controls = self.controls.frame(
+        let controls = self.epoch.controls.frame(
             ctx,
             registrations,
             ppp,
@@ -417,69 +250,52 @@ impl Runtime {
             self.options.stiffness,
             self.options.damping,
         );
-        let interval = self.cadence.interval(started, moving || controls.animating);
-        let backdrop = self.backdrop.get_or_insert_with(Backdrop::default);
-        let plate = if self.screen != Some(geometry.screen)
-            || self.cadence.remaining(started, interval).is_zero()
-        {
-            self.cadence.last_sample = Some(started);
-            self.screen = Some(geometry.screen);
-            backdrop.capture(geometry).map_err(str::to_owned)?
+        let interval = self.epoch.budget.interval(
+            self.epoch
+                .cadence
+                .interval(started, moving || controls.animating),
+        );
+        let backdrop = self.epoch.backdrop.get_or_insert_with(Backdrop::default);
+        let sample_due = self.epoch.screen != Some(geometry.screen)
+            || self.epoch.cadence.remaining(started, interval).is_zero();
+        let plate = if sample_due {
+            self.epoch.cadence.last_sample = Some(started);
+            self.epoch.screen = Some(geometry.screen);
+            backdrop
+                .capture(hwnd, &window.material_omissions(), geometry)
+                .map_err(str::to_owned)?
         } else {
             backdrop.current(geometry)
         };
 
         let mut light_changing = false;
         let shape = if let Some(plate) = plate {
-            let mut frame = Frame::default();
-            let [x, y, w, h] = [
-                geometry.screen.x,
-                geometry.screen.y,
-                geometry.screen.width,
-                geometry.screen.height,
-            ];
-            frame.capture = [x as f32, y as f32, w as f32, h as f32];
-            frame.body = geometry.body;
-            let pointer = pointer.unwrap_or(egui::pos2(-1.0, -1.0));
-            frame.shape = [layer.radius * ppp, layer.expansion, pointer.x, pointer.y];
-            let (flare, height) = layer.notch.unwrap_or_default();
-            frame.notch = [
-                flare * ppp,
-                height * ppp,
-                u8::from(layer.notch.is_some()) as f32,
-                0.0,
-            ];
-            frame.env = [time as f32, plate.brightness, ppp, 1.0];
-            // 前景与着色器使用同一帧的明暗值，下一帧再应用平滑后的值。
-            frame.motion = [speed, self.motion.light, morph, 0.0];
-            light_changing = self.motion.update_light(plate.brightness, dt);
-            if let Some((id, image)) = layer.artwork {
-                if !self.tint.is_some_and(|(known, _)| known == id) {
-                    self.tint = Some((id, crate::fluid::Fluid::tint_from_image(&image)));
-                }
-                if let Some((_, [red, green, blue])) = self.tint {
-                    frame.tint = [red, green, blue, 1.0];
-                }
-            }
-            frame.count[0] = controls.count;
-            frame.ctl_rect = controls.rects;
-            frame.ctl_shape = controls.shapes;
-            frame.ctl_spring = controls.springs;
-            for (dest, source) in frame.params.iter_mut().flatten().zip(self.options.params) {
-                *dest = source;
-            }
+            let motion = [speed, self.epoch.motion.light, morph, 0.0];
+            let tint = layer.color(&mut self.tint);
+            let frame = layer.uniform(
+                geometry,
+                ppp,
+                pointer,
+                [time as f32, plate.brightness, ppp, 1.0],
+                motion,
+                tint,
+                controls,
+                &self.options,
+            );
+            light_changing = self.epoch.motion.update_light(plate.brightness, dt);
             Some(self.pipeline.callback(viewport, frame, plate, layer.dock)?)
         } else {
-            self.pipeline.clear_backdrop();
+            // Retain the allocation for reupload. The previously sampled surface
+            // must not be drawn while the current window has no eligible pixels.
             None
         };
 
-        if self.budget.exceeded(started.elapsed()) {
-            return Err("材质通道连续 120 帧超过 4 ms".into());
+        if sample_due {
+            self.epoch.budget.observe(started.elapsed());
         }
-        self.ready = shape.is_some();
+        self.epoch.ready = shape.is_some();
         if let Some(shape) = shape {
-            layer.painter.set(layer.slot, shape);
+            layer.replace(shape);
             if !self.has_drawn {
                 self.has_drawn = true;
                 log(&format!(
@@ -488,7 +304,7 @@ impl Runtime {
                 ));
             }
         }
-        let delay = self.cadence.remaining(Instant::now(), interval);
+        let delay = self.epoch.cadence.remaining(Instant::now(), interval);
         Ok(Some(if light_changing {
             delay.min(Duration::from_secs_f64(1.0 / 60.0))
         } else {
@@ -497,7 +313,7 @@ impl Runtime {
     }
 
     pub fn report_failure(error: &str) {
-        log(&format!("材质已停用，退回普通绘制：{error}"));
+        log(&format!("暂时使用备用材质：{error}"));
     }
 }
 
@@ -537,17 +353,32 @@ mod tests {
     }
 
     #[test]
-    fn material_budget_only_trips_after_120_consecutive_slow_frames() {
-        let slow = Duration::from_millis(5);
+    fn slow_capture_reduces_sampling_and_normal_latency_restores_it() {
         let mut budget = Budget::default();
-        for _ in 0..119 {
-            assert!(!budget.exceeded(slow));
+        let normal = Duration::from_millis(16);
+        for _ in 0..300 {
+            budget.observe(Duration::from_millis(12));
         }
-        assert!(!budget.exceeded(Duration::from_millis(4)));
-        for _ in 0..119 {
-            assert!(!budget.exceeded(slow));
+        assert_eq!(budget.interval(normal), Duration::from_millis(250));
+        for _ in 0..60 {
+            budget.observe(Duration::from_millis(1));
         }
-        assert!(budget.exceeded(slow));
+        assert_eq!(budget.interval(normal), normal);
+    }
+    #[test]
+    fn retries_back_off_and_rearm_after_a_successful_frame() {
+        let now = Instant::now();
+        let mut retry = Retry::default();
+        for n in 0..9 {
+            assert_eq!(retry.failed(now), n == 0);
+            assert_eq!(
+                retry.remaining(now),
+                Some(Duration::from_secs((1u64 << n).min(30)))
+            );
+        }
+        retry.reset();
+        assert!(retry.remaining(now).is_none());
+        assert!(retry.failed(now));
     }
 
     #[test]

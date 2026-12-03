@@ -1,6 +1,7 @@
 #pragma code_page(65001)
 #include "capsule-version.h"
 1 ICON "assets/dabai.ico"
+1 24 "assets/windows.manifest"
 1 VERSIONINFO
  FILEVERSION CAPSULE_VERSION_PARTS
  PRODUCTVERSION CAPSULE_VERSION_PARTS

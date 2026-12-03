@@ -27,7 +27,7 @@ pub(crate) fn source_badge(ui:&egui::Ui,center:Pos2,agent:Agent,size:f32){
     brand(ui,Rect::from_center_size(center,egui::Vec2::splat(mark)),Some((agent_provider(agent),RelayIcon::Key)));
 }
 
-pub(crate) fn balance(ui:&mut egui::Ui,logo:Option<(Provider,RelayIcon)>,label:&str,amount:&str,ring:Option<(f32,Color32)>,hint:&str){
+pub(crate) fn balance(ui:&mut egui::Ui,logo:Option<(Provider,RelayIcon)>,label:&str,amount:&str,ring:Option<(f32,Color32)>,hint:&str) -> egui::Response {
     let scope=ui.horizontal(|ui|{
         ui.spacing_mut().item_spacing.x=4.;
         let (area,_)=ui.allocate_exact_size(egui::vec2(19.,20.),Sense::hover());
@@ -42,7 +42,7 @@ pub(crate) fn balance(ui:&mut egui::Ui,logo:Option<(Provider,RelayIcon)>,label:&
         ui.label(egui::RichText::new(label).size(11.).color(theme::GRAY));
         ui.label(egui::RichText::new(amount).size(11.).strong().color(theme::WHITE));
     });
-    scope.response.on_hover_text(hint);
+    scope.response.on_hover_text(hint)
 }
 
 fn label(ui:&egui::Ui,bounds:Rect,value:&str,size:f32,weight:W,color:Color32){

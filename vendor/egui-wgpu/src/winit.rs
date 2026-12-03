@@ -647,6 +647,9 @@ impl Painter {
         let readback_region = readback_region.filter(|_| capture_data.len() == 1);
 
         // 在途读回已达上限时本帧不截图，丢弃这次请求，由调用方下一帧重新请求。
+        if capture_data.is_empty() && self.screen_capture_state.is_some() {
+            CaptureState::release_after_idle(&mut self.screen_capture_state, web_time::Instant::now());
+        }
         let capture = !capture_data.is_empty()
             && self.screen_capture_state.as_ref().is_none_or(CaptureState::can_capture);
         let mut vsync_sec = 0.0;

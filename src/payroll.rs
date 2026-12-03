@@ -1,5 +1,6 @@
 //! Salary estimates and the live capsule readout.
 mod estimate;
+mod celebrations;
 use crate::{
     app::{App, PAYROLL_PAGE},
     paint::{Card, H},
@@ -40,6 +41,11 @@ pub(crate) struct Preferences {
     display: u8,
     remind: bool,
     last_notice: String,
+    lunch_reminder: bool,
+    lunch_at: String,
+    offwork_fireworks: bool,
+    last_lunch: Option<chrono::NaiveDate>,
+    last_fireworks: Option<chrono::NaiveDate>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -61,6 +67,11 @@ impl Default for Preferences {
             display: 0,
             remind: true,
             last_notice: String::new(),
+            lunch_reminder: false,
+            lunch_at: "12:00".into(),
+            offwork_fireworks: false,
+            last_lunch: None,
+            last_fireworks: None,
         }
     }
 }
@@ -161,6 +172,7 @@ impl Summary {
 }
 #[derive(Default)]
 pub(crate) struct Cache {
+    scenes: celebrations::Schedule,
     prefs: Option<Preferences>,
     value: Summary,
     offset: i32,
@@ -598,6 +610,29 @@ impl App {
             }
             crate::extras::setting_row(ui, "下班时提醒一次", "", &mut p.remind);
         });
+        use crate::app::ShiftOccasion;
+        let mut preview = None;
+        settings_label(ui, crate::tr!("全屏提醒", "Full-screen reminders"));
+        settings_card(ui, |ui| {
+            if preview_switch(ui, crate::tr!("午餐提醒", "Lunch reminder"),
+                crate::tr!("在所选工作日，大白会端着饭碗来叫你吃饭。", "On workdays, Dabai stops by with a bowl for lunch."),
+                crate::tr!("预览午餐", "Preview lunch"), &mut p.lunch_reminder) {
+                preview = Some(ShiftOccasion::Lunch);
+            }
+            ui.horizontal(|ui| {
+                ui.label(crate::tr!("午餐时间", "Lunchtime"));
+                clock(ui, &mut p.lunch_at);
+                if estimate::clock_seconds(&p.lunch_at).is_none() {
+                    ui.weak(crate::tr!("请输入 24 小时制时间，例如 12:00", "Use a 24-hour time, e.g. 12:00"));
+                }
+            });
+            ui.separator();
+            if preview_switch(ui, crate::tr!("下班烟花", "Off-work fireworks"),
+                crate::tr!("按排班的下班时间庆祝。点大白的手，和它击个掌。", "Celebrate at the end of your shift. Tap Dabai for a high five."),
+                crate::tr!("预览烟花", "Preview fireworks"), &mut p.offwork_fireworks) {
+                preview = Some(ShiftOccasion::OffWork);
+            }
+        });
         if p.monthly > 0.0 {
             let local = Local::now();
             self.payroll
@@ -610,7 +645,31 @@ impl App {
             self.settings.save();
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
+        if let Some(occasion) = preview {
+            self.queue_shift_scene(ui.ctx(), occasion);
+        }
     }
+}
+
+fn preview_switch(ui: &mut egui::Ui, title: &str, hint: &str, button: &str, enabled: &mut bool) -> bool {
+    let mut preview = false;
+    ui.push_id(button, |ui| {
+        let button_width = ui.fonts(|fonts| fonts.layout_no_wrap(button.to_owned(),
+            egui::TextStyle::Button.resolve(ui.style()), egui::Color32::WHITE).size().x)
+            + 2.0 * ui.spacing().button_padding.x + 4.0;
+        let controls = button_width + crate::extras::SETTINGS_SWITCH_W + ui.spacing().item_spacing.x;
+        let label_width = ui.available_width() - controls - ui.spacing().item_spacing.x * 2.;
+        let stacked = label_width < 100.;
+        if stacked { crate::extras::setting_row_text(ui, title, hint, ui.available_width()); }
+        ui.horizontal(|ui| {
+            if !stacked { crate::extras::setting_row_text(ui, title, hint, label_width); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::extras::setting_switch(ui, enabled, title);
+                preview = ui.button(button).clicked();
+            });
+        });
+    });
+    preview
 }
 #[cfg(test)]
 mod tests {

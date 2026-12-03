@@ -1,67 +1,111 @@
+//! Read the published Core Temp shared-memory prefix without retaining a mapping or copying all cores.
+//! Field offsets and units are documented at https://www.alcpu.com/CoreTemp/developers.html.
 use ::windows::core::{w, PCWSTR};
 use ::windows::Win32::{
     Foundation::CloseHandle,
-    System::Memory::{MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ},
+    System::Memory::{
+        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    },
 };
 
-// Core Temp SDK 的 CoreTempSharedDataEx 前缀。
-// https://www.alcpu.com/CoreTemp/developers.html
-#[repr(C)]
-struct CoreTempReading {
-    _load: [u32; 256],
-    tj_max: [u32; 128],
-    cores_per_cpu: u32,
-    cpu_count: u32,
-    temperatures: [f32; 256],
-    _speed_and_voltage: [f32; 4],
-    _cpu_name: [u8; 100],
-    fahrenheit: u8,
-    delta_to_tj_max: u8,
-}
+const MAX_CPUS: usize = 128;
+const MAX_CORES: usize = 256;
+const TJ_MAX: usize = MAX_CORES * 4;
+const CORES_PER_CPU: usize = TJ_MAX + MAX_CPUS * 4;
+const SOCKETS: usize = CORES_PER_CPU + 4;
+const THERMOMETERS: usize = SOCKETS + 4;
+const UNITS: usize = THERMOMETERS + MAX_CORES * 4 + 4 * 4 + 100;
+const FLAGS_END: usize = UNITS + 2;
 
-impl CoreTempReading {
-    fn highest_celsius(&self) -> Option<f32> {
-        let cores = self.cores_per_cpu as usize;
-        let cpus = self.cpu_count as usize;
-        let total = cores.checked_mul(cpus)?;
-        if total == 0 || cpus > self.tj_max.len() || self.fahrenheit > 1 || self.delta_to_tj_max > 1 {
+struct SharedSensors(MEMORY_MAPPED_VIEW_ADDRESS);
+
+impl SharedSensors {
+    fn open(name: PCWSTR) -> Option<Self> {
+        unsafe {
+            let handle = OpenFileMappingW(FILE_MAP_READ.0, false, name).ok()?;
+            let address = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, FLAGS_END);
+            let _ = CloseHandle(handle);
+            (!address.Value.is_null()).then_some(Self(address))
+        }
+    }
+
+    fn word(&self, offset: usize) -> u32 {
+        debug_assert!(offset % 4 == 0 && offset + 4 <= FLAGS_END);
+        unsafe {
+            self.0
+                .Value
+                .cast::<u8>()
+                .add(offset)
+                .cast::<u32>()
+                .read_volatile()
+        }
+    }
+
+    fn format(&self) -> u16 {
+        unsafe {
+            self.0
+                .Value
+                .cast::<u8>()
+                .add(UNITS)
+                .cast::<u16>()
+                .read_volatile()
+        }
+    }
+
+    fn peak(&self) -> Option<f32> {
+        let per_socket = self.word(CORES_PER_CPU) as usize;
+        let sockets = self.word(SOCKETS) as usize;
+        let count = per_socket.checked_mul(sockets)?;
+        let flags = self.format();
+        if !(1..=MAX_CORES).contains(&count) || sockets > MAX_CPUS || flags & !0x0101 != 0 {
             return None;
         }
-        self.temperatures.get(..total)?.iter().enumerate().filter_map(|(i, &reported)| {
-            let mut temperature = if self.delta_to_tj_max != 0 {
-                let limit = self.tj_max[i / cores];
-                if limit == 0 || reported < 0. { return None; }
-                limit as f32 - reported
+        let mut peak: Option<f32> = None;
+        for n in 0..count {
+            let reading = f32::from_bits(self.word(THERMOMETERS + 4 * n));
+            let temperature = if flags & 0x0100 != 0 {
+                let limit = self.word(TJ_MAX + 4 * (n / per_socket));
+                if limit == 0 || reading < 0.0 {
+                    continue;
+                }
+                limit as f32 - reading
+            } else if reading != 0.0 {
+                reading
             } else {
-                if reported == 0. { return None; }
-                reported
+                continue;
             };
-            if self.fahrenheit != 0 {
-                temperature = (temperature - 32.) * 5. / 9.;
+            let celsius = if flags & 1 == 1 {
+                (temperature - 32.0) / 1.8
+            } else {
+                temperature
+            };
+            if (-60.0..=150.0).contains(&celsius) {
+                peak = Some(peak.map_or(celsius, |previous| previous.max(celsius)));
             }
-            (-60. ..=150.).contains(&temperature).then_some(temperature)
-        }).reduce(f32::max)
+        }
+        // A writer changing CPU topology or units invalidates this particular pass.
+        if flags != self.format()
+            || per_socket != self.word(CORES_PER_CPU) as usize
+            || sockets != self.word(SOCKETS) as usize
+        {
+            return None;
+        }
+        peak
+    }
+}
+
+impl Drop for SharedSensors {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(self.0);
+        }
     }
 }
 
 pub(super) fn read() -> Option<f32> {
-    read_mapping(w!("CoreTempMappingObjectEx"))
-}
-
-fn read_mapping(name: PCWSTR) -> Option<f32> {
-    // 每次采样只持有当次映射，采样完即释放。
-    unsafe {
-        let mapping = OpenFileMappingW(FILE_MAP_READ.0, false, name).ok()?;
-        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size_of::<CoreTempReading>());
-        let _ = CloseHandle(mapping);
-        if view.Value.is_null() {
-            return None;
-        }
-        // 映射页以系统页大小对齐，结构体字段允许任意位模式。
-        let reading = view.Value.cast::<CoreTempReading>().read_volatile();
-        let _ = UnmapViewOfFile(view);
-        reading.highest_celsius()
-    }
+    let area = SharedSensors::open(w!("CoreTempMappingObjectEx"))
+        .or_else(|| SharedSensors::open(w!("CoreTempMappingObject")))?;
+    area.peak()
 }
 
 #[cfg(test)]
@@ -71,38 +115,40 @@ mod tests {
         Foundation::INVALID_HANDLE_VALUE,
         System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, PAGE_READWRITE},
     };
-
     #[test]
     fn performance_cpu_temperature_reads_mapping_and_ignores_invalid_data() {
-        assert_eq!(size_of::<CoreTempReading>(), 2688);
-        assert_eq!(std::mem::offset_of!(CoreTempReading, temperatures), 1544);
-        assert_eq!(std::mem::offset_of!(CoreTempReading, fahrenheit), 2684);
-        let name = w!("Local\\Daozai.Performance.CpuTemperature.Test");
+        let name = w!("Local\\Dabai.Test.CoreTemperature31");
+        assert!(SharedSensors::open(name).is_none());
         unsafe {
-            let mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 2688, name).unwrap();
-            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 2688);
+            let file =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 2688, name)
+                    .unwrap();
+            let view = MapViewOfFile(file, FILE_MAP_WRITE, 0, 0, 2688);
             assert!(!view.Value.is_null());
-            let buffer = view.Value.cast::<CoreTempReading>();
-            let mut data: CoreTempReading = std::mem::zeroed();
-            data.cores_per_cpu = 2;
-            data.cpu_count = 2;
-            data.temperatures[..5].copy_from_slice(&[42., 64., 58., f32::NAN, 99.]);
-            buffer.write_volatile(data);
-            assert_eq!(read_mapping(name), Some(64.));
-            let mut data = buffer.read_volatile();
-            data.fahrenheit = 1;
-            data.delta_to_tj_max = 1;
-            data.tj_max[..2].copy_from_slice(&[212, 221]);
-            data.temperatures[..4].copy_from_slice(&[54., 72., 36., 54.]);
-            buffer.write_volatile(data);
-            assert_eq!(read_mapping(name), Some(85.));
-            let mut data = buffer.read_volatile();
-            data.cpu_count = 129;
-            buffer.write_volatile(data);
-            assert_eq!(read_mapping(name), None);
+            let words = std::slice::from_raw_parts_mut(view.Value.cast::<u32>(), 2688 / 4);
+            words[384] = 2;
+            words[385] = 2;
+            for (out, value) in
+                words[386..391]
+                    .iter_mut()
+                    .zip([42.0_f32, 64.0, 58.0, f32::NAN, 99.0])
+            {
+                *out = value.to_bits();
+            }
+            let sensors = SharedSensors::open(name).unwrap();
+            assert_eq!(sensors.peak(), Some(64.0));
+            words[671] = 0x0101;
+            words[256..258].copy_from_slice(&[212, 221]);
+            for (out, value) in words[386..390].iter_mut().zip([54.0_f32, 72.0, 36.0, 54.0]) {
+                *out = value.to_bits();
+            }
+            assert_eq!(sensors.peak(), Some(85.0));
+            words[385] = 129;
+            assert_eq!(sensors.peak(), None);
+            drop(sensors);
             UnmapViewOfFile(view).unwrap();
-            CloseHandle(mapping).unwrap();
+            CloseHandle(file).unwrap();
         }
-        assert_eq!(read_mapping(name), None);
+        assert!(SharedSensors::open(name).is_none());
     }
 }

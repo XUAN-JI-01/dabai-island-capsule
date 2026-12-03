@@ -18,16 +18,12 @@ pub const SIDE_W: f32 = 500.0;
 pub const SIDE_H: f32 = 600.0;
 /// 收起时竖向胶囊的厚度。
 pub const SIDE_BAR_W: f32 = 36.0;
-#[cfg(feature="sdk-js")]
-const PINNED_HEIGHT: f32 = 42.0;
 /// 岛体中心能离开屏幕竖直中线的预留：展开面板（最高约 236）与肩部、阴影留在屏幕内。
 pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SideItem {
     Pet, Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Jimeng, Pay, AgentTitle, Performance(f32),
-    #[cfg(feature="sdk-js")]
-    Pinned(usize),
     /// AI 额度：账号下标（None 为「+N」）与高度。
     Quota(usize, f32),
 }
@@ -36,8 +32,6 @@ impl SideItem {
     pub(crate) fn height(self, clock_seconds: bool) -> f32 {
         match self {
             Self::Pet=>29.0,Self::Pay=>34.0,Self::AgentTitle=>32.0,
-            #[cfg(feature="sdk-js")]
-            Self::Pinned(_) => PINNED_HEIGHT,
             Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless=>37.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Jimeng=>crate::quota_ui::SIDE_QUOTA_BALANCE_H, Self::Quota(_, h) => h }
     }
 }
@@ -47,8 +41,8 @@ impl App {
     pub(crate) fn side(&self) -> bool { self.settings.dock.is_side() }
 
     /// 竖向胶囊里依次显示的内容。
-    pub(crate) fn side_items(&self) -> Vec<SideItem> {
-        let mut items = Vec::new();
+    pub(crate) fn side_items(&self) -> smallvec::SmallVec<[SideItem; 16]> {
+        let mut items = smallvec::SmallVec::new();
         if self.settings.pet && !self.settings.minimal {items.push(SideItem::Pet);}
         if self.settings.show_clock {items.push(SideItem::Clock);}
         match self.settings.resident_date {
@@ -57,18 +51,18 @@ impl App {
             ResidentDate::LunarOnly | ResidentDate::Lunar=>items.push(SideItem::Date(44.0)),
         }
         if self.weather_pill().is_some() {items.push(SideItem::Weather);}
-        if !self.wireless_resident().is_empty(){items.push(SideItem::Wireless);}
+        if self.has_wireless_resident(){items.push(SideItem::Wireless);}
         if self.settings.show_battery && self.resident_power.0.is_some() { items.push(SideItem::Battery); }
         if self.performance_on_bar() {items.push(SideItem::Performance(self.settings.performance_bar.side_height(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order)));}
         if self.media.is_music() { items.push(SideItem::Music); }
         if self.pomo.running { items.push(SideItem::Focus); }
         if self.resident_session_title().is_some(){items.push(SideItem::AgentTitle);}
-        items.extend(self.quota_side_items().into_iter().map(|(index, h)| SideItem::Quota(index, h)));
-        if self.jimeng_on_bar(){items.push(SideItem::Jimeng);}
+        items.extend(self.quota_bar_sources().into_iter().map(|source| match source {
+            crate::quota::QuotaSource::Account(i) => SideItem::Quota(i, self.side_quota_height(i)),
+            crate::quota::QuotaSource::Jimeng => SideItem::Jimeng,
+        }));
         if self.payroll_pinned(){items.push(SideItem::Pay);}
         if self.notification_bell().is_some() { items.push(SideItem::Bell); }
-        #[cfg(feature="sdk-js")]
-        items.extend((0..self.pinned_displays.len()).map(SideItem::Pinned));
         if !self.settings.resident_order.is_empty() {
             let position = |item: &SideItem| {
                 let slot = match item {
@@ -83,10 +77,6 @@ impl App {
                     SideItem::Performance(_) => bar::PERFORMANCE,
                     SideItem::Quota(..)|SideItem::Jimeng => bar::QUOTA,
                     SideItem::Bell => bar::BELL,
-                    #[cfg(feature="sdk-js")]
-                    SideItem::Pinned(index) => return self.settings.resident_order.iter().position(|entry| {
-                        matches!(entry, ResidentItem::Plugin(id) if *id == self.pinned_displays[*index].plugin)
-                    }),
                 };
                 self.settings.resident_order.iter().position(|entry| *entry == ResidentItem::Builtin(slot))
             };
@@ -110,69 +100,76 @@ impl App {
         if self.settings.island_shape == IslandShape::Pill && !self.dabai.hidden { PILL_GAP } else { 0.0 }
     }
 
-    /// 宽 `w`、高 `h` 的岛体在画布 `win` 里的位置：上下停靠水平居中贴边，
-    /// 左右停靠贴边、竖直居中。
-    pub(crate) fn island_rect(&self, win: Rect, w: f32, h: f32) -> Rect {
+    /// Window-relative bounds shared by rendering and input on all four edges.
+    pub(crate) fn island_rect(&self, win: Rect, width: f32, height: f32) -> Rect {
         let gap = self.side_gap();
+        let mut center = win.center();
         match self.dock() {
-            Dock::Top => Rect::from_min_size(Pos2::new(win.center().x - w / 2.0, win.top() + gap), Vec2::new(w, h)),
-            Dock::Bottom => Rect::from_min_size(Pos2::new(win.center().x - w / 2.0, win.bottom() - gap - h), Vec2::new(w, h)),
-            Dock::Left => Rect::from_min_size(Pos2::new(win.left() + gap, win.center().y - h / 2.0), Vec2::new(w, h)),
-            Dock::Right => Rect::from_min_size(Pos2::new(win.right() - gap - w, win.center().y - h / 2.0), Vec2::new(w, h)),
+            Dock::Left => center.x = win.left() + gap + width * 0.5,
+            Dock::Right => center.x = win.right() - gap - width * 0.5,
+            Dock::Top => center.y = win.top() + gap + height * 0.5,
+            Dock::Bottom => center.y = win.bottom() - gap - height * 0.5,
         }
+        Rect::from_center_size(center, Vec2::new(width, height))
     }
 
-    /// 展开面板（页面内容）的左上角。
     pub(crate) fn content_origin(&self, win: Rect) -> Pos2 {
-        let height=if self.dock()==Dock::Bottom {self.h.pos}else{self.page_height.pos};
-        self.island_rect(win, PW, height).min
-    }
-
-    /// 侧边停靠的命中区域：收起时是胶囊外扩几点并一直延伸到屏幕边缘，展开时是整个面板。
-    pub(crate) fn side_hit_rect(&self, win: Rect, p: f32, page_height: f32) -> Rect {
-        let rect = if self.dabai.peek.is_some() && !self.open {self.island_rect(win,self.w.pos,self.h.pos)} else if p > 0.04 || self.open {
-            self.island_rect(win, PW, page_height).expand2(Vec2::new(4.0, 2.0))
-        } else {
-            let (w, h) = (self.w.pos, self.h.pos);
-            self.island_rect(win, w, h).expand2(Vec2::new(4.0, 6.0))
+        let animated_height = match self.dock() {
+            Dock::Bottom => self.h.pos,
+            _ => self.page_height.pos,
         };
-        // 光标推到屏幕最边上也要能唤出岛（胶囊离边缘有一小段空隙）。
-        match self.dock() {
-            Dock::Left => Rect::from_min_max(Pos2::new(win.left(), rect.top()), rect.max),
-            Dock::Right => Rect::from_min_max(rect.min, Pos2::new(win.right(), rect.bottom())),
-            Dock::Top | Dock::Bottom => rect,
-        }
+        self.island_rect(win, PW, animated_height).min
     }
 
-    /// 毛玻璃取样点（画布坐标）：岛体外侧上下左右各取几处估计身后明暗。
-    pub fn backdrop_points(&self, horizontal_width: f32) -> Vec<(f32, f32)> {
+    pub(crate) fn side_hit_rect(&self, win: Rect, progress: f32, page_height: f32) -> Rect {
+        let preview = self.dabai.peek.is_some() && !self.open;
+        let expanded = !preview && (self.open || progress > 0.04);
+        let mut area = if expanded {
+            self.island_rect(win, PW, page_height).expand2(Vec2::new(4., 2.))
+        } else {
+            let capsule = self.island_rect(win, self.w.pos, self.h.pos);
+            if preview { capsule } else { capsule.expand2(Vec2::new(4., 6.)) }
+        };
         match self.dock() {
-            Dock::Top | Dock::Bottom => {
-                let cx = horizontal_width / 2.0;
-                let bottom = crate::app::WIN_H - 6.0;
-                let y=|v| if self.dock()==Dock::Bottom {crate::app::WIN_H-v} else {v};
-                vec![(cx - 270.0, y(6.0)), (cx - 270.0, y(26.0)), (cx + 270.0, y(6.0)), (cx + 270.0, y(26.0)), (cx - 130.0, y(bottom)), (cx, y(bottom)), (cx + 130.0, y(bottom))]
-            }
-            dock => {
-                let (near, far) = if dock == Dock::Left { (6.0, SIDE_W - 6.0) } else { (SIDE_W - 6.0, 6.0) };
-                let mid = if dock == Dock::Left { 26.0 } else { SIDE_W - 26.0 };
-                let cy = SIDE_H / 2.0;
-                vec![(near, cy - 170.0), (mid, cy - 170.0), (near, cy + 170.0), (mid, cy + 170.0), (far, cy - 60.0), (far, cy), (far, cy + 60.0)]
-            }
+            Dock::Left => area.min.x = win.left(),
+            Dock::Right => area.max.x = win.right(),
+            _ => {}
         }
+        area
+    }
+
+    /// Seven points outside the capsule, expressed along the edge and inward from it.
+    pub fn backdrop_points(&self, horizontal_width: f32) -> [(f32, f32); 7] {
+        let edge = self.dock();
+        let (span, depth) = if edge.is_side() { (SIDE_H, SIDE_W) } else { (horizontal_width, crate::app::WIN_H) };
+        let (near, far) = if edge.is_side() { (170., 60.) } else { (270., 130.) };
+        let inside = depth - 6.;
+        [(-near, 6.), (-near, 26.), (near, 6.), (near, 26.), (-far, inside), (0., inside), (far, inside)]
+            .map(|(offset, inset)| {
+                let along = span * 0.5 + offset;
+                match edge {
+                    Dock::Top => (along, inset),
+                    Dock::Bottom => (along, depth - inset),
+                    Dock::Left => (inset, along),
+                    Dock::Right => (depth - inset, along),
+                }
+            })
     }
 
     /// 竖向胶囊的内容。`c` 的原点是胶囊左上角。
     pub(crate) fn side_bar(&mut self, c: &Card, width: f32, height: f32, env: &Env, resident_day: Option<&ResidentDay>) {
-        let items = self.side_items();
-        let total: f32 = items.iter().map(|i| i.height(self.settings.clock_seconds)).sum();
-        let cx = width / 2.0;
-        let fitted=c.scaled(cx,height/2.0,(self.resident_limit()/(total+14.0)).min(1.0));
-        let c=&fitted;
-        let mut y = (height - total) / 2.0;
-        for item in items {
-            let h = item.height(self.settings.clock_seconds);
-            let mid = y + h / 2.0;
+        let show_seconds = self.settings.clock_seconds;
+        let rows = self.side_items();
+        let content_height: f32 = rows.iter().map(|item| item.height(show_seconds)).sum();
+        let cx = width * 0.5;
+        let scale = (self.resident_limit() / (content_height + 14.0)).min(1.0);
+        let fitted = c.scaled(cx, height * 0.5, scale);
+        let c = &fitted;
+        let mut bottom = (height - content_height) * 0.5;
+        for item in rows {
+            let h = item.height(show_seconds);
+            bottom += h;
+            let mid = bottom - h * 0.5;
             match item {
                 SideItem::Pet if !self.open && self.hud_notice.is_some() => {},
                 SideItem::Pet => {
@@ -188,11 +185,11 @@ impl App {
                 }
                 SideItem::Clock => {
                     let text=self.settings.clock_text(&env.clock);
-                    let (hour, minute) = side_clock(&text);
+                    let [hour, minute, second] = side_clock(&text);
                     let top=mid-if self.settings.clock_seconds {8.0}else{1.0};
-                    c.text(cx, top, &hour, 13.5, W::Bold, theme::WHITE, H::Center);
-                    c.text(cx, top + 14.0, &minute, 13.5, W::Bold, theme::WHITE, H::Center);
-                    if self.settings.clock_seconds {c.text(cx,top+28.0,text.rsplit(':').next().unwrap_or("--"),12.0,W::Bold,theme::GRAY,H::Center);}
+                    c.text(cx, top, hour, 13.5, W::Bold, theme::WHITE, H::Center);
+                    c.text(cx, top + 14.0, minute, 13.5, W::Bold, theme::WHITE, H::Center);
+                    if self.settings.clock_seconds {c.text(cx,top+28.0,second,12.0,W::Bold,theme::GRAY,H::Center);}
                 }
                 SideItem::Date(_) => if let Some(day)=resident_day {day.draw_side(c,cx,mid);},
                 SideItem::Weather => self.draw_side_weather(c,cx,mid),
@@ -200,9 +197,10 @@ impl App {
                 SideItem::Battery => paint::battery(c, cx, mid, env.battery, env.charging, 0.72),
                 SideItem::Music => paint::playback_bars(c, cx, mid, self.t, self.media.playing, theme::WHITE),
                 SideItem::Focus => {
-                    let minutes = (self.pomo.remaining / 60.0).ceil().max(0.0) as u32;
-                    let color = if self.pomo.phase == Phase::Focus { theme::RED_TOP } else { theme::GREEN };
-                    c.circle(cx, mid - 5.0, 3.0, color);
+                    let active = self.pomo.phase == Phase::Focus;
+                    let ink = if active { theme::RED_TOP } else { theme::GREEN };
+                    let minutes = (self.pomo.remaining.max(0.0) / 60.0).ceil() as u32;
+                    c.circle(cx, mid - 5.0, 3.0, ink);
                     c.text(cx, mid + 9.0, &format!("{minutes}′"), size::TINY, W::Semibold, theme::WHITE, H::Center);
                 }
                 SideItem::Performance(h) => self.side_performance(c,cx,mid,h),
@@ -218,20 +216,6 @@ impl App {
                     if c.hit(0.0,mid-h/2.0,width,h,"side-jimeng").clicked(){self.dabai.jimeng.selected=true;self.show_page(6);}
                 },
                 SideItem::Quota(index, h) => self.draw_quota_side(c, cx, mid, h, index),
-                #[cfg(feature="sdk-js")]
-                SideItem::Pinned(index) => if let Some(display) = self.pinned_displays.get(index) {
-                    let width = display.side_width(width);
-                    if c.live && c.rect(cx - width / 2.0, mid - h / 2.0, width, h).intersect(c.painter.clip_rect()).is_positive() {
-                        self.visible_plugin_pins.push(index);
-                    }
-                    let (click, repaint_after, animating) =
-                        display.draw(c, cx, mid, width, true, self.pinned_canvas_theme());
-                    self.pinned_frame.include(repaint_after, animating);
-                    if click {
-                        let id=display.plugin.clone();
-                        self.show_status_page(&id);
-                    }
-                },
                 SideItem::Bell => {
                     if let Some(at)=self.notification_bell(){
                         paint::bell(&c.scaled(cx, mid, 1.1), cx, mid, theme::WHITE, paint::bell_swing(self.t - at));
@@ -239,18 +223,15 @@ impl App {
                     }
                 }
             }
-            y += h;
         }
     }
 }
 
 /// 竖排时间：「09:41」→ 「09」「41」；12 小时制去掉上午 / 下午等文字。
-pub(crate) fn side_clock(text: &str) -> (String, String) {
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit() || *c == ':').collect();
-    match digits.split_once(':') {
-        Some((h, m)) if !h.is_empty() => (h.to_string(), m.chars().take(2).collect()),
-        _ => ("--".into(), "--".into()),
-    }
+pub(crate) fn side_clock(text: &str) -> [&str;3] {
+    let Some(time)=text.split(|c:char| !c.is_ascii_digit() && c!=':').find(|t|t.contains(':')) else { return ["--";3] };
+    let mut digits=time.split(':');
+    std::array::from_fn(|_|digits.next().filter(|s|!s.is_empty()).unwrap_or("--"))
 }
 
 #[cfg(test)]
@@ -258,8 +239,9 @@ mod tests {
     use super::*;
     #[test]
     fn clock_splits_into_two_lines() {
-        assert_eq!(side_clock("09:41"), ("09".into(), "41".into()));
-        assert_eq!(side_clock("下午 9:05"), ("9".into(), "05".into()));
-        assert_eq!(side_clock("--:--"), ("--".into(), "--".into()));
+        assert_eq!(side_clock("09:41"), ["09","41","--"]);
+        assert_eq!(side_clock("下午 9:05"), ["9","05","--"]);
+        assert_eq!(side_clock("9:05:17 PM"), ["9","05","17"]);
+        assert_eq!(side_clock("--:--"), ["--";3]);
     }
 }

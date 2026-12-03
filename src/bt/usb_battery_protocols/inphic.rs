@@ -1,55 +1,34 @@
-//! 英菲克 IN10（2.4G 8K 接收器）的只读被动电量监听。
-//!
-//! 帧格式和设备类型码参考 InphicBatteryTray（MIT），并由 Windows 11 实机抓包验证。
+//! IN10 receiver telemetry. Device identity and message codes are documented by
 //! https://github.com/Tan-TanZi/InphicBatteryTray
-//!
-//! 完整许可声明见 THIRD_PARTY_NOTICES.txt。
+use super::channel::{deadline, open, reading, receive, Reading};
 
-use super::super::usb_hid;
-use std::time::{Duration, Instant};
-
-const REPORT_LEN: usize = 5;
-const REPORT_ID: u8 = 0x03;
-// 鼠标在线时约每 2 秒主动广播一次电量，3 秒窗口可稳定捕获一帧。
-const PASSIVE_TIMEOUT: Duration = Duration::from_millis(3_000);
-
-pub(super) fn read_in10(instance: &str) -> Option<(u8, Option<bool>)> {
-    let mut matches = usb_hid::collections(instance).into_iter().filter(|c| {
-        (c.interface, c.usage_page, c.usage) == (Some(2), 0x000a, 0x0000)
-            && c.input_len == REPORT_LEN
-            && c.supports_report(REPORT_ID, false)
-    });
-    let collection = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    let mut handle = collection.open()?;
-    let deadline = Instant::now() + PASSIVE_TIMEOUT;
-    while Instant::now() < deadline {
-        let reply = handle.read(deadline)?;
-        if let Some(reading) = parse_in10(&reply) {
-            return Some(reading);
-        }
-    }
-    None
+pub(super) fn read_in10(instance: &str) -> Option<Reading> {
+    let mut receiver = open(instance, |c| {
+        c.interface == Some(2)
+            && c.usage_page == 10
+            && c.usage == 0
+            && c.input_len == 5
+            && c.supports_report(3, false)
+    })?;
+    receive(&mut receiver, deadline(3000), decode)
 }
 
-fn parse_in10(report: &[u8]) -> Option<(u8, Option<bool>)> {
-    if report.len() != REPORT_LEN {
+fn decode(packet: &[u8]) -> Option<Reading> {
+    let [kind, model, page, power, level] = *<&[u8; 5]>::try_from(packet).ok()?;
+    if kind != 3
+        || !(0x40..=0x41).contains(&page)
+        || ![0x73, 0x90, 0x93, 0x95, 0x98, 0x99].contains(&model)
+    {
         return None;
     }
-    match report {
-        [REPORT_ID, 0x73 | 0x90 | 0x93 | 0x95 | 0x98 | 0x99, 0x40 | 0x41, charge, level @ 0..=100] =>
-        {
-            let charging = match *charge {
-                1 => Some(false),
-                2 | 3 => Some(true),
-                _ => None,
-            };
-            Some((*level, charging))
-        }
-        _ => None,
-    }
+    reading(
+        level,
+        match power {
+            1 => Some(false),
+            2 | 3 => Some(true),
+            _ => None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -57,28 +36,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inphic_in10_parses_captured_reports_and_rejects_noise() {
-        // Windows 11 实测 1D57:FA65 抓包样本（50%，未充电）。
-        assert_eq!(
-            parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x32]),
-            Some((50, Some(false)))
-        );
-        // 充电与不同设备类型码。
-        assert_eq!(
-            parse_in10(&[0x03, 0x93, 0x41, 0x02, 0x64]),
-            Some((100, Some(true)))
-        );
-        assert_eq!(
-            parse_in10(&[0x03, 0x98, 0x40, 0x03, 0x50]),
-            Some((80, Some(true)))
-        );
-        assert_eq!(parse_in10(&[0x03, 0x95, 0x40, 0x00, 0x00]), Some((0, None)));
-
-        assert_eq!(parse_in10(&[0x04, 0x93, 0x40, 0x01, 0x32]), None);
-        assert_eq!(parse_in10(&[0x03, 0x80, 0x40, 0x01, 0x32]), None);
-        assert_eq!(parse_in10(&[0x03, 0x93, 0x20, 0x01, 0x32]), None);
-        assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x65]), None);
-        assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01]), None);
-        assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x32, 0x00]), None);
+    fn in10_listens_only_for_documented_battery_pages() {
+        for family in [0x73, 0x90, 0x93, 0x95, 0x98, 0x99] {
+            for (byte, expected) in [
+                (0, None),
+                (1, Some(false)),
+                (2, Some(true)),
+                (3, Some(true)),
+                (255, None),
+            ] {
+                for page in [0x40, 0x41] {
+                    assert_eq!(decode(&[3, family, page, byte, 0]), Some((0, expected)));
+                }
+            }
+        }
+        for bad in [
+            &[3, 0x93, 0x40, 1, 101][..],
+            &[3, 0x94, 0x41, 1, 24],
+            &[3, 0x93, 0x3f, 1, 60],
+            &[2, 0x93, 0x40, 1, 15],
+            &[3, 0x93, 0x40, 1],
+            &[3, 0x93, 0x40, 1, 30, 1],
+        ] {
+            assert_eq!(decode(bad), None);
+        }
     }
 }

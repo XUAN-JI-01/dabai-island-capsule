@@ -1,6 +1,7 @@
 //! 自动检查正式版更新，下载与安装由用户确认。
 use eframe::egui;
 use std::{io::{Read, Write}, path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+mod dialog;
 mod github;
 use github::check_github;
 
@@ -117,25 +118,44 @@ impl State {
     }
 
     fn begin_check(&mut self, ctx: &egui::Context, automatic_until: Option<Instant>, load: impl FnOnce() -> CheckResult + Send + 'static) -> bool {
-        if self.rx.is_some() || (automatic_until.is_none() && !self.manual_wait().is_zero()) { return false; }
-        let (tx, rx) = mpsc::channel(); self.rx = Some(rx); self.automatic_check_until = automatic_until;
-        self.message.clear(); self.result = None; self.dialog_open = false; self.focus_requested = false;
-        let ctx = ctx.clone();
-        std::thread::spawn(move || { let _ = tx.send(Event::Checked(load())); ctx.request_repaint(); });
+        let throttled=automatic_until.is_none() && !self.manual_wait().is_zero();
+        if throttled || self.rx.is_some() {return false;}
+        let (sender,inbox)=mpsc::channel();
+        let repaint=ctx.clone();
+        let worker=std::thread::Builder::new().name("capsule-update-check".into()).spawn(move|| {
+            if sender.send(Event::Checked(load())).is_ok() {repaint.request_repaint();}
+        });
+        if worker.is_err() {
+            self.message=crate::tr!("暂时无法启动更新检查，请稍后重试。","Could not start the update check. Try again shortly.").into();
+            if automatic_until.is_some() {self.remember_check(RETRY_INTERVAL);}
+            return false;
+        }
+        self.result=None;
+        self.message.clear();
+        self.dialog_open=false;
+        self.focus_requested=false;
+        self.automatic_check_until=automatic_until;
+        self.rx=Some(inbox);
         true
     }
 
+    fn next_worker_event(&mut self) -> Option<Event> {
+        let inbox = self.rx.as_ref()?;
+        match inbox.try_recv() {
+            Ok(event) => Some(event),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.rx.take();
+                self.cancel.take();
+                if self.automatic_check_until.take().is_some() { self.remember_check(RETRY_INTERVAL); }
+                self.message = crate::tr!("检查或下载已中断，请重试。", "The update was interrupted. Try again.").into();
+                None
+            }
+        }
+    }
+
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
-        loop {
-            let event = match self.rx.as_ref().map(|rx| rx.try_recv()) {
-                Some(Ok(event)) => event,
-                Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    self.rx = None; self.cancel = None;
-                    if self.automatic_check_until.take().is_some() { self.remember_check(RETRY_INTERVAL); }
-                    self.message = crate::tr!("检查或下载已中断，请重试。", "The update was interrupted. Try again.").into(); break;
-                }
-                _ => break,
-            };
+        while let Some(event) = self.next_worker_event() {
             match event {
                 Event::Checked(result) => {
                     let automatic_until = self.automatic_check_until.take();
@@ -158,21 +178,7 @@ impl State {
                 }
                 Event::Progress(value) => self.progress = value,
                 Event::Failed(message) => { self.message = message; self.rx = None; self.cancel = None; }
-                Event::Ready(work) => {
-                    if self.cancel.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
-                        self.rx = None; self.cancel = None;
-                        self.message = crate::tr!("下载已取消", "Download canceled").into();
-                        let _ = std::fs::remove_dir_all(work);
-                        continue;
-                    }
-                    let (tx, rx) = mpsc::channel(); self.rx = Some(rx); self.cancel = None;
-                    self.message = crate::tr!("正在准备重启…", "Preparing to restart…").into();
-                    let ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        let event = match launch_installer(&work) { Ok(()) => Event::Installed, Err(error) => Event::Failed(error) };
-                        let _ = tx.send(event); ctx.request_repaint();
-                    });
-                }
+                Event::Ready(work) => self.start_installer(ctx, work),
                 Event::Installed => {
                     self.rx = None;
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
@@ -180,6 +186,28 @@ impl State {
             }
         }
         if self.rx.is_some() && self.automatic_check_until.is_none() { ctx.request_repaint_after(Duration::from_millis(100)); }
+    }
+
+    fn start_installer(&mut self, ctx: &egui::Context, work: std::path::PathBuf) {
+        self.rx = None;
+        if self.cancel.take().is_some_and(|token| token.load(Ordering::Relaxed)) {
+            self.message = crate::tr!("下载已取消", "Download canceled").into();
+            let _ = std::fs::remove_dir_all(work);
+            return;
+        }
+        let (sender, inbox) = mpsc::channel();
+        let display = ctx.clone();
+        let worker = std::thread::Builder::new().name("capsule-update-install".into()).spawn(move || {
+            let outcome = launch_installer(&work).map_or_else(Event::Failed, |()| Event::Installed);
+            if sender.send(outcome).is_ok() { display.request_repaint(); }
+        });
+        self.message = match worker {
+            Ok(_) => {
+                self.rx = Some(inbox);
+                crate::tr!("正在准备重启…", "Preparing to restart…").into()
+            }
+            Err(_) => crate::tr!("暂时无法启动安装程序，请稍后重试。", "Could not start the installer. Try again shortly.").into(),
+        };
     }
 
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui) {
@@ -217,128 +245,6 @@ impl State {
         self.dialog_open = false;
     }
 
-    pub(crate) fn dialog_ui(&mut self, ctx: &egui::Context) {
-        use crate::theme::{self, W};
-        if !self.dialog_open { return; }
-        let Some(Ok(Some(release))) = &self.result else { return; };
-        let release = release.clone();
-        let focus = std::mem::take(&mut self.focus_requested);
-        let logo = self.logo.get_or_insert_with(|| {
-            let icon = theme::app_icon();
-            ctx.load_texture("update-logo", egui::ColorImage::from_rgba_unmultiplied([icon.width as usize,icon.height as usize],&icon.rgba),egui::TextureOptions::LINEAR)
-        }).id();
-        let installing = self.rx.is_some() && self.cancel.is_none();
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daozai-update"),
-            egui::ViewportBuilder::default().with_title(crate::tr!("大白的岛更新", "Dabai Island Update")).with_icon(theme::app_icon())
-                .with_inner_size([520.0, 416.0]).with_resizable(false).with_decorations(false)
-                .with_transparent(true).with_active(true), |ctx, _| {
-                if focus {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                if ctx.input(|input| input.viewport().close_requested()) {
-                    if installing { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
-                    else { self.dismiss(); return; }
-                }
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let window = ui.max_rect().shrink(8.0);
-                    #[cfg(windows)]
-                    clip_update_window(window, ctx.pixels_per_point());
-                    ui.painter().rect_filled(window, 22.0, egui::Color32::from_rgb(25,25,28));
-                    ui.painter().rect_stroke(window, 22.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(55,55,61)), egui::StrokeKind::Inside);
-                    let close_rect = egui::Rect::from_min_size(window.right_top()+egui::vec2(-42.0,12.0),egui::vec2(28.0,28.0));
-                    let close = ui.interact(close_rect, ui.id().with("update-close"), egui::Sense::click()).on_hover_text(crate::tr!("关闭", "Close"));
-                    if close.hovered() { ui.painter().rect_filled(close_rect, 8.0, theme::BTN_HOVER); }
-                    let center = close_rect.center();
-                    for direction in [-1.0,1.0] {
-                        ui.painter().line_segment([center+egui::vec2(-4.0,-4.0*direction),center+egui::vec2(4.0,4.0*direction)],egui::Stroke::new(1.5,theme::GRAY));
-                    }
-                    if close.clicked() && !installing { self.dismiss(); }
-                    let drag_rect = egui::Rect::from_min_max(window.min,egui::pos2(close_rect.left()-8.0,window.top()+42.0));
-                    if ui.interact(drag_rect,ui.id().with("update-drag"),egui::Sense::drag()).drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(window.shrink2(egui::vec2(24.0,24.0))), |ui| {
-                        let style = ui.style_mut();
-                        style.visuals.override_text_color = Some(theme::WHITE);
-                        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(10);
-                        style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(10);
-                        style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(10);
-                        style.spacing.item_spacing = egui::vec2(10.0,8.0);
-                        style.text_styles.insert(egui::TextStyle::Body,theme::font(13.0,W::Regular));
-                        style.text_styles.insert(egui::TextStyle::Button,theme::font(13.0,W::Semibold));
-                        ui.horizontal(|ui| {
-                            ui.image((logo,egui::vec2(52.0,52.0)));
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(crate::tr!("大白的岛有新版本了", "A Dabai Island update is available")).font(theme::font(21.0,W::Semibold)));
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(option_env!("DAOZAI_BUILD_LABEL").unwrap_or(env!("CARGO_PKG_VERSION"))).color(theme::DIM));
-                                    ui.label(egui::RichText::new("→").color(theme::DIM));
-                                    egui::Frame::new().fill(theme::alpha_blue(0.12)).corner_radius(6.0)
-                                        .inner_margin(egui::Margin::symmetric(8,3)).show(ui, |ui| {
-                                            ui.label(egui::RichText::new(&release.version).color(theme::BLUE).font(theme::font(12.0,W::Semibold)));
-                                        });
-                                });
-                            });
-                        });
-                        ui.add_space(12.0);
-                        egui::Frame::new().fill(egui::Color32::from_rgb(35,35,39)).corner_radius(12.0)
-                            .inner_margin(16.0).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(egui::RichText::new(crate::tr!("本次更新", "What's new")).color(theme::GRAY).font(theme::font(11.5,W::Semibold)));
-                                egui::ScrollArea::vertical().id_salt("update-notes").max_height(96.0).min_scrolled_height(96.0)
-                                    .auto_shrink([false,false]).show(ui, |ui| {
-                                        if release.notes.trim().is_empty() { ui.label(crate::tr!("新版本已准备好。", "The update is ready.")); }
-                                        else { for line in release.notes.lines() {
-                                            let line = line.trim();
-                                            if line.is_empty() { ui.add_space(3.0); continue; }
-                                            let heading = line.starts_with('#');
-                                            let text = if heading { line.trim_start_matches('#').trim().to_owned() }
-                                                else if let Some(item) = line.strip_prefix("- ").or_else(||line.strip_prefix("* ")) { format!("•  {item}") }
-                                                else { line.to_owned() };
-                                            ui.label(egui::RichText::new(text).font(theme::font(13.0,if heading{W::Semibold}else{W::Regular})).color(egui::Color32::from_gray(225)));
-                                        } }
-                                    });
-                            });
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(if self.message.is_empty(){crate::tr!("更新后自动重启，设置和记录会保留。", "Dabai Island restarts after updating and keeps your settings and history.")}else{&self.message}).color(theme::DIM).size(11.5));
-                        if self.cancel.is_some() {
-                            ui.add(egui::ProgressBar::new(self.progress).fill(theme::BLUE).desired_height(8.0));
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(if self.progress==0.0{crate::tr!("正在连接下载服务器…", "Connecting to the download server…").into()}else if self.progress<1.0{crate::tr!("正在下载更新 · {:.0}%", "Downloading update · {:.0}%";self.progress*100.0)}else{crate::tr!("正在校验安装包…", "Verifying the download…").into()}).color(theme::GRAY));
-                                if ui.button(crate::tr!("取消下载", "Cancel download")).clicked() { self.cancel.as_ref().unwrap().store(true,Ordering::Relaxed); }
-                            });
-                        } else {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(!installing,egui::Button::new(crate::tr!("稍后", "Later")).fill(theme::BTN).min_size(egui::vec2(110.0,40.0))).clicked() { self.dismiss(); }
-                                let install = egui::Button::new(egui::RichText::new(if installing{crate::tr!("正在准备重启…", "Preparing to restart…")}else{crate::tr!("下载并安装", "Download and install")}).color(theme::WHITE))
-                                    .fill(theme::BLUE).min_size(egui::vec2(ui.available_width(),40.0));
-                                if ui.add_enabled(release.package.is_some() && self.rx.is_none(),install).clicked() {
-                                    let (tx,rx)=mpsc::channel(); self.rx=Some(rx);
-                                    let cancel=Arc::new(AtomicBool::new(false)); self.cancel=Some(cancel.clone());
-                                    self.progress=0.0; self.message.clear();
-                                    let ctx=ui.ctx().clone(); let release=release.clone();
-                                    std::thread::spawn(move || {
-                                        let event=match download(&release,&tx,&cancel){Ok(work)=>Event::Ready(work),Err(error)=>Event::Failed(error)};
-                                        let _=tx.send(event); ctx.request_repaint();
-                                    });
-                                }
-                            });
-                        }
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.hyperlink_to(egui::RichText::new(crate::tr!("浏览器下载", "Download in browser")).size(11.5).color(theme::GRAY),release.package.as_ref().map_or(&release.page, |p| &p.url));
-                            ui.label(egui::RichText::new("·").color(theme::DIM));
-                            ui.hyperlink_to(egui::RichText::new(crate::tr!("查看发布说明", "Release notes")).size(11.5).color(theme::GRAY),&release.page);
-                        });
-                        if release.package.is_none() { ui.label(egui::RichText::new(crate::tr!("暂时无法校验更新包，可在发布页下载安装包。", "Package verification is unavailable. Get the installer from the release page.")).size(11.5).color(theme::DIM)); }
-                    });
-                    if self.rx.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
-                });
-            });
-    }
 
 }
 
@@ -354,66 +260,104 @@ fn own_files_kb(dir: &std::path::Path) -> u32 {
 /// 软件管家会统计整个安装文件夹；装进共享文件夹时会显示几十 GB。只在登记的安装位置就是本程序所在目录时写入。
 #[cfg(windows)]
 pub fn record_install_size() {
-    use windows::{core::w, Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_SZ}};
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{core::w, Win32::System::Registry::*};
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\DabaiIslandCapsule");
-    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else { return };
-    let mut buffer = [0u16; 1024];
-    let mut size = (buffer.len() * 2) as u32;
-    if unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("InstallLocation"), RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr().cast()), Some(&mut size)) }.is_err() { return; }
-    let location = String::from_utf16_lossy(&buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(0)]);
-    let same = |a: &std::path::Path, b: &std::path::Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    if location.trim().is_empty() || !same(std::path::Path::new(location.trim()), &dir) { return; }
-    let kb = own_files_kb(&dir);
-    if kb == 0 { return; }
-    let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("EstimatedSize"), REG_DWORD.0, Some((&kb as *const u32).cast()), 4) };
+    let location = w!("InstallLocation");
+    let Ok(executable) = std::env::current_exe() else { return };
+    let Some(parent) = executable.parent() else { return };
+    let Ok(actual) = parent.canonicalize() else { return };
+    let mut size = 0;
+    unsafe {
+        if RegGetValueW(HKEY_CURRENT_USER, key, location, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_err()
+            || !(2..=65536).contains(&size) || size % 2 != 0 { return; }
+        let mut utf16 = vec![0u16; size as usize / 2];
+        if RegGetValueW(HKEY_CURRENT_USER, key, location, RRF_RT_REG_SZ, None,
+            Some(utf16.as_mut_ptr().cast()), Some(&mut size)).is_err() { return; }
+        let Some(end) = utf16.iter().position(|&c| c == 0) else { return };
+        let registered = PathBuf::from(std::ffi::OsString::from_wide(&utf16[..end]));
+        if registered.canonicalize().as_ref().ok() != Some(&actual) { return; }
+        let kb = own_files_kb(&actual);
+        if kb > 0 {
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("EstimatedSize"), REG_DWORD.0,
+                Some((&kb as *const u32).cast()), std::mem::size_of_val(&kb) as u32);
+        }
+    }
 }
 
 #[cfg(windows)]
 fn clip_update_window(rect: egui::Rect, scale: f32) {
-    use windows::Win32::{Foundation::{BOOL, HWND, LPARAM}, Graphics::Gdi::*,
+    use std::cell::Cell;
+    use windows::Win32::{Foundation::{BOOL, HWND, LPARAM, RECT}, Graphics::Gdi::*,
         System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*};
-    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-        let mut title = [0u16; 64];
-        let len = GetWindowTextW(hwnd, &mut title) as usize;
-        if !matches!(String::from_utf16_lossy(&title[..len]).as_str(), "大白的岛更新" | "Dabai Island Update") { return BOOL(1); }
-        let &(rect, scale) = &*(data.0 as *const (egui::Rect, f32));
-        let region = update_window_region(rect, scale);
-        let old = CreateRectRgn(0, 0, 0, 0);
-        GetWindowRgn(hwnd, old);
-        if EqualRgn(old, region).as_bool() || SetWindowRgn(hwnd, region, true) == 0 {
-            let _ = DeleteObject(region);
-        }
-        let _ = DeleteObject(old);
-        BOOL(0)
+    thread_local! { static APPLIED: Cell<Option<(HWND,[i32;5])>> = const { Cell::new(None) }; }
+    unsafe fn update_title(hwnd: HWND) -> bool {
+        let mut text = [0u16; 64];
+        let length = GetWindowTextW(hwnd,&mut text).max(0) as usize;
+        ["大白的岛更新","Dabai Island Update"].iter().any(|s| s.encode_utf16().eq(text[..length].iter().copied()))
     }
-    let data = (rect, scale);
-    unsafe { let _ = EnumThreadWindows(GetCurrentThreadId(), Some(visit), LPARAM(&data as *const _ as isize)); }
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> BOOL {
+        if update_title(hwnd) {
+            *(data.0 as *mut Option<HWND>)=Some(hwnd);
+            BOOL(0)
+        } else {BOOL(1)}
+    }
+    let shape=update_window_bounds(rect,scale);
+    let previous=APPLIED.get();
+    let mut window=previous.map(|(h,_)|h).filter(|&h| unsafe {
+        GetWindowThreadProcessId(h,None)==GetCurrentThreadId() && update_title(h)
+    });
+    unsafe {
+        if window.is_none() {
+            let _=EnumThreadWindows(GetCurrentThreadId(),Some(find),LPARAM(std::ptr::from_mut(&mut window) as isize));
+        }
+        let Some(hwnd)=window else { APPLIED.set(None); return };
+        if previous==Some((hwnd,shape)) {
+            let kind=GetWindowRgnBox(hwnd,&mut RECT::default());
+            if kind==COMPLEXREGION || kind==SIMPLEREGION { return; }
+        }
+        let region=update_window_region(rect,scale);
+        if region.0.is_null() {return;}
+        if SetWindowRgn(hwnd,region,true)==0 {
+            let _=DeleteObject(region);
+            APPLIED.set(None);
+        } else {
+            APPLIED.set(Some((hwnd,shape)));
+        }
+    }
 }
 
 #[cfg(windows)]
-unsafe fn update_window_region(rect: egui::Rect, scale: f32) -> windows::Win32::Graphics::Gdi::HRGN {
-    windows::Win32::Graphics::Gdi::CreateRoundRectRgn(
-        (rect.left()*scale).round() as i32, (rect.top()*scale).round() as i32,
-        (rect.right()*scale).round() as i32 + 1, (rect.bottom()*scale).round() as i32 + 1,
-        (44.0*scale).round() as i32, (44.0*scale).round() as i32,
-    )
+fn update_window_bounds(rect:egui::Rect,scale:f32) -> [i32;5] {
+    let px=|v:f32| (v*scale).round() as i32;
+    [px(rect.left()),px(rect.top()),px(rect.right()).saturating_add(1),
+        px(rect.bottom()).saturating_add(1),px(44.)]
+}
+
+#[cfg(windows)]
+unsafe fn update_window_region(rect:egui::Rect,scale:f32) -> windows::Win32::Graphics::Gdi::HRGN {
+    let [left,top,right,bottom,diameter]=update_window_bounds(rect,scale);
+    windows::Win32::Graphics::Gdi::CreateRoundRectRgn(left,top,right,bottom,diameter,diameter)
 }
 
 fn update_agent_builder(proxy: Option<&str>, timeout: Duration) -> Result<ureq::AgentBuilder, String> {
-    // 整体 timeout 会覆盖读取超时，分别限制连接和无数据等待。
-    let mut builder = ureq::AgentBuilder::new().try_proxy_from_env(false)
-        .timeout_connect(Duration::from_secs(20)).timeout_read(timeout).timeout_write(timeout);
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(ureq::Proxy::new(proxy).map_err(|_| crate::tr!("代理地址无效，请检查代理设置后重试", "Invalid proxy address. Check your proxy settings and try again."))?);
+    let builder = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_write(timeout)
+        .timeout_read(timeout);
+    match proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(address) => ureq::Proxy::new(address).map(|endpoint| builder.proxy(endpoint))
+            .map_err(|_| crate::tr!("代理地址无效，请检查代理设置后重试", "Invalid proxy address. Check your proxy settings and try again.").to_owned()),
+        None => Ok(builder),
     }
-    Ok(builder)
 }
 
 pub(crate) fn http_agent_builder() -> Result<ureq::AgentBuilder, String> {
-    let proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
-        .iter().find_map(|key| std::env::var(key).ok().filter(|value| !value.trim().is_empty()))
-        .or_else(crate::quota::system_proxy);
-    update_agent_builder(proxy.as_deref(), Duration::from_secs(15))
+    let environment = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
+        .into_iter().filter_map(|key| std::env::var(key).ok()).find(|raw| !raw.trim().is_empty());
+    let endpoint = environment.or_else(crate::quota::system_proxy);
+    update_agent_builder(endpoint.as_deref(), Duration::from_secs(15))
 }
 
 fn metadata(response: ureq::Response) -> Result<serde_json::Value, String> {
@@ -442,18 +386,22 @@ fn https_host(url: &url::Url, host: &str) -> bool {
 }
 
 fn release_info(value: &serde_json::Value, current: &str) -> Result<Option<Release>, String> {
-    let Some(tag) = parse_release(value, current)? else { return Ok(None); };
-    let name = package_name(&tag);
-    let expected = format!("{REPOSITORY}/releases/download/{tag}/{name}");
-    let package = value["assets"].as_array().and_then(|assets| assets.iter().find(|asset| asset["name"] == name))
-        .and_then(|asset| {
-            let hash = asset["digest"].as_str()?.strip_prefix("sha256:")?;
-            let size = asset["size"].as_u64()?;
-            (asset["browser_download_url"].as_str()? == expected && valid_package_fields(size, hash))
-                .then(|| Package { url: expected, size, hash: hash.to_ascii_lowercase() })
-        });
-    Ok(Some(Release { page: format!("{REPOSITORY}/releases/tag/{tag}"), version: tag,
-        notes: value["body"].as_str().unwrap_or("").to_owned(), package, retry_at: None }))
+    fn verified_asset(asset: &serde_json::Value, expected: &str) -> Option<Package> {
+        let url = asset.get("browser_download_url")?.as_str()?;
+        let size = asset.get("size")?.as_u64()?;
+        let hash = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+        if url != expected || !valid_package_fields(size, hash) { return None; }
+        Some(Package { url: url.to_owned(), size, hash: hash.to_ascii_lowercase() })
+    }
+    let Some(version) = parse_release(value, current)? else { return Ok(None) };
+    let filename = package_name(&version);
+    let expected = format!("{REPOSITORY}/releases/download/{version}/{filename}");
+    let package = value.get("assets").and_then(|a| a.as_array()).into_iter().flatten()
+        .filter(|asset| asset.get("name").and_then(|n| n.as_str()) == Some(&filename))
+        .find_map(|asset| verified_asset(asset, &expected));
+    let page = format!("{REPOSITORY}/releases/tag/{version}");
+    let notes = value.get("body").and_then(|n| n.as_str()).unwrap_or_default().into();
+    Ok(Some(Release { version, notes, package, page, retry_at: None }))
 }
 
 fn download(release: &Release, tx: &mpsc::Sender<Event>, cancel: &AtomicBool) -> Result<PathBuf, String> {
@@ -512,46 +460,47 @@ fn launch_installer(work: &std::path::Path) -> Result<(), String> {
         .map_err(|_| crate::tr!("无法启动更新程序，请通过浏览器下载安装", "Could not start the updater. Download and install the update in your browser."))?;
     // 脚本完成二次校验和解压后，才允许主程序退出。
     let ready = work.join("ready");
-    let deadline = Instant::now() + INSTALL_PREPARE_TIMEOUT;
-    let failure = loop {
-        match child.try_wait() {
-            Ok(None) => {}
-            Ok(Some(status)) => break crate::tr!("更新程序在准备安装时退出（退出码 {}），请通过浏览器下载后安装。", "The updater exited during setup (code {}). Download and install the update in your browser."; status.code().unwrap_or(-1)),
-            Err(error) => break crate::tr!("无法读取更新程序状态（{error}），请通过浏览器下载后安装。", "Could not read updater status ({error}). Download and install the update in your browser.";),
+    let started=Instant::now();
+    let mut interval=Duration::from_millis(25);
+    let failure=loop {
+        // A dead child cannot acknowledge the executable hand-off, even if it left a marker.
+        let alive=child.try_wait().map_err(|error|crate::tr!("无法读取更新程序状态（{error}）","Could not read updater status ({error}).";));
+        if let Err(reason)=alive {break reason;}
+        if let Ok(Some(status))=alive {
+            break crate::tr!("更新程序在准备安装时退出（退出码 {}），请通过浏览器下载后安装。","The updater exited during setup (code {}). Download and install the update in your browser.";status.code().unwrap_or(-1));
         }
-        if ready.is_file() { return Ok(()); }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break crate::tr!("安装准备超时，请稍后重试或通过浏览器下载后安装。", "Installation preparation timed out. Try again or download the update in your browser.").into();
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        if ready.is_file(){return Ok(());}
+        let left=INSTALL_PREPARE_TIMEOUT.saturating_sub(started.elapsed());
+        if left.is_zero(){break crate::tr!("安装准备超时，请稍后重试或通过浏览器下载后安装。","Installation preparation timed out. Try again or download the update in your browser.").into();}
+        std::thread::sleep(interval.min(left));
+        interval=(interval*2).min(Duration::from_millis(250));
     };
-    if child.kill().is_ok() { let _ = child.wait(); }
-    Err(std::fs::read_to_string(work.join("error.txt")).unwrap_or(failure))
+    if matches!(child.try_wait(),Ok(None)) && child.kill().is_ok(){let _=child.wait();}
+    let mut detail=String::new();
+    if let Ok(file)=std::fs::File::open(work.join("error.txt")){
+        let _=file.take(16_384).read_to_string(&mut detail);
+    }
+    Err(if detail.trim().is_empty(){failure}else{detail})
 }
 #[cfg(not(windows))]
 fn launch_installer(_: &std::path::Path) -> Result<(), String> { Err(crate::tr!("仅支持 Windows 应用内更新", "In-app updates are available on Windows").into()) }
 
 fn version(value: &str) -> Option<[u64; 3]> {
-    let mut parts = value.strip_prefix('v').unwrap_or(value).split('.');
-    let mut numbers = [0; 3];
-    for number in &mut numbers {
-        let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) { return None; }
-        *number = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(numbers)
+    let tag=value.strip_prefix('v').unwrap_or(value);
+    let component=|s:&str| s.bytes().all(|b|b.is_ascii_digit()).then(||s.parse::<u64>().ok()).flatten();
+    let (major,rest)=tag.split_once('.')?;
+    let (minor,patch)=rest.split_once('.')?;
+    Some([component(major)?,component(minor)?,component(patch)?])
 }
 
 fn parse_release(value: &serde_json::Value, current: &str) -> Result<Option<String>, String> {
-    let invalid = || crate::tr!("更新信息格式异常，请稍后重试", "Invalid update data. Try again later.").to_owned();
-    if value["draft"].as_bool() != Some(false) || value["prerelease"].as_bool() != Some(false) {
-        return Err(invalid());
-    }
-    let tag = value["tag_name"].as_str().ok_or_else(invalid)?;
-    let latest = version(tag).ok_or_else(invalid)?;
-    let current = version(current).ok_or_else(invalid)?;
-    Ok((latest > current).then(|| tag.to_owned()))
+    let evaluate=||{
+        let entry=value.as_object()?;
+        for field in ["draft","prerelease"] {if entry.get(field)?.as_bool()? {return None;}}
+        let tag=entry.get("tag_name")?.as_str()?;
+        Some((version(tag)?>version(current)?).then(||tag.to_owned()))
+    };
+    evaluate().ok_or_else(||crate::tr!("更新信息格式异常，请稍后重试","Invalid update data. Try again later.").to_owned())
 }
 
 #[cfg(test)]

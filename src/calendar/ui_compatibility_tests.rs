@@ -1,6 +1,55 @@
 use super::*;
 use crate::calendar::{Config,Event,Provider};
 
+#[test]
+fn agenda_month_button_requests_the_next_month_from_its_rendered_hit_area() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.app.open_calendar(None);
+    h.hover(H::local(250., 90.), 1.);
+    h.click_text("列表");
+    h.app.calendar.config = Some(Config {
+        username: "demo@example.invalid".into(), provider: Provider::Feishu, href: None, server: None,
+    });
+    let expected = h.app.calendar.view.month.checked_add_months(chrono::Months::new(1)).unwrap();
+    let button = h.ctx.read_response(egui::Id::new(("card", true, ("agenda-month", "›")))).unwrap();
+    assert!(h.hit.contains(button.rect.center()));
+    h.click(button.rect.center());
+    assert_eq!(h.app.calendar.view.month, expected);
+    assert!(h.cmds.iter().any(|cmd| matches!(cmd, crate::app::Cmd::CalendarMonth(date) if *date == expected)));
+}
+
+#[test]
+fn fourth_agenda_row_remains_inside_the_card_and_can_scroll_and_select() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 28).unwrap();
+    let at = date.and_hms_opt(10, 0, 0).unwrap().and_local_timezone(chrono::Local).earliest().unwrap().timestamp();
+    h.app.select_calendar_day(date);
+    h.app.calendar.view.loaded = Some(h.app.calendar.view.month);
+    h.app.calendar.view.events = (0..7).map(|i| crate::mail::Meeting {
+        uid: format!("fixture-{i}"), title: format!("日程 {i}"), at: String::new(), all_day: false,
+        start: at + i * 3600, end: Some(at + i * 3600 + 1200),
+    }).collect();
+    h.app.open_calendar(None);
+    h.hover(H::local(250., 90.), 1.);
+    let row = h.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text() == "日程 4" => {
+            let bounds = t.visual_bounding_rect();
+            assert!(shape.clip_rect.contains_rect(bounds));
+            Some(bounds.center())
+        }
+        _ => None,
+    }).unwrap();
+    h.hover(row, 0.2);
+    h.wheel(-40.);
+    assert_eq!(h.app.calendar.view.first, 1);
+    h.click_text("日程 2");
+    h.frame(vec![]);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text()=="12:00" && t.galley.job.sections[0].format.font_id.size >= 23.)));
+}
+
 #[cfg(windows)]
 #[test]
 fn caldav_login_page_blocks_saving_but_empty_calendar_can_be_saved() {

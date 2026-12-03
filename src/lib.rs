@@ -5,21 +5,10 @@
 //! - `model` / `lyrics` / `smtc` / `icons`：数据、歌词、系统媒体、文件图标
 //! - `native` / `tray`：仅 Windows 的窗口区域、命中穿透与托盘
 
-#[cfg(any(feature="sdk-js",feature="sdk-wasm"))]
-#[path="../spike/mod.rs"]
-pub mod sdk_spike;
 pub mod display_layout;
 pub mod diagnostics_tool;
 pub mod rtl_text;
 mod mail_privacy;
-#[cfg(windows)]
-mod plugin_notice;
-#[cfg(windows)]
-mod plugin_notice_settings;
-#[cfg(windows)]
-mod plugin_notice_ui;
-#[cfg(all(windows, feature = "sdk-js"))]
-mod codex_live_ui;
 pub mod poll_clock;
 pub mod resources;
 pub mod anim;
@@ -33,6 +22,8 @@ pub mod agent_bridge;
 mod capsule_desk;
 #[cfg(windows)]
 mod local_sessions;
+#[cfg(windows)]
+mod windows_metadata;
 mod desk_icons;
 mod desk_ui;
 mod message_source;
@@ -42,6 +33,10 @@ mod control_page;
 mod dabai_face;
 mod dabai_gestures;
 mod payroll;
+#[cfg(any(windows, test))]
+mod shift_mascot;
+#[cfg(windows)]
+pub mod offwork_fireworks;
 mod activity_indicators;
 mod agent_sources;
 mod jimeng;
@@ -63,6 +58,9 @@ pub mod glass;
 pub mod skin_paint;
 pub mod icons;
 pub mod input;
+#[cfg(windows)]
+#[path = "bt/halo_worker/job.rs"]
+pub(crate) mod windows_child;
 pub mod lyrics;
 pub mod mail;
 pub mod mail_format;
@@ -79,18 +77,6 @@ pub mod renderer;
 pub mod material;
 pub mod otp;
 pub mod quota;
-#[cfg(feature = "sdk-js")]
-mod quota_plugin;
-#[cfg(feature = "sdk-js")]
-mod plugin_canvas;
-#[cfg(feature = "sdk-js")]
-mod plugin_canvas_ui;
-#[cfg(feature = "sdk-js")]
-mod plugin_setting_catalog;
-#[cfg(feature = "sdk-js")]
-mod plugin_status;
-#[cfg(feature = "sdk-js")]
-mod plugin_status_ui;
 mod quota_ui;
 pub mod weather;
 mod weather_ui;

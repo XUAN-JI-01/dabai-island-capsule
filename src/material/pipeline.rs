@@ -1,948 +1,421 @@
-use bytemuck::{Pod, Zeroable};
-use eframe::{
-    egui::{self, epaint::PaintCallbackInfo},
-    egui_wgpu::{self, Callback, CallbackTrait},
-    wgpu,
-};
-
-use super::CleanPlate;
+//! Upload only the sampled desktop tile. A single sampled texture serves nearby animation
+//! sizes; the shader receives both its allocation and the occupied rectangle.
+use super::{CleanPlate, ScreenRect};
 use crate::model::Dock;
+use bytemuck::{Pod, Zeroable};
+use eframe::{egui, egui_wgpu, wgpu};
+use std::num::NonZeroU64;
 
 const PRELUDE: &str = include_str!("prelude.wgsl");
 pub(super) const DEBUG_SHADER: &str = include_str!("debug.wgsl");
 
-/// 插件 API 1 的 uniform 布局。修改字段时同步核对 prelude 的偏移测试。
+type Vector = [f32; 4];
+type Controls = [Vector; 16];
+/// Material ABI v1. Offsets of these lanes are verified against Naga's WGSL layout.
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
 pub(super) struct Frame {
-    pub capture: [f32; 4],
-    pub body: [f32; 4],
-    pub shape: [f32; 4],
-    pub notch: [f32; 4],
-    pub env: [f32; 4],
-    pub tint: [f32; 4],
-    pub tex: [f32; 4],
+    pub capture: Vector,
+    pub body: Vector,
+    pub shape: Vector,
+    pub notch: Vector,
+    pub env: Vector,
+    pub tint: Vector,
+    pub tex: Vector,
     pub count: [u32; 4],
-    pub ctl_rect: [[f32; 4]; 16],
-    pub ctl_shape: [[f32; 4]; 16],
-    pub ctl_spring: [[f32; 4]; 16],
-    pub params: [[f32; 4]; 8],
-    pub motion: [f32; 4],
+    pub ctl_rect: Controls,
+    pub ctl_shape: Controls,
+    pub ctl_spring: Controls,
+    pub params: [Vector; 8],
+    pub motion: Vector,
 }
-
-const FRAME_SIZE: u64 = size_of::<Frame>() as u64;
-
 impl Frame {
     fn uniform_bytes(&mut self) -> &[u8] {
-        self.notch[3] = 0.0;
-        self.count[2..].fill(0);
-        self.motion[3] = 0.0;
+        let [controls, edge, _, _] = self.count;
+        self.count = [controls, edge, 0, 0];
+        for pad in [&mut self.notch[3], &mut self.motion[3]] {
+            *pad = 0.;
+        }
         bytemuck::bytes_of(self)
+    }
+    fn set_view(&mut self, tile: wgpu::Extent3d, capacity: wgpu::Extent3d, dock: Dock) {
+        self.tex = [
+            capacity.width as f32,
+            capacity.height as f32,
+            tile.width as f32,
+            tile.height as f32,
+        ];
+        self.count[1] = match dock {
+            Dock::Left => 1,
+            Dock::Right => 2,
+            Dock::Top => 0,
+            Dock::Bottom => 3,
+        };
     }
 }
 
+fn shader_source(body: &str) -> String {
+    let mut combined = String::with_capacity(PRELUDE.len() + 1 + body.len());
+    combined.push_str(PRELUDE);
+    combined.push('\n');
+    combined.push_str(body);
+    combined
+}
+fn validate_shader(source: &str) -> Result<wgpu::naga::Module, String> {
+    use wgpu::naga::{
+        self,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+    let entry_ok = module.entry_points.len() == 2
+        && module.entry_points.iter().all(|e| {
+            matches!(
+                (e.name.as_str(), e.stage),
+                ("daozai_vs", naga::ShaderStage::Vertex)
+                    | ("daozai_fs", naga::ShaderStage::Fragment)
+            )
+        });
+    if !entry_ok {
+        return Err("材质不得声明额外的着色器入口".into());
+    }
+    let globals = &module.global_variables;
+    for (id, var) in globals.iter() {
+        let Some(binding) = var.binding.as_ref() else {
+            continue;
+        };
+        if !globals
+            .get_span(id)
+            .to_range()
+            .is_some_and(|range| range.end <= PRELUDE.len())
+        {
+            return Err(format!(
+                "材质无法设置接口外的 @group({}) @binding({})",
+                binding.group, binding.binding
+            ));
+        }
+    }
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .map_err(|e| e.emit_to_string(source))?;
+    Ok(module)
+}
+
+fn device_operation<T>(gpu: &wgpu::Device, perform: impl FnOnce() -> T) -> Result<T, String> {
+    // wgpu uses separate error classes. Drain every scope before surfacing the first failure.
+    let guards = [
+        wgpu::ErrorFilter::OutOfMemory,
+        wgpu::ErrorFilter::Internal,
+        wgpu::ErrorFilter::Validation,
+    ];
+    for scope in guards {
+        gpu.push_error_scope(scope);
+    }
+    let value = perform();
+    let mut issue = None;
+    for _ in guards {
+        if let Some(error) = pollster::block_on(gpu.pop_error_scope()) {
+            issue.get_or_insert_with(|| error.to_string());
+        }
+    }
+    match issue {
+        Some(e) => Err(e),
+        None => Ok(value),
+    }
+}
+
+struct Inputs {
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    frame: wgpu::Buffer,
+}
+impl Inputs {
+    fn new(gpu: &wgpu::Device) -> Self {
+        let bytes = size_of::<Frame>() as u64;
+        let kinds = [
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(bytes),
+            },
+            wgpu::BindingType::Texture {
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            },
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        ];
+        let entries = std::array::from_fn::<_, 3, _>(|i| wgpu::BindGroupLayoutEntry {
+            binding: i as u32,
+            ty: kinds[i],
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            count: None,
+        });
+        let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Dabai material inputs"),
+            entries: &entries,
+        });
+        let sampler = gpu.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Dabai linear backdrop"),
+            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let frame = gpu.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Dabai surface frame"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        Self {
+            layout,
+            sampler,
+            frame,
+        }
+    }
+    fn bind(&self, gpu: &wgpu::Device, texture: &wgpu::Texture) -> wgpu::BindGroup {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let resources = [
+            self.frame.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&view),
+            wgpu::BindingResource::Sampler(&self.sampler),
+        ];
+        let fields = std::array::from_fn::<_, 3, _>(|i| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: resources[i].clone(),
+        });
+        gpu.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Dabai material tile"),
+            layout: &self.layout,
+            entries: &fields,
+        })
+    }
+    fn render_program(
+        &self,
+        gpu: &wgpu::Device,
+        source: String,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let module = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Dabai material WGSL"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = gpu.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Dabai surface program layout"),
+            bind_group_layouts: &[&self.layout],
+            push_constant_ranges: &[],
+        });
+        let color = [Some(wgpu::ColorTargetState {
+            format,
+            write_mask: wgpu::ColorWrites::ALL,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        })];
+        let constants = [(
+            "daozai_srgb_target".into(),
+            if format.is_srgb() { 1. } else { 0. },
+        )]
+        .into_iter()
+        .collect();
+        let vertex = wgpu::VertexState {
+            entry_point: Some("daozai_vs"),
+            module: &module,
+            compilation_options: Default::default(),
+            buffers: &[],
+        };
+        let fragment = wgpu::FragmentState {
+            entry_point: Some("daozai_fs"),
+            module: &module,
+            targets: &color,
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+        };
+        gpu.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Dabai premultiplied material"),
+            layout: Some(&layout),
+            vertex,
+            fragment: Some(fragment),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
+    }
+}
+
+fn bitmap_extent(rect: ScreenRect, bytes: usize, limit: u32) -> Result<wgpu::Extent3d, String> {
+    let width = u32::try_from(rect.width).ok();
+    let height = u32::try_from(rect.height).ok();
+    let fits = width
+        .zip(height)
+        .filter(|(w, h)| (1..=limit).contains(w) && (1..=limit).contains(h));
+    if let Some((w, h)) = fits {
+        if u64::from(w) * u64::from(h) == (bytes / 4) as u64 && bytes % 4 == 0 {
+            return Ok(wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            });
+        }
+    }
+    Err("桌面采样区域的尺寸或像素数据无效".into())
+}
+fn allocation(
+    tile: wgpu::Extent3d,
+    limit: u32,
+    previous: Option<wgpu::Extent3d>,
+) -> wgpu::Extent3d {
+    let old = previous.map(|s| [s.width, s.height]);
+    let [width, height] = super::backdrop::texture_capacity([tile.width, tile.height], limit, old);
+    wgpu::Extent3d {
+        width,
+        height,
+        ..tile
+    }
+}
+struct Tile {
+    image: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    // The same capture revision may move to a different pixel rectangle.
+    stamp: Option<(u64, ScreenRect)>,
+}
+impl Tile {
+    fn new(gpu: &wgpu::Device, inputs: &Inputs, size: wgpu::Extent3d) -> Self {
+        let image = gpu.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Dabai BGRA backdrop tile"),
+            size,
+            dimension: wgpu::TextureDimension::D2,
+            mip_level_count: 1,
+            sample_count: 1,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bind = inputs.bind(gpu, &image);
+        Self {
+            image,
+            bind,
+            stamp: None,
+        }
+    }
+}
 pub(super) struct Pipeline {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    render: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    uniform: wgpu::Buffer,
-    sampler: wgpu::Sampler,
-    backdrop: Option<BackdropTexture>,
+    program: wgpu::RenderPipeline,
+    inputs: Inputs,
+    tile: Option<Tile>,
+    limit: u32,
 }
-
-struct BackdropTexture {
-    texture: wgpu::Texture,
-    bind: wgpu::BindGroup,
-    revision: Option<u64>,
-}
-
 impl Pipeline {
-    pub(super) fn new(state: &egui_wgpu::RenderState, shader: &str) -> Result<Self, String> {
-        let source = format!("{PRELUDE}\n{shader}");
+    pub(super) fn new(state: &egui_wgpu::RenderState, body: &str) -> Result<Self, String> {
+        let source = shader_source(body);
         validate_shader(&source)?;
-        let device = &state.device;
-        with_error_scopes(device, || {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("material shader"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("material binds"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(FRAME_SIZE),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("material pipeline layout"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
-            });
-            let constants = [(
-                "daozai_srgb_target".to_owned(),
-                f64::from(u8::from(state.target_format.is_srgb())),
-            )]
-            .into_iter()
-            .collect();
-            let render = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("material pipeline"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("daozai_vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("daozai_fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: state.target_format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            });
-            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("material uniforms"),
-                size: FRAME_SIZE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("material backdrop sampler"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            });
+        device_operation(&state.device, || {
+            let gpu = &state.device;
+            let inputs = Inputs::new(gpu);
+            let program = inputs.render_program(gpu, source, state.target_format);
             Self {
-                device: device.clone(),
+                device: gpu.clone(),
                 queue: state.queue.clone(),
-                render,
-                layout,
-                uniform,
-                sampler,
-                backdrop: None,
+                program,
+                inputs,
+                tile: None,
+                limit: gpu.limits().max_texture_dimension_2d,
             }
         })
     }
-
     pub(super) fn clear_backdrop(&mut self) {
-        self.backdrop = None;
+        self.tile = None;
     }
-
     pub(super) fn callback(
         &mut self,
-        rect: egui::Rect,
+        clip: egui::Rect,
         mut frame: Frame,
         plate: &CleanPlate,
         dock: Dock,
     ) -> Result<egui::Shape, String> {
         let screen = plate.geometry.screen;
-        let width = u32::try_from(screen.width).map_err(|_| "底片宽度无效")?;
-        let height = u32::try_from(screen.height).map_err(|_| "底片高度无效")?;
-        let limit = self.device.limits().max_texture_dimension_2d;
-        let bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|area| area.checked_mul(4));
-        if width == 0
-            || height == 0
-            || width > limit
-            || height > limit
-            || bytes != Some(plate.bgra.len())
-        {
-            return Err("底片尺寸或数据长度无效".into());
-        }
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        if self
-            .backdrop
-            .as_ref()
-            .is_none_or(|entry| entry.texture.size() != size)
-        {
-            self.backdrop = Some(with_error_scopes(&self.device, || {
-                self.make_backdrop(size)
-            })?);
-        }
-        let backdrop = self.backdrop.as_mut().unwrap();
-        let [w, h] = [width as f32, height as f32];
-        frame.tex = [w, h, w, h];
-        frame.count[1] = dock_code(dock);
-        with_error_scopes(&self.device, || {
-            if backdrop.revision != Some(plate.revision) {
-                self.queue.write_texture(
-                    backdrop.texture.as_image_copy(),
-                    &plate.bgra,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(width * 4),
-                        rows_per_image: Some(height),
-                    },
-                    size,
-                );
+        let extent = bitmap_extent(screen, plate.bgra.len(), self.limit)?;
+        let old = self.tile.as_ref().map(|t| t.image.size());
+        let capacity = allocation(extent, self.limit, old);
+        frame.set_view(extent, capacity, dock);
+        let revision = (plate.revision, screen);
+        let result = device_operation(&self.device, || {
+            let surface = if old != Some(capacity) {
+                self.tile
+                    .insert(Tile::new(&self.device, &self.inputs, capacity))
+            } else {
+                self.tile.as_mut().expect("matching texture already exists")
+            };
+            if surface.stamp != Some(revision) {
+                let rows = wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    rows_per_image: Some(extent.height),
+                    bytes_per_row: Some(extent.width * 4),
+                };
+                self.queue
+                    .write_texture(surface.image.as_image_copy(), &plate.bgra, rows, extent);
             }
             self.queue
-                .write_buffer(&self.uniform, 0, frame.uniform_bytes());
-        })?;
-        backdrop.revision = Some(plate.revision);
-        Ok(egui::Shape::Callback(Callback::new_paint_callback(
-            rect,
-            MaterialCallback {
-                render: self.render.clone(),
-                bind: backdrop.bind.clone(),
-            },
-        )))
-    }
-
-    fn make_backdrop(&self, size: wgpu::Extent3d) -> BackdropTexture {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("material backdrop"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+                .write_buffer(&self.inputs.frame, 0, frame.uniform_bytes());
+            surface.bind.clone()
         });
-        let view = texture.create_view(&Default::default());
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("material bind group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-        BackdropTexture {
-            texture,
-            bind,
-            revision: None,
-        }
-    }
-}
-
-fn dock_code(dock: Dock) -> u32 {
-    match dock {
-        Dock::Top => 0,
-        Dock::Left => 1,
-        Dock::Right => 2,
-        Dock::Bottom => 3,
-    }
-}
-
-#[cfg(feature = "sdk-js")]
-pub(crate) fn validate_plugin_shader(shader: &str) -> Result<(), String> {
-    validate_shader(&format!("{PRELUDE}\n{shader}")).map(|_| ())
-}
-
-fn validate_shader(source: &str) -> Result<wgpu::naga::Module, String> {
-    use wgpu::naga::{front::wgsl, valid};
-
-    let module = wgsl::parse_str(source).map_err(|error| error.emit_to_string(source))?;
-    if module.entry_points.len() != 2 {
-        return Err("材质不得声明 @vertex、@fragment 或 @compute 入口".into());
-    }
-    // 检查所有声明，未被入口使用的资源也必须符合材质接口。
-    for (handle, variable) in module.global_variables.iter() {
-        if let Some(binding) = &variable.binding {
-            let span = module.global_variables.get_span(handle).to_range();
-            if span.is_none_or(|span| span.end > PRELUDE.len()) {
-                return Err(format!(
-                    "材质声明了接口以外的 @group({}) @binding({})",
-                    binding.group, binding.binding
-                ));
+        let bind = match result {
+            Ok(bind) => bind,
+            Err(error) => {
+                self.clear_backdrop();
+                return Err(error);
             }
+        };
+        if let Some(surface) = &mut self.tile {
+            surface.stamp = Some(revision);
         }
-    }
-    valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
-        .validate(&module)
-        .map_err(|error| error.emit_to_string(source))?;
-    Ok(module)
-}
-
-fn with_error_scopes<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> Result<T, String> {
-    use wgpu::ErrorFilter;
-
-    let filters = [
-        ErrorFilter::Validation,
-        ErrorFilter::Internal,
-        ErrorFilter::OutOfMemory,
-    ];
-    for filter in filters {
-        device.push_error_scope(filter);
-    }
-    let value = op();
-    let mut error = None;
-    for _ in filters {
-        let caught = pollster::block_on(device.pop_error_scope());
-        error = error.or(caught);
-    }
-    match error {
-        Some(caught) => Err(caught.to_string()),
-        None => Ok(value),
+        let draw = Draw {
+            pipeline: self.program.clone(),
+            bind,
+        };
+        Ok(egui_wgpu::Callback::new_paint_callback(clip, draw).into())
     }
 }
-
-struct MaterialCallback {
-    render: wgpu::RenderPipeline,
+struct Draw {
+    pipeline: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
 }
-
-impl CallbackTrait for MaterialCallback {
+impl egui_wgpu::CallbackTrait for Draw {
     fn paint(
         &self,
-        _: PaintCallbackInfo,
+        _: egui::epaint::PaintCallbackInfo,
         pass: &mut wgpu::RenderPass<'static>,
         _: &egui_wgpu::CallbackResources,
     ) {
-        pass.set_pipeline(&self.render);
+        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.draw(0..3, 0..1);
     }
 }
+#[cfg(test)]
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/compat_v305/material_pipeline.rs"
+));
 
 #[cfg(test)]
-mod tests {
+mod allocation_tests {
     use super::*;
-    use std::mem::{align_of, offset_of};
-
-    const LIQUID_GLASS_SHADER: &str = super::super::LIQUID_SHADER;
-
     #[test]
-    fn liquid_glass_shader_validates_with_the_material_prelude() {
-        validate_shader(&format!("{PRELUDE}\n{LIQUID_GLASS_SHADER}")).unwrap();
-    }
-
-    #[test]
-    fn debug_shader_validates_and_matches_rust_frame_layout() {
-        let module = validate_shader(&format!("{PRELUDE}\n{DEBUG_SHADER}")).unwrap();
-        let frame_type = module
-            .types
-            .iter()
-            .find(|(_, ty)| ty.name.as_deref() == Some("Frame"))
-            .unwrap()
-            .1;
-        let wgpu::naga::TypeInner::Struct { members, span } = &frame_type.inner else {
-            panic!("Frame 必须是 WGSL 结构体");
-        };
-        let rust = [
-            ("capture", offset_of!(Frame, capture)),
-            ("body", offset_of!(Frame, body)),
-            ("shape", offset_of!(Frame, shape)),
-            ("notch", offset_of!(Frame, notch)),
-            ("env", offset_of!(Frame, env)),
-            ("tint", offset_of!(Frame, tint)),
-            ("tex", offset_of!(Frame, tex)),
-            ("count", offset_of!(Frame, count)),
-            ("ctl_rect", offset_of!(Frame, ctl_rect)),
-            ("ctl_shape", offset_of!(Frame, ctl_shape)),
-            ("ctl_spring", offset_of!(Frame, ctl_spring)),
-            ("params", offset_of!(Frame, params)),
-            ("motion", offset_of!(Frame, motion)),
-        ];
-        assert_eq!(align_of::<Frame>(), 16);
-        assert_eq!(offset_of!(Frame, motion), 1024);
-        assert_eq!(size_of::<Frame>(), 1040);
-        assert_eq!(*span as usize, size_of::<Frame>());
-        assert_eq!(members.len(), rust.len());
-        for (member, (name, offset)) in members.iter().zip(rust) {
-            assert_eq!(member.name.as_deref(), Some(name));
-            assert_eq!(member.offset as usize, offset, "{name}");
-            assert_eq!(offset % 16, 0, "{name}");
-        }
-    }
-
-    #[test]
-    fn malformed_material_returns_an_error() {
-        for invalid in [
-            "fn material(i : MaterialIn) -> vec4<f32> { return ; }",
-            "fn material(i : MaterialIn) -> vec3<f32> { return vec3<f32>(0.0); }",
-        ] {
-            assert!(validate_shader(&format!("{PRELUDE}\n{invalid}")).is_err());
-        }
-    }
-
-    #[test]
-    fn material_rejects_binding_outside_the_interface_even_when_unused() {
-        for (group, binding) in [(0, 3), (1, 0), (0, 0)] {
-            for result in ["extra", "vec4<f32>(0.0)"] {
-                let source = format!(
-                    "{PRELUDE}\n@group({group}) @binding({binding}) var<uniform> extra : vec4<f32>;\n\
-                    fn material(i : MaterialIn) -> vec4<f32> {{ return {result}; }}"
-                );
-                let error = validate_shader(&source).expect_err("接口外的资源声明应被拒绝");
-                assert!(
-                    error.contains(&format!("@group({group}) @binding({binding})")),
-                    "{error}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn material_rejects_plugin_entry_points() {
-        for entry in [
-            "@vertex fn extra() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
-            "@fragment fn extra() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }",
-            "@compute @workgroup_size(1) fn extra() {}",
-        ] {
-            let error = validate_shader(&format!("{PRELUDE}\n{DEBUG_SHADER}\n{entry}"))
-                .expect_err("插件入口应被拒绝");
-            assert!(error.contains("材质不得声明"), "{error}");
-        }
-        validate_shader(&format!(
-            "{PRELUDE}\n{DEBUG_SHADER}\n/* @vertex @binding(3) */"
-        ))
-        .unwrap();
-    }
-
-    #[test]
-    fn material_uniform_reserved_fields_are_zero_on_upload() {
-        let mut frame = Frame {
-            notch: [4.0, 8.0, 1.0, 99.0],
-            count: [7, 3, 13, 15],
-            motion: [-1.0, 0.75, 0.36, 31.0],
-            ..Default::default()
-        };
-        let uploaded = bytemuck::from_bytes::<Frame>(frame.uniform_bytes());
-        assert_eq!(uploaded.notch, [4.0, 8.0, 1.0, 0.0]);
-        assert_eq!(uploaded.count, [7, 3, 0, 0]);
-        assert_eq!(uploaded.motion, [-1.0, 0.75, 0.36, 0.0]);
-    }
-
-    const SIDE: u32 = 64;
-
-    fn dx12_state() -> egui_wgpu::RenderState {
-        let mut config = egui_wgpu::WgpuConfiguration::default();
-        let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup else {
-            unreachable!();
-        };
-        setup.instance_descriptor.backends = wgpu::Backends::DX12;
-        let instance = wgpu::Instance::new(&setup.instance_descriptor);
-        pollster::block_on(egui_wgpu::RenderState::create(
-            &config, &instance, None, None, 1, false,
-        ))
-        .unwrap()
-    }
-
-    fn render_pixels(
-        state: &egui_wgpu::RenderState,
-        capture: egui::Rect,
-        shape: egui::Shape,
-    ) -> Vec<u8> {
-        let primitive = match shape {
-            egui::Shape::Callback(callback) => egui::epaint::Primitive::Callback(callback),
-            _ => unreachable!(),
-        };
-        render_scene(state, capture, &[egui::ClippedPrimitive { clip_rect: capture, primitive }])
-    }
-
-    fn render_scene(state: &egui_wgpu::RenderState, capture: egui::Rect, paint: &[egui::ClippedPrimitive]) -> Vec<u8> {
-        let width = capture.width().round() as u32;
-        let height = capture.height().round() as u32;
-        assert_eq!((width * 4) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
-        let size = wgpu::Extent3d {
-            width,
-            height,
+    fn nearby_animation_sizes_share_a_tile_and_a_closed_card_releases_its_large_tile() {
+        let size = |w, h| wgpu::Extent3d {
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         };
-        let target = state.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: state.target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = target.create_view(&Default::default());
-        let staging = state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (width * height * 4) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = state.device.create_command_encoder(&Default::default());
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [width, height],
-            pixels_per_point: 1.0,
-        };
-        let mut renderer = state.renderer.write();
-        renderer.update_buffers(&state.device, &state.queue, &mut encoder, paint, &screen);
-        renderer.prepare_adaptive_ink(&state.device, &mut encoder, paint, &screen, wgpu::Color::TRANSPARENT);
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        renderer.render(&mut pass.forget_lifetime(), paint, &screen);
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-            },
-            size,
-        );
-        state.queue.submit([encoder.finish()]);
-        let (send, receive) = std::sync::mpsc::channel();
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            send.send(result).unwrap();
-        });
-        let _ = state.device.poll(wgpu::Maintain::Wait);
-        receive.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range().to_vec();
-        staging.unmap();
-        pixels
-    }
-
-    #[test]
-    #[ignore = "Requires a Direct3D 12 device"]
-    fn liquid_ink_resolves_split_desktop_and_translucent_rows_on_the_same_frame() {
-        use egui::{Color32, pos2, vec2};
-        let state = dx12_state();
-        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
-        let ctx = egui::Context::default();
-        crate::theme::load_fonts(&ctx);
-        let (width, height) = (512u32, 144u32);
-        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width as f32, height as f32));
-        let body = capture.shrink(6.0);
-        let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
-        for reverse in [false, true] {
-            let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-            for _ in 0..height { for x in 0..width {
-                let v = if (x < width / 2) != reverse { 245 } else { 15 };
-                bgra.extend_from_slice(&[v, v, v, 255]);
-            }}
-            let plate = CleanPlate { geometry, bgra, brightness: 0.5, revision: if reverse { 2 } else { 1 } };
-            let frame = Frame { capture: [0.,0.,width as f32,height as f32], body: geometry.body,
-                shape: [18.,1.,-1.,-1.], env: [0.,0.5,1.,1.], ..Default::default() };
-            let mut paint_frame = |labels: bool| {
-                let material = glass.callback(capture, frame, &plate, Dock::Top).unwrap();
-                let raw = egui::RawInput { screen_rect: Some(capture), ..Default::default() };
-                let output = ctx.run(raw, |ctx| {
-                    let layer = egui::LayerId::background(); let painter = ctx.layer_painter(layer);
-                    painter.add(material.clone());
-                    let from = crate::skin_paint::shape_count(ctx, layer);
-                    // Both translucent rows intentionally invert the local desktop polarity.
-                    for (left, dark) in [(18., !reverse), (274., reverse)] {
-                        let row = egui::Rect::from_min_size(pos2(left,78.),vec2(213.,40.));
-                        let fill = if dark {Color32::from_black_alpha(200)} else {Color32::from_white_alpha(215)};
-                        painter.rect_filled(row,8.,fill);
-                        if labels {
-                            painter.text(pos2(left+14.,98.),egui::Align2::LEFT_CENTER,"新消息  ·  83%",
-                                egui::FontId::proportional(19.),Color32::from_rgb(34,181,121));
-                            painter.text(pos2(left+14.,48.),egui::Align2::LEFT_CENTER,"文件名 report.pdf",
-                                egui::FontId::proportional(19.),Color32::WHITE);
-                        }
-                    }
-                    painter.circle_filled(pos2(255.,71.),5.,Color32::from_rgb(17,128,236));
-                    if labels { crate::skin_paint::mark_liquid_text(ctx, layer, from); }
-                });
-                for (id, delta) in &output.textures_delta.set {
-                    state.renderer.write().update_texture(&state.device, &state.queue, *id, delta);
-                }
-                render_scene(&state, capture, &ctx.tessellate(output.shapes,1.0))
-            };
-            let base = paint_frame(false);
-            let visible = paint_frame(true);
-            let pixel = |x:u32,y:u32| ((y*width+x)*4) as usize;
-            for (x, light_desktop) in [(32, !reverse), (288, reverse)] {
-                for (y, dark_ink) in [(35,light_desktop),(85,!light_desktop)] {
-                    let mut strong = 0;
-                    let mut inverse = 0;
-                    for yy in y..y+25 { for xx in x..x+174 {
-                        let n = pixel(xx,yy);
-                        let delta = i32::from(visible[n+1]) - i32::from(base[n+1]);
-                        let correct = if dark_ink {-delta} else {delta};
-                        strong += usize::from(correct > 95);
-                        inverse += usize::from(correct < -10);
-                    }}
-                    assert!(strong > 100 && inverse == 0, "x={x} y={y} reverse={reverse}, right/opposite polarity {strong}/{inverse}");
-                }
-            }
-            for y in 64..78 { for x in 248..263 {
-                let n = pixel(x,y);
-                assert_eq!(&visible[n..n+4], &base[n..n+4], "vector icon got recolored");
-            }}
-            if let Some(where_to) = std::env::var_os("DABAI_INK_SHOTS") {
-                let dir = std::path::PathBuf::from(where_to);
-                let name = if reverse {"right-light"} else {"left-light"};
-                image::save_buffer(dir.join(format!("{name}.png")), &visible, width, height, image::ColorType::Rgba8).unwrap();
-                image::save_buffer(dir.join(format!("{name}-surface.png")), &base, width, height, image::ColorType::Rgba8).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "Requires a Direct3D 12 device"]
-    fn capsule_lens_refracts_only_inside_its_outline() {
-        let state = dx12_state();
-        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
-        let input = std::env::var_os("CAPSULE_OPTICS_INPUT")
-            .map(|path| image::open(path).unwrap().into_rgba8());
-        let (w, h) = input.as_ref().map_or((640, 244), |image| image.dimensions());
-        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
-        let size = std::env::var("CAPSULE_OPTICS_SIZE").ok().map(|size| {
-            let (width, height) = size.split_once(',').unwrap();
-            egui::vec2(width.parse().unwrap(), height.parse().unwrap())
-        });
-        let body = egui::Rect::from_center_size(capture.center(), size.unwrap_or(egui::vec2(450.0, 138.0)));
-        let radius = size.map_or(64.0, |s| s.y * 0.5);
-        let geometry = super::super::Geometry::from_rects(body, capture, (0,0), 1.0).unwrap();
-        // A generated optical test plate makes refraction measurable without reading a desktop.
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                if let Some(image) = &input {
-                    let [r, g, b, _] = image.get_pixel(x, y).0;
-                    bgra.extend_from_slice(&[b, g, r, 255]);
-                    continue;
-                }
-                let line = x as f32 + y as f32 * 0.40 - w as f32 * 0.57;
-                let beam = (-(line / 26.0).powi(2)).exp();
-                let glint = (-((line - 6.0) / 2.3).powi(2)).exp();
-                let side = 1.0 / (1.0 + (-line / 37.0).exp());
-                let ramp = y as f32 / h as f32;
-                let r = 21.0 + 23.0 * side + 34.0 * beam + 120.0 * glint;
-                let g = 30.0 + 35.0 * side + 83.0 * beam + 65.0 * glint + 10.0 * ramp;
-                let b = 69.0 + 26.0 * side + 89.0 * beam + 26.0 * glint;
-                bgra.extend_from_slice(&[b as u8, g as u8, r as u8, 255]);
-            }
-        }
-        let frame = Frame { capture: [0.0,0.0,w as f32,h as f32], body: geometry.body,
-            shape: [radius,1.0,-1.0,-1.0], env: [0.0,0.25,1.0,1.0], ..Default::default() };
-        let plate = CleanPlate { geometry, bgra, brightness: 0.25, revision: 1 };
-        let draw = glass.callback(capture, frame, &plate, Dock::Top).unwrap();
-        let rendered = render_pixels(&state, capture, draw);
-        assert_eq!(rendered[3], 0);
-        let mut shifted = 0;
-        let mut composed = Vec::with_capacity(rendered.len());
-        for (overlay, source) in rendered.chunks_exact(4).zip(plate.bgra.chunks_exact(4)) {
-            let alpha = overlay[3] as f32 / 255.0;
-            if alpha == 1.0 && overlay[1].abs_diff(source[1]) > 16 { shifted += 1; }
-            for (i, j) in [(0,2),(1,1),(2,0)] {
-                composed.push((overlay[i] as f32 + source[j] as f32 * (1.0-alpha)).min(255.0) as u8);
-            }
-            composed.push(255);
-        }
-        assert!(shifted > 500, "fixture must visibly bend through the lens ({shifted} pixels)");
-        if let Some(save) = std::env::var_os("CAPSULE_OPTICS_PREVIEW") {
-            image::save_buffer(save, &composed, w, h, image::ColorType::Rgba8).unwrap();
-        }
-    }
-
-    #[test]
-    #[ignore = "Requires a Direct3D 12 device"]
-    fn capsule_optics_respond_to_controls_and_motion() {
-        let state = dx12_state();
-        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
-        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 64.0));
-        let body = egui::Rect::from_min_size(egui::pos2(8.0, 10.0), egui::vec2(112.0, 44.0));
-        let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
-        let mut bgra = Vec::with_capacity(128 * 64 * 4);
-        for y in 0..64 {
-            for x in 0..128 {
-                let v = if (x + y / 2) % 16 < 8 { 55 } else { 155 };
-                bgra.extend_from_slice(&[v, v / 2 + 40, v, 255]);
-            }
-        }
-        let base = Frame {
-            capture: [0.0, 0.0, 128.0, 64.0], body: geometry.body,
-            shape: [18.0, 1.0, -1.0, -1.0], env: [0.0, 0.44, 1.0, 1.0],
-            ..Default::default()
-        };
-        let plate = CleanPlate { geometry, bgra, brightness: 0.44, revision: 1 };
-        let mut draw = |frame| render_pixels(&state, capture, glass.callback(capture, frame, &plate, Dock::Top).unwrap());
-        let calm = draw(base);
-        let mut control = base;
-        control.count[0] = 1;
-        control.ctl_rect[0] = [40.0, 23.0, 45.0, 18.0];
-        control.ctl_shape[0] = [9.0, 1.0, 1.0, 1.0];
-        control.ctl_spring[0] = [2.0, 0.5, 1.10, 4.0];
-        let mut motion = base;
-        motion.motion[2] = 1.0;
-        for (name, pixels) in [("pressed control", draw(control)), ("moving capsule", draw(motion))] {
-            let mut changed = 0;
-            for (a, b) in calm.chunks_exact(4).zip(pixels.chunks_exact(4)) {
-                assert_eq!(a[3], b[3], "{name} changed the outer silhouette");
-                if (0..3).any(|c| a[c].abs_diff(b[c]) > 3) { changed += 1; }
-            }
-            assert!(changed > 100, "{name} changed only {changed} pixels");
-        }
-    }
-
-    #[test]
-    #[ignore = "需要本机 Direct3D 12，显式运行离屏像素检查"]
-    fn dabai_glass_contrast_on_light_dark_and_busy_desktops() {
-        let state=dx12_state();
-        let before=std::env::var_os("DABAI_GLASS_BASELINE").map(|file|std::fs::read_to_string(file).unwrap());
-        let mut glass=Pipeline::new(&state,before.as_deref().unwrap_or(LIQUID_GLASS_SHADER)).unwrap();
-        let (w,h)=(640u32,214u32);
-        let capture=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w as f32,h as f32));
-        let body=egui::Rect::from_min_size(egui::pos2(88.0,38.0),egui::vec2(464.0,138.0));
-        let geometry=super::super::Geometry::from_rects(body,capture,(0,0),1.0).unwrap();
-        for (index,(name,light)) in [("light",true),("dark",false),("busy-light",true),("busy-dark",false),
-            ("solid-black",false),("neutral-gray",false),("solid-blue",false)].into_iter().enumerate(){
-            let mut bgra=Vec::with_capacity((w*h*4) as usize);
-            for y in 0..h{for x in 0..w{
-                let sweep=(x as f32*0.027+y as f32*0.019).sin();
-                let rgb=match index{
-                    0=>{let v=(235.0+14.0*sweep) as u8;if (x+2*y)%107<3{[117,144,169]}else{[v,v.saturating_add(2),v.saturating_add(6)]}},
-                    1=>{let v=(28.0+19.0*sweep) as u8;if (x+2*y)%113<4{[76,102,152]}else{[v,v+7,v+21]}},
-                    4=>[0;3], 5=>[122;3], 6=>[24,83,166],
-                    _=>{let on=((x/41+y/28)%2==0)^((x+2*y)%97<6);if on{[235,229,213]}else{[30,49,64]}}
-                };bgra.extend_from_slice(&[rgb[2],rgb[1],rgb[0],255]);
-            }}
-            let brightness=if light{0.85}else{0.2};
-            let frame=Frame{capture:[0.0,0.0,w as f32,h as f32],body:geometry.body,shape:[60.0,1.0,-1.0,-1.0],env:[0.0,brightness,1.0,1.0],
-                motion:[0.0,if light{1.0}else{0.0},0.0,0.0],..Default::default()};
-            let plate=CleanPlate{geometry,bgra,brightness,revision:index as u64+1};
-            let callback=glass.callback(capture,frame,&plate,Dock::Top).unwrap();
-            let pixels=render_pixels(&state,capture,callback);
-            if before.is_none() {
-                // Make sure the lens shows the actual plate, including uniform and mixed tones.
-                let center=&pixels[4*(105*w as usize+320)..][..4];
-                assert_eq!(center[3],255,"{name}: center coverage");
-                if index==4 {assert!(center[..3].iter().all(|v|*v<35),"{name} {center:?}");}
-                if index==5 {assert!(center[..3].iter().all(|v|(65..=160).contains(v)),"{name} {center:?}");}
-                if index==6 {assert!(center[2]>center[0]+65 && center[1]>center[0]+20,"{name} {center:?}");}
-                if index==2||index==3 {
-                    let mut darkest=u8::MAX;let mut brightest=0u8;
-                    for y in 75..140{for x in 155..475{let channel=pixels[((y*w+x)*4+1) as usize];darkest=darkest.min(channel);brightest=brightest.max(channel);}}
-                    assert!(brightest-darkest>100,"pattern lost on {name}: {darkest}..{brightest}");
-                }
-            }
-            assert_eq!(pixels[3],0,"outside alpha in {name}");
-            if let Some(dir)=std::env::var_os("DABAI_GLASS_SHOTS"){
-                let mut composed=Vec::with_capacity(pixels.len());
-                for (a,b) in pixels.chunks_exact(4).zip(plate.bgra.chunks_exact(4)){
-                    let remain=1.0-a[3] as f32/255.0;
-                    for (i,j) in [(0,2),(1,1),(2,0)]{composed.push((a[i] as f32+b[j] as f32*remain).min(255.0) as u8);}
-                    composed.push(255);
-                }
-                image::save_buffer(std::path::PathBuf::from(dir).join(format!("{name}.png")),&composed,w,h,image::ColorType::Rgba8).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "需要本机 Direct3D 12，显式运行离屏像素检查"]
-    fn dx12_material_pixels_and_shader_error_scope() {
-        let state = dx12_state();
-
-        // WGSL 本身合法，实际建立管线时缺失常量值的错误由作用域收集。
-        let missing_constant = "
-            override required_value : f32;
-            fn material(i : MaterialIn) -> vec4<f32> { return vec4<f32>(required_value); }
-        ";
-        assert!(validate_shader(&format!("{PRELUDE}\n{missing_constant}")).is_ok());
-        assert!(Pipeline::new(&state, missing_constant).is_err());
-        Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
-        let mut pipeline = Pipeline::new(&state, DEBUG_SHADER).unwrap();
-
-        let rect = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-        let capture = rect(0.0, 0.0, SIDE as f32, SIDE as f32);
-        let pixels: Vec<u8> = (0..SIDE as u8)
-            .flat_map(|y| (0..SIDE as u8).flat_map(move |x| [97, y, x, 255]))
-            .collect();
-
-        for (dock, body, [x, y], [outside_x, outside_y]) in [
-            (Dock::Top, rect(20.0, 0.0, 24.0, 44.0), [17, 4], [17, 18]),
-            (
-                Dock::Bottom,
-                rect(20.0, 20.0, 24.0, 44.0),
-                [17, 59],
-                [17, 45],
-            ),
-            (Dock::Left, rect(0.0, 20.0, 44.0, 24.0), [4, 17], [18, 17]),
-            (
-                Dock::Right,
-                rect(20.0, 20.0, 44.0, 24.0),
-                [59, 17],
-                [45, 17],
-            ),
-        ] {
-            let geometry = super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
-            let plate = CleanPlate {
-                geometry,
-                bgra: pixels.clone(),
-                brightness: 0.0,
-                revision: 1,
-            };
-            let mut frame = Frame {
-                capture: [0.0, 0.0, SIDE as f32, SIDE as f32],
-                body: geometry.body,
-                shape: [7.0, 0.0, 0.0, 0.0],
-                notch: [10.0, 12.0, 1.0, 0.0],
-                ..Default::default()
-            };
-            frame.count[0] = 1;
-            frame.ctl_rect[0] = [29.0, 18.0, 12.0, 10.0];
-            frame.ctl_shape[0][1] = 1.0;
-            let shape = pipeline.callback(capture, frame, &plate, dock).unwrap();
-            let pixels = render_pixels(&state, capture, shape);
-            let pixel = |x, y| {
-                let offset = 4 * (y * SIDE as usize + x);
-                &pixels[offset..offset + 4]
-            };
-            assert_eq!(pixel(x, y), &[x as u8, y as u8, 97, 255], "{dock:?}");
-            assert_eq!(pixel(outside_x, outside_y), &[0; 4], "{dock:?}");
-            if dock == Dock::Top {
-                assert!(pixel(29, 22)[1] > 180, "控件边框应清晰可见");
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "需要本机 Direct3D 12，显式运行离屏像素检查"]
-    fn dx12_material_exact_outline_and_transparent_edge() {
-        let state = dx12_state();
-        let mask = "
-            fn material(i : MaterialIn) -> vec4<f32> {
-                return vec4<f32>(0.0, 0.0, 0.0, select(0.0, 1.0, body_sdf_exact(i.px) < 0.0));
-            }
-        ";
-        let mut exact = Pipeline::new(&state, mask).unwrap();
-        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
-        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(SIDE as f32));
-
-        // 使用同一宿主几何，对比收起、变化途中与展开三种尺寸。
-        for (expansion, width, height, radius, flare, flare_h) in [
-            (0.0, 26.0, 12.0, 5.0, 5.0, 8.0),
-            (0.5, 32.0, 23.0, 8.0, 8.0, 9.0),
-            (1.0, 40.0, 32.0, 12.0, 9.0, 14.0),
-        ] {
-            for dock in [Dock::Top, Dock::Left, Dock::Right, Dock::Bottom] {
-                let size = if dock.is_side() {
-                    egui::vec2(height, width)
-                } else {
-                    egui::vec2(width, height)
-                };
-                let body = egui::Rect::from_center_size(capture.center(), size);
-                let geometry =
-                    super::super::Geometry::from_rects(body, capture, (0, 0), 1.0).unwrap();
-                let plate = CleanPlate {
-                    geometry,
-                    bgra: [71, 89, 104, 255].repeat((SIDE * SIDE) as usize),
-                    brightness: 0.4,
-                    revision: 1,
-                };
-                let frame = Frame {
-                    capture: [0.0, 0.0, SIDE as f32, SIDE as f32],
-                    body: geometry.body,
-                    shape: [radius, expansion, -1.0, -1.0],
-                    notch: [flare, flare_h, 1.0, 0.0],
-                    env: [0.0, 0.4, 1.0, 1.0],
-                    ..Default::default()
-                };
-                let exact_shape = exact.callback(capture, frame, &plate, dock).unwrap();
-                let exact_pixels = render_pixels(&state, capture, exact_shape);
-                let glass_shape = glass.callback(capture, frame, &plate, dock).unwrap();
-                let glass_pixels = render_pixels(&state, capture, glass_shape);
-                let outline = crate::shape::outline_docked(body, dock, flare, flare_h, radius);
-
-                assert_eq!(
-                    glass_pixels[4 * (SIDE * (SIDE / 2) + SIDE / 2) as usize + 3],
-                    255
-                );
-                for y in 0..SIDE {
-                    for x in 0..SIDE {
-                        let point = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
-                        let mut inside = false;
-                        let mut distance_sq = f32::INFINITY;
-                        let mut previous = *outline.last().unwrap();
-                        for &next in &outline {
-                            let edge = next - previous;
-                            let offset = point - previous;
-                            if (next.y > point.y) != (previous.y > point.y)
-                                && point.x < previous.x + edge.x * offset.y / edge.y
-                            {
-                                inside = !inside;
-                            }
-                            let projection = (offset.dot(edge) / edge.length_sq()).clamp(0.0, 1.0);
-                            distance_sq = distance_sq.min((offset - edge * projection).length_sq());
-                            previous = next;
-                        }
-                        let alpha = 4 * (y * SIDE + x) as usize + 3;
-                        // 宿主曲线按折线离散，边缘的半个像素留作采样容差。
-                        if distance_sq > 0.5 * 0.5 {
-                            assert_eq!(
-                                exact_pixels[alpha],
-                                if inside { 255 } else { 0 },
-                                "{dock:?}，展开 {expansion}，像素 ({x}, {y})"
-                            );
-                        }
-                        if !inside && distance_sq > 4.0 {
-                            assert_eq!(
-                                glass_pixels[alpha], 0,
-                                "{dock:?}，展开 {expansion}，轮廓外像素 ({x}, {y})"
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let first = allocation(size(422, 205), 8192, None);
+        assert_eq!(first, size(448, 208));
+        assert_eq!(allocation(size(425, 206), 8192, Some(first)), first);
+        let collapsed = allocation(size(351, 35), 8192, Some(first));
+        assert_eq!(collapsed, size(352, 40));
+        assert_eq!(allocation(size(8191, 8191), 8191, None), size(8191, 8191));
     }
 }

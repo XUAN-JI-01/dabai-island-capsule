@@ -1,231 +1,329 @@
-//! 毛玻璃皮肤的实时背景模糊：Windows 合成引擎（Windows.UI.Composition）。
-//!
-//! 早先用的 `SetWindowCompositionAttribute` 模糊总是铺满整个窗口矩形、不认窗口区域，
-//! 而大白的岛窗口是一大块透明画布，于是桌面顶部出现一整块深色方块。
-//!
-//! 现在的做法：单独建一个只承载合成视觉的「模糊底板」窗口（无重定向位图、不接收鼠标、
-//! 不出现在任务栏），与大白的岛窗口同位置同大小，并始终紧贴在它**正下方**。底板上的每块视觉
-//! 都用宿主背景画刷（Windows 11 亚克力用的系统实时模糊），主体按圆角裁剪，顶部外翻的
-//! 肩部按物理像素逐行拼出，模糊因此严格贴合岛体轮廓；岛体的着色、高光与文字仍由 egui
-//! 画在上层的大白的岛窗口里。（直接挂在大白的岛窗口上时，部分显卡会把视觉层叠到内容之上。）
-
+//! Native frosted backplate, clipped to the capsule and positioned beneath its input window.
+pub(crate) mod window;
 use crate::app::BlurPiece;
-use windows::core::Interface;
+use windows::core::{Interface, Result};
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::System::DispatcherQueueController;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual, VisualCollection};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, RoInitialize, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, RO_INIT_SINGLETHREADED};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR,
+};
+use windows::Win32::System::WinRT::{
+    Composition::ICompositorDesktopInterop, CreateDispatcherQueueController,
+    DispatcherQueueOptions, RoInitialize, RoUninitialize, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+    RO_INIT_SINGLETHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::UI::Composition::{
+    CompositionBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+    Desktop::DesktopWindowTarget, SpriteVisual, VisualCollection,
+};
 
-/// 底板窗口：鼠标一律穿透、不激活。
-unsafe extern "system" fn backdrop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
+const CLIP_GRID: i32 = 8;
+type Clip = (i32, i32, i32, i32);
+
+fn create_backdrop_window() -> Result<HWND> {
+    window::create(
+        windows::core::w!("DaozaiGlassBackdrop"),
+        WINDOW_EX_STYLE(0x0020_0000),
+    )
 }
-
-fn create_backdrop_window() -> windows::core::Result<HWND> {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    static CLASS: std::sync::Once = std::sync::Once::new();
-    let instance = unsafe { GetModuleHandleW(None)? };
-    let class = windows::core::w!("DaozaiGlassBackdrop");
-    CLASS.call_once(|| unsafe {
-        let wc = WNDCLASSW { lpfnWndProc: Some(backdrop_proc), hInstance: instance.into(), lpszClassName: class, ..Default::default() };
-        RegisterClassW(&wc);
-    });
-    const WS_EX_NOREDIRECTIONBITMAP: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0x0020_0000);
+fn enable_host_backdrop(hwnd: HWND) -> Result<()> {
+    let enable = BOOL(1);
     unsafe {
-        CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            class,
-            windows::core::w!(""),
-            WS_POPUP,
-            0, 0, 1, 1,
-            None, None, instance, None,
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            (&raw const enable).cast(),
+            std::mem::size_of_val(&enable) as u32,
         )
     }
 }
-
-fn enable_host_backdrop(hwnd: HWND) -> windows::core::Result<()> {
-    unsafe {
-        let on = BOOL::from(true);
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&on as *const BOOL).cast(), std::mem::size_of::<BOOL>() as u32)
-    }
-}
-
-/// 把底板窗口裁成模糊块的并集。底板和大白的岛画布一样大，而 `HTTRANSPARENT`
-/// 只把点击让给同一线程的窗口：不裁剪时，画布范围内（含岛右侧和下方大片空白）
-/// 其他程序的标题栏按钮等都会点不动，直到退出大白的岛。
-///
-/// 裁剪只负责让出点击，可见轮廓由各模糊块自己的圆角裁剪决定，所以按 `CLIP_GRID` 像素向外取整：
-/// 动画和歌词宽度变化时不必每帧重设窗口区域。每次重设都会让合成器重建这扇窗口，
-/// 在部分核显旧驱动上频繁重设会拖垮合成器（整机闪屏后卡死）。
-const CLIP_GRID: i32 = 8;
-
-fn clip_rects(pieces: &[BlurPiece]) -> Vec<(i32, i32, i32, i32)> {
-    let down = |v: f32| (v.floor() as i32).div_euclid(CLIP_GRID) * CLIP_GRID;
-    let up = |v: f32| -((-(v.ceil() as i32)).div_euclid(CLIP_GRID) * CLIP_GRID);
-    let mut rects: Vec<_> = pieces.iter().filter(|p| p.w > 0.0 && p.h > 0.0)
-        .map(|p| (down(p.x), down(p.y), up(p.x + p.w), up(p.y + p.h))).collect();
-    rects.sort_unstable();
-    rects.dedup();
-    rects
-}
-
-/// 区域没变时不调用系统；返回是否真的重设了区域。
-fn clip_to_pieces(hwnd: HWND, pieces: &[BlurPiece], applied: &mut Option<Vec<(i32, i32, i32, i32)>>) -> bool {
-    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
-    let rects = clip_rects(pieces);
-    if applied.as_ref() == Some(&rects) { return false; }
-    unsafe {
-        let all = CreateRectRgn(0, 0, 0, 0);
-        if all.0.is_null() { return false; }
-        for &(l, t, r, b) in &rects {
-            let part = CreateRectRgn(l, t, r, b);
-            if part.0.is_null() { continue; }
-            let _ = CombineRgn(all, all, part, RGN_OR);
-            let _ = DeleteObject(part);
+fn grid(pieces: &[BlurPiece], out: &mut Vec<Clip>) {
+    out.clear();
+    for p in pieces {
+        let [left, top, right, bottom] = [p.x, p.y, p.x + p.w, p.y + p.h];
+        if !(p.w > 0. && p.h > 0.) || ![left, top, right, bottom].into_iter().all(f32::is_finite) {
+            continue;
         }
-        // 底板没有重定向位图，内容全由合成视觉提供，不需要系统重画。成功后区域归系统所有，不能再删除。
-        if SetWindowRgn(hwnd, all, false) == 0 { let _ = DeleteObject(all); return false; }
+        let floor = |v: f32| ((v / CLIP_GRID as f32).floor() * CLIP_GRID as f32) as i32;
+        let ceil = |v: f32| ((v / CLIP_GRID as f32).ceil() * CLIP_GRID as f32) as i32;
+        out.push((floor(left), floor(top), ceil(right), ceil(bottom)));
     }
-    *applied = Some(rects);
+    out.sort_unstable();
+    out.dedup();
+}
+struct Region(HRGN);
+impl Drop for Region {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.0);
+        }
+    }
+}
+fn set_grid(hwnd: HWND, rects: &[Clip]) -> bool {
+    unsafe {
+        let region = Region(CreateRectRgn(0, 0, 0, 0));
+        if region.0.is_invalid() {
+            return false;
+        }
+        for &(a, b, c, d) in rects {
+            let part = Region(CreateRectRgn(a, b, c, d));
+            if part.0.is_invalid() || CombineRgn(region.0, region.0, part.0, RGN_OR).0 == 0 {
+                return false;
+            }
+        }
+        if SetWindowRgn(hwnd, region.0, false) == 0 {
+            return false;
+        }
+        std::mem::forget(region); // Ownership transfers to USER32 only on success.
+        true
+    }
+}
+fn sync_grid(
+    hwnd: HWND,
+    pieces: &[BlurPiece],
+    cached: &mut Option<Vec<Clip>>,
+    scratch: &mut Vec<Clip>,
+) -> bool {
+    grid(pieces, scratch);
+    if cached.as_deref() == Some(scratch.as_slice()) {
+        return false;
+    }
+    if !set_grid(hwnd, scratch) {
+        return false;
+    }
+    std::mem::swap(cached.get_or_insert_with(Vec::new), scratch);
     true
 }
-
-pub struct Backdrop {
-    hwnd: HWND,
-    placed: (RECT, bool),
-    // 合成器依赖当前线程的 DispatcherQueue；控制器必须与合成器同生命周期。
-    _queue: Option<DispatcherQueueController>,
-    compositor: Compositor,
-    _target: DesktopWindowTarget,
-    root: ContainerVisual,
-    children: VisualCollection,
-    brush: CompositionBrush,
-    pool: Vec<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
-    shown: Vec<BlurPiece>,
-    clip: Option<Vec<(i32, i32, i32, i32)>>,
-    resident_clip: Option<Vec<i32>>,
-    visible: bool,
+#[cfg(test)]
+fn clip_to_pieces(hwnd: HWND, pieces: &[BlurPiece], applied: &mut Option<Vec<Clip>>) -> bool {
+    sync_grid(hwnd, pieces, applied, &mut Vec::new())
 }
 
+struct Apartment(bool);
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() }
+        }
+    }
+}
+struct Tile {
+    visual: SpriteVisual,
+    round: CompositionRoundedRectangleGeometry,
+}
+impl Tile {
+    fn attach(
+        compositor: &Compositor,
+        brush: &CompositionBrush,
+        group: &VisualCollection,
+    ) -> Result<Self> {
+        let round = compositor.CreateRoundedRectangleGeometry()?;
+        let clip = compositor.CreateGeometricClipWithGeometry(&round)?;
+        let visual = compositor.CreateSpriteVisual()?;
+        visual.SetBrush(brush)?;
+        visual.SetClip(&clip)?;
+        group.InsertAtTop(&visual)?;
+        Ok(Self { visual, round })
+    }
+    fn arrange(&self, p: &BlurPiece) -> Result<()> {
+        let dimensions = Vector2 { X: p.w, Y: p.h };
+        self.round.SetCornerRadius(Vector2 {
+            X: p.radius,
+            Y: p.radius,
+        })?;
+        self.round.SetSize(dimensions)?;
+        self.visual.SetOffset(Vector3 {
+            X: p.x,
+            Y: p.y,
+            Z: 0.,
+        })?;
+        self.visual.SetSize(dimensions)?;
+        self.visual.SetIsVisible(true)
+    }
+}
+pub struct Backdrop {
+    hwnd: HWND,
+    placement: Option<RECT>,
+    visible: bool,
+    tiles: Vec<Tile>,
+    shown: Vec<BlurPiece>,
+    grid: Option<Vec<Clip>>,
+    scratch: Vec<Clip>,
+    outline: Option<Vec<i32>>,
+    retry_clip: bool,
+    brush: CompositionBrush,
+    group: VisualCollection,
+    root: ContainerVisual,
+    _target: DesktopWindowTarget,
+    compositor: Compositor,
+    _queue: Option<DispatcherQueueController>,
+    _apartment: Apartment,
+}
 impl Backdrop {
-    pub(crate) fn hwnd(&self) -> HWND { self.hwnd }
-
-    pub fn new() -> windows::core::Result<Self> {
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+    pub fn new() -> Result<Self> {
         let hwnd = create_backdrop_window()?;
-        // Win10 不支持这个 Win32 宿主背景属性。失败时不能继续绘制纯色画刷，
-        // 交给上层使用半透明底色，并释放尚未显示的底板窗口。
-        if let Err(error) = enable_host_backdrop(hwnd) {
-            unsafe { let _ = DestroyWindow(hwnd); }
-            return Err(error);
+        let assembled = Self::attach(hwnd);
+        if assembled.is_err() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
         }
-        unsafe {
-            // 主线程已由窗口框架初始化为单线程套间时返回 S_FALSE，忽略即可。
-            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
-        }
-        let queue = unsafe {
-            CreateDispatcherQueueController(DispatcherQueueOptions {
-                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_NONE,
-            })
-        }
-        .ok();
+        assembled
+    }
+    fn attach(hwnd: HWND) -> Result<Self> {
+        enable_host_backdrop(hwnd)?;
+        let apartment = Apartment(unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok());
+        let opts = DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        let queue = unsafe { CreateDispatcherQueueController(opts) }.ok();
         let compositor = Compositor::new()?;
-        let interop: ICompositorDesktopInterop = compositor.cast()?;
-        // 底板窗口没有自己的内容，视觉树就是它的全部画面。
-        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, BOOL::from(true)) }?;
         let root = compositor.CreateContainerVisual()?;
-        target.SetRoot(&root)?;
-        let children = root.Children()?;
-        let brush: CompositionBrush = compositor.CreateHostBackdropBrush()?.cast()?;
         root.SetIsVisible(false)?;
-        Ok(Self { hwnd, placed: (RECT::default(), false), _queue: queue, compositor, _target: target, root, children, brush, pool: Vec::new(), shown: Vec::new(), clip: None, resident_clip: None, visible: false })
+        let native: ICompositorDesktopInterop = compositor.cast()?;
+        let target = unsafe { native.CreateDesktopWindowTarget(hwnd, true) }?;
+        let group = root.Children()?;
+        let brush = compositor.CreateHostBackdropBrush()?.cast()?;
+        target.SetRoot(&root)?;
+        Ok(Self {
+            hwnd,
+            placement: None,
+            visible: false,
+            tiles: Vec::new(),
+            shown: Vec::new(),
+            grid: None,
+            scratch: Vec::new(),
+            outline: None,
+            retry_clip: true,
+            brush,
+            group,
+            root,
+            _target: target,
+            compositor,
+            _queue: queue,
+            _apartment: apartment,
+        })
     }
-
-    /// 让底板与大白的岛窗口重合，并紧贴在它正下方。
-    fn follow(&mut self, island: HWND) {
+    fn follow(&mut self, owner: HWND) {
+        let mut rect = RECT::default();
         unsafe {
-            let mut rect = RECT::default();
-            if GetWindowRect(island, &mut rect).is_err() { return; }
-            let below = GetWindow(island, GW_HWNDNEXT).ok() == Some(self.hwnd);
-            if self.placed.0 != rect || !below || !self.placed.1 {
-                let _ = SetWindowPos(self.hwnd, island, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                self.placed = (rect, true);
+            if GetWindowRect(owner, &mut rect).is_err() {
+                return;
+            }
+            if self.placement == Some(rect) && GetWindow(owner, GW_HWNDNEXT).ok() == Some(self.hwnd)
+            {
+                return;
+            }
+            if SetWindowPos(
+                self.hwnd,
+                owner,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_ok()
+            {
+                self.placement = Some(rect);
             }
         }
     }
-
-    /// 显示并更新模糊块（物理像素，大白的岛窗口坐标）。形状不变时不提交任何改动。
-    pub fn show(&mut self, island: HWND, pieces: &[BlurPiece], resident_key: Option<&[i32]>) -> windows::core::Result<()> {
-        self.follow(island);
-        let changed=pieces!=self.shown.as_slice();
-        if changed {
-            while self.pool.len() < pieces.len() {
-                let visual = self.compositor.CreateSpriteVisual()?;
-                visual.SetBrush(&self.brush)?;
-                let geometry = self.compositor.CreateRoundedRectangleGeometry()?;
-                let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
-                visual.SetClip(&clip)?;
-                self.children.InsertAtTop(&visual)?;
-                self.pool.push((visual, geometry));
+    fn arrange(&mut self, pieces: &[BlurPiece]) -> Result<()> {
+        for (idx, piece) in pieces.iter().enumerate() {
+            if idx == self.tiles.len() {
+                self.tiles
+                    .push(Tile::attach(&self.compositor, &self.brush, &self.group)?);
             }
-            for (i, (visual, geometry)) in self.pool.iter().enumerate() {
-                match pieces.get(i) {
-                    Some(p) => {
-                        let size = Vector2 { X: p.w, Y: p.h };
-                        visual.SetOffset(Vector3 { X: p.x, Y: p.y, Z: 0.0 })?;
-                        visual.SetSize(size)?;
-                        geometry.SetSize(size)?;
-                        geometry.SetCornerRadius(Vector2 { X: p.radius, Y: p.radius })?;
-                        visual.SetIsVisible(true)?;
-                    }
-                    None => visual.SetIsVisible(false)?,
+            if self.shown.get(idx) != Some(piece) {
+                self.tiles[idx].arrange(piece)?;
+            }
+        }
+        for tile in self
+            .tiles
+            .iter()
+            .skip(pieces.len())
+            .take(self.shown.len().saturating_sub(pieces.len()))
+        {
+            tile.visual.SetIsVisible(false)?;
+        }
+        // Rare tall shoulder shapes can create dozens of COM visuals. A small
+        // reserve covers ordinary morphs without holding the largest pool forever.
+        let keep = pieces.len().saturating_add(6);
+        if self.tiles.len() > 2 * keep {
+            while self.tiles.len() > keep {
+                self.group.Remove(&self.tiles.last().unwrap().visual)?;
+                self.tiles.pop();
+            }
+        }
+        self.shown.clear();
+        self.shown.extend_from_slice(pieces);
+        Ok(())
+    }
+    pub fn show(
+        &mut self,
+        island: HWND,
+        pieces: &[BlurPiece],
+        resident_key: Option<&[i32]>,
+    ) -> Result<()> {
+        let changed = pieces != self.shown.as_slice();
+        if changed {
+            self.arrange(pieces)?;
+        }
+        match resident_key {
+            Some(key) if self.outline.as_deref() != Some(key) => {
+                if crate::native::apply_outline(self.hwnd, key, false) {
+                    let last = self.outline.get_or_insert_with(Vec::new);
+                    last.clear();
+                    last.extend_from_slice(key);
+                    self.grid = None;
+                    self.retry_clip = false;
                 }
             }
-            self.shown = pieces.to_vec();
-        }
-        if let Some(key)=resident_key {
-            if self.resident_clip.as_deref()!=Some(key) && crate::native::apply_outline(self.hwnd,key,false) {
-                self.resident_clip=Some(key.to_vec());
-                self.clip=None;
+            None if changed || self.outline.is_some() || self.retry_clip => {
+                if sync_grid(self.hwnd, pieces, &mut self.grid, &mut self.scratch) {
+                    self.outline = None;
+                    self.retry_clip = false;
+                } else {
+                    self.retry_clip = self.grid.as_deref() != Some(self.scratch.as_slice());
+                }
             }
-        } else if (changed || self.resident_clip.is_some()) && clip_to_pieces(self.hwnd,pieces,&mut self.clip) {
-            self.resident_clip=None;
+            _ => {}
         }
         if !self.visible {
             self.root.SetIsVisible(true)?;
             self.visible = true;
         }
+        self.follow(island);
         Ok(())
     }
-
     pub fn hide(&mut self) {
         if self.visible {
             let _ = self.root.SetIsVisible(false);
             self.visible = false;
         }
-        if self.placed.1 {
-            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-            self.placed.1 = false;
+        if self.placement.take().is_some() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 }
-
 impl Drop for Backdrop {
     fn drop(&mut self) {
-        unsafe { let _ = DestroyWindow(self.hwnd); }
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,20 +331,28 @@ mod tests {
 
     #[test]
     fn regression_rejected_host_backdrop_is_not_reported_as_working_blur() {
-        assert!(enable_host_backdrop(HWND::default()).is_err(),"DWM 拒绝宿主背景画刷时必须启用透明回退，不能把纯色底板当成模糊成功");
+        assert!(
+            enable_host_backdrop(HWND::default()).is_err(),
+            "DWM 拒绝宿主背景画刷时必须启用透明回退，不能把纯色底板当成模糊成功"
+        );
     }
 
     #[test]
     fn backdrop_initialization_respects_system_support_and_starts_hidden() {
-        let hwnd=create_backdrop_window().unwrap();
-        let supported=enable_host_backdrop(hwnd).is_ok();
-        unsafe { let _=DestroyWindow(hwnd); }
+        let hwnd = create_backdrop_window().unwrap();
+        let supported = enable_host_backdrop(hwnd).is_ok();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
         match Backdrop::new() {
-            Ok(backdrop)=>{
+            Ok(backdrop) => {
                 assert!(supported);
-                assert!(!unsafe{IsWindowVisible(backdrop.hwnd)}.as_bool(),"模糊块准备好之前不能显示矩形底板");
+                assert!(
+                    !unsafe { IsWindowVisible(backdrop.hwnd) }.as_bool(),
+                    "模糊块准备好之前不能显示矩形底板"
+                );
             }
-            Err(error)=>assert!(!supported,"支持宿主背景画刷时不应初始化失败：{error}"),
+            Err(error) => assert!(!supported, "支持宿主背景画刷时不应初始化失败：{error}"),
         }
     }
 
@@ -256,15 +362,37 @@ mod tests {
         unsafe {
             let _ = SetWindowPos(hwnd, None, 0, 0, 960, 270, SWP_NOACTIVATE | SWP_NOZORDER);
             let mut applied = None;
-            assert!(clip_to_pieces(hwnd, &[BlurPiece { x: 230.0, y: 0.0, w: 180.0, h: 34.0, radius: 12.0 }], &mut applied));
+            assert!(clip_to_pieces(
+                hwnd,
+                &[BlurPiece {
+                    x: 230.0,
+                    y: 0.0,
+                    w: 180.0,
+                    h: 34.0,
+                    radius: 12.0
+                }],
+                &mut applied
+            ));
             let region = CreateRectRgn(0, 0, 0, 0);
             assert_ne!(GetWindowRgn(hwnd, region).0, 0, "底板必须带窗口区域");
-            assert!(PtInRegion(region, 320, 17).as_bool(), "岛体下方仍要显示模糊");
-            assert!(!PtInRegion(region, 800, 150).as_bool(), "画布右侧空白处必须让给下层程序");
-            assert!(!PtInRegion(region, 320, 200).as_bool(), "岛下方空白处必须让给下层程序");
+            assert!(
+                PtInRegion(region, 320, 17).as_bool(),
+                "岛体下方仍要显示模糊"
+            );
+            assert!(
+                !PtInRegion(region, 800, 150).as_bool(),
+                "画布右侧空白处必须让给下层程序"
+            );
+            assert!(
+                !PtInRegion(region, 320, 200).as_bool(),
+                "岛下方空白处必须让给下层程序"
+            );
             assert!(clip_to_pieces(hwnd, &[], &mut applied));
             GetWindowRgn(hwnd, region);
-            assert!(!PtInRegion(region, 320, 17).as_bool(), "没有模糊块时不能占任何区域");
+            assert!(
+                !PtInRegion(region, 320, 17).as_bool(),
+                "没有模糊块时不能占任何区域"
+            );
             let _ = DeleteObject(region);
             let _ = DestroyWindow(hwnd);
         }
@@ -278,11 +406,30 @@ mod tests {
         let mut resets = 0;
         for i in 0..60 {
             let w = 180.0 + i as f32 * 0.5;
-            if clip_to_pieces(hwnd, &[BlurPiece { x: 320.0 - w / 2.0, y: 0.0, w, h: 34.0, radius: 12.0 }], &mut applied) { resets += 1; }
+            if clip_to_pieces(
+                hwnd,
+                &[BlurPiece {
+                    x: 320.0 - w / 2.0,
+                    y: 0.0,
+                    w,
+                    h: 34.0,
+                    radius: 12.0,
+                }],
+                &mut applied,
+            ) {
+                resets += 1;
+            }
         }
         assert!(resets <= 10, "60 帧细微变化重设了 {resets} 次窗口区域");
         let rects = applied.unwrap();
-        assert!(rects.iter().all(|r| r.0 % CLIP_GRID == 0 && r.2 % CLIP_GRID == 0), "区域应按网格取整");
-        unsafe { let _ = DestroyWindow(hwnd); }
+        assert!(
+            rects
+                .iter()
+                .all(|r| r.0 % CLIP_GRID == 0 && r.2 % CLIP_GRID == 0),
+            "区域应按网格取整"
+        );
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

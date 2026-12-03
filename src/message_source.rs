@@ -41,7 +41,7 @@ impl Source {
             Self::Windows(i)=>{let key=APPS[i].key;s.dabai.message_sources.retain(|k|k!=key);if on{s.dabai.message_sources.push(key.to_owned());}},
             _=>{}}
     }
-    pub(crate) fn bit(self)->u16{match self{Self::Client(c)=>1<<(c as u8),Self::Windows(i)=>1<<(5+i),Self::Mail=>0}}
+    pub(crate) fn bit(self)->u16{match self{Self::Client(c)=>1<<(c as u8),Self::Windows(i)=>1<<(5+i),Self::Mail=>1<<15}}
     pub(crate) fn draw(self,c:&crate::paint::Card,x:f32,y:f32,size:f32){
         match self {
             Self::Client(client)=>crate::extras::messenger_icon(&c.scaled(x,y,size/20.),x,y,client),

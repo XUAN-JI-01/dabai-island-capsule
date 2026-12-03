@@ -1,39 +1,48 @@
-# 只保存 Claude Code 通过标准输入提供的额度，不读取登录令牌或发送网络请求。
+# Claude Code invokes this status line with the documented session JSON on stdin.
 $ErrorActionPreference = 'Stop'
 try {
-    $data = [Console]::In.ReadToEnd() | ConvertFrom-Json
-    $identityPath = Join-Path $PSScriptRoot '.claude.json'
-    if (!(Test-Path -LiteralPath $identityPath) -and (Split-Path $PSScriptRoot -Leaf) -eq '.claude') {
-        $identityPath = $PSScriptRoot + '.json'
-    }
-    $identity = Get-Content -LiteralPath $identityPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $account = $identity.oauthAccount
+    $inputText = [Console]::In.ReadToEnd()
+    if ($inputText.Length -gt 1048576) { return }
+    $session = $inputText | ConvertFrom-Json
     $limits = [ordered]@{}
-    foreach ($key in @('five_hour', 'seven_day')) {
-        $window = $data.rate_limits.$key
-        if ($null -ne $window -and $window.used_percentage -is [ValueType] -and $window.used_percentage -isnot [bool]) {
-            $used = [double]$window.used_percentage
-            if ($used -ge 0 -and $used -le 100) {
-                $limits[$key] = @{ used_percentage = $used; resets_at = $window.resets_at }
-            }
-        }
+    foreach ($key in 'five_hour','seven_day') {
+        $value = $session.rate_limits.$key
+        if ($null -eq $value -or $null -eq $value.used_percentage) { continue }
+        $used = $value.used_percentage
+        if ($used -isnot [ValueType] -or $used -is [bool] -or $used -lt 0 -or $used -gt 100) { continue }
+        $limits[$key] = @{ used_percentage = [double]$used; resets_at = $value.resets_at }
     }
-    if ($limits.Count -gt 0 -and $account.accountUuid -and $account.organizationUuid) {
-        $record = @{ version = 1; account = $account.accountUuid; organization = $account.organizationUuid; at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); rate_limits = $limits }
-        $path = Join-Path $PSScriptRoot 'daozai-usage.json'
-        $temporary = $path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
-        try {
-            [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 5 -Compress), [Text.UTF8Encoding]::new($false))
-            Move-Item -LiteralPath $temporary -Destination $path -Force
-        } finally {
-            if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
-        }
-    }
-    $parts = @($data.model.display_name)
-    if ($limits.Contains('five_hour')) { $parts += '5h: ' + $limits['five_hour'].used_percentage + '%' }
-    if ($limits.Contains('seven_day')) { $parts += '7d: ' + $limits['seven_day'].used_percentage + '%' }
+    $parts = @($session.model.display_name)
+    if ($limits.Contains('five_hour')) { $parts += '5h ' + $limits.five_hour.used_percentage + '%' }
+    if ($limits.Contains('seven_day')) { $parts += '7d ' + $limits.seven_day.used_percentage + '%' }
     [Console]::WriteLine(($parts | Where-Object { $_ }) -join ' | ')
-} catch {
-    # 缺少本地数据时保持安静，不触发登录或网络回退。
-    exit 0
-}
+    if ($limits.Count -eq 0) { return }
+
+    $exportPath = Join-Path $PSScriptRoot 'daozai-usage.json'
+    $checkPath = Join-Path $PSScriptRoot 'daozai-statusline-check'
+    $gate = [IO.File]::Open($checkPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        if ($gate.Length -gt 0 -and ([datetime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($checkPath)).TotalSeconds -lt 60) { return }
+        $gate.Position = 0
+        $gate.WriteByte(1)
+    } finally { $gate.Dispose() }
+    $cli = Get-Command -Name 'claude.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$cli) { return }
+    $identity = (& $cli.Source auth status 2>$null | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $identity.loggedIn -ne $true -or $identity.authMethod -ne 'claude.ai') { return }
+    if (!$identity.email -or !$identity.orgId) { return }
+    if ($identity.configDirectory -and ([IO.Path]::GetFullPath($identity.configDirectory) -ne [IO.Path]::GetFullPath($PSScriptRoot))) { return }
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try {
+        $principal = $identity.email.Trim().ToLowerInvariant() + [char]0 + $identity.orgId.Trim().ToLowerInvariant()
+        $fingerprint = [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($principal))).Replace('-','').ToLowerInvariant()
+    } finally { $digest.Dispose() }
+    $record = @{ version = 2; identity = $fingerprint; at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); rate_limits = $limits }
+    $temporary = $exportPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($temporary, ($record | ConvertTo-Json -Depth 6 -Compress), [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($exportPath)) {
+            [IO.File]::Replace($temporary, $exportPath, [System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($temporary, $exportPath) }
+    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
+} catch { exit 0 }

@@ -151,72 +151,49 @@ impl App {
         if settings.clicked(){self.quota.detail_account=Some("@jimeng".into());self.open_feature_settings(6);}
         if self.settings.dabai.jimeng_enabled && self.dabai.jimeng.last.is_none_or(|t|t.elapsed()>=Duration::from_secs(300)){self.refresh_jimeng(c.ui.ctx());}
     }
-    pub(crate) fn jimeng_settings(&mut self,ui:&mut egui::Ui){
-        let open_id=egui::Id::new(("quota-account-open","@jimeng"));
-        let mut open=ui.ctx().data(|d|d.get_temp::<bool>(open_id)).unwrap_or(false) || self.quota.detail_account.as_deref()==Some("@jimeng");
-        if self.quota.detail_account.as_deref()==Some("@jimeng"){self.quota.detail_account=None;}
-        let fill=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(35,35,38),Color32::WHITE);
-        egui::Frame::new().fill(fill).corner_radius(10).inner_margin(egui::Margin::symmetric(16,12)).show(ui,|ui|{
-            ui.set_width((ui.available_width()-1.0).max(0.0));
-            ui.horizontal(|ui|{
-                ui.add_space(14.0);
-                let (rect,_)=ui.allocate_exact_size(egui::vec2(26.0,28.0),egui::Sense::hover());
-                if let Some(tex)=crate::quota_ui::jimeng_texture(ui.ctx()){
-                    ui.painter().image(tex.id(),egui::Rect::from_center_size(rect.center(),egui::Vec2::splat(23.0)),egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+    pub(crate) fn jimeng_details(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.settings.dabai.jimeng_enabled;
+        crate::extras::setting_row(ui,"显示即梦积分","用即梦官方工具读取当前账户余额。首次连接会在浏览器中请求授权。",&mut self.settings.dabai.jimeng_enabled);
+        ui.add_enabled_ui(self.settings.dabai.jimeng_enabled,|ui|{
+            crate::extras::setting_row(ui,crate::tr!("在灵动胶囊常驻","Pin on the capsule"),crate::tr!("显示即梦积分，悬停可查看完整余额。","Show Jimeng points. Hover to see the full balance."),&mut self.settings.dabai.jimeng_pinned);
+        });
+        if enabled && !self.settings.dabai.jimeng_enabled {
+            if let Some(cancel) = &self.dabai.jimeng.cancel { cancel.store(true, Ordering::Release); }
+        }
+        if self.dabai.jimeng.busy.is_some() {
+            ui.label(&self.dabai.jimeng.notice);
+            if let Some(code) = &self.dabai.jimeng.code { ui.label(format!("网页验证码  {code}")); }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(url) = &self.dabai.jimeng.url {
+                    if ui.button("重新打开授权页").clicked() { self.pending.push(crate::app::Cmd::OpenUrl(url.clone())); }
                 }
-                ui.strong("即梦");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.button(if open{"收起"}else{"详情"}).clicked(){open=!open;}
-                    if self.jimeng_on_bar(){ui.weak("常驻");}
-                    ui.label(if !self.settings.dabai.jimeng_enabled{"已暂停".into()}else{self.dabai.jimeng.balance.map(|n|format!("积分 {}",amount(n))).unwrap_or_else(||"等待更新".into())});
-                });
+                if ui.button("取消").clicked() {
+                    if let Some(cancel) = &self.dabai.jimeng.cancel { cancel.store(true, Ordering::Release); }
+                }
             });
-            ui.ctx().data_mut(|d|d.insert_temp(open_id,open));
-            if !open{return;}
-            ui.separator();
-            let enabled = self.settings.dabai.jimeng_enabled;
-            crate::extras::setting_row(ui,"显示即梦积分","用即梦官方工具读取当前账户余额。首次连接会在浏览器中请求授权。",&mut self.settings.dabai.jimeng_enabled);
-            ui.add_enabled_ui(self.settings.dabai.jimeng_enabled,|ui|{
-                crate::extras::setting_row(ui,crate::tr!("在灵动胶囊常驻","Pin on the capsule"),crate::tr!("显示即梦积分，悬停可查看完整余额。","Show Jimeng points. Hover to see the full balance."),&mut self.settings.dabai.jimeng_pinned);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.dabai.jimeng.balance.is_some() || !self.settings.dabai.jimeng_cli.is_empty() {"登录即梦"} else {"连接即梦"};
+                if ui.button(label).on_hover_text("如缺少客户端，将下载并校验即梦官方 Windows 工具").clicked() { self.connect_jimeng(ui.ctx()); }
+                if self.settings.dabai.jimeng_enabled && ui.button("刷新积分").clicked() { self.refresh_jimeng(ui.ctx()); }
             });
-            if enabled && !self.settings.dabai.jimeng_enabled {
-                if let Some(cancel) = &self.dabai.jimeng.cancel { cancel.store(true, Ordering::Release); }
-            }
-            if self.dabai.jimeng.busy.is_some() {
-                ui.label(&self.dabai.jimeng.notice);
-                if let Some(code) = &self.dabai.jimeng.code { ui.label(format!("网页验证码  {code}")); }
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(url) = &self.dabai.jimeng.url {
-                        if ui.button("重新打开授权页").clicked() { self.pending.push(crate::app::Cmd::OpenUrl(url.clone())); }
-                    }
-                    if ui.button("取消").clicked() {
-                        if let Some(cancel) = &self.dabai.jimeng.cancel { cancel.store(true, Ordering::Release); }
-                    }
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    let label = if self.dabai.jimeng.balance.is_some() || !self.settings.dabai.jimeng_cli.is_empty() {"登录即梦"} else {"连接即梦"};
-                    if ui.button(label).on_hover_text("如缺少客户端，将下载并校验即梦官方 Windows 工具").clicked() { self.connect_jimeng(ui.ctx()); }
-                    if self.settings.dabai.jimeng_enabled && ui.button("刷新积分").clicked() { self.refresh_jimeng(ui.ctx()); }
-                });
-                if !self.dabai.jimeng.error.is_empty() { ui.label(&self.dabai.jimeng.error); }
-            }
-            if let Some(n)=self.dabai.jimeng.balance { ui.label(format!("可用积分 {} · {} 更新",amount(n),self.dabai.jimeng.checked)); }
-            ui.collapsing("官方工具位置", |ui| {
-                ui.label("首次连接约需下载 37 MB。已有官方工具时可直接选择。");
-                if !self.settings.dabai.jimeng_cli.is_empty() { ui.label(&self.settings.dabai.jimeng_cli); }
-                ui.add_enabled_ui(self.dabai.jimeng.busy.is_none(), |ui| {
-                    if ui.button("选择已安装的 CLI").clicked() {
-                        #[cfg(windows)]
-                        if let Ok(paths)=crate::system::pick_files_for("选择即梦官方 CLI",false) { if let Some(path)=paths.first() {
-                            self.settings.dabai.jimeng_cli=path.to_string_lossy().into_owned(); self.dabai.jimeng.balance=None;
-                            self.connect_jimeng(ui.ctx());
-                        }}
-                    }
-                    if !self.settings.dabai.jimeng_cli.is_empty() && ui.button("使用官方工具").clicked() {
-                        self.settings.dabai.jimeng_cli.clear(); self.dabai.jimeng.balance=None; self.connect_jimeng(ui.ctx());
-                    }
-                });
+            if !self.dabai.jimeng.error.is_empty() { ui.label(&self.dabai.jimeng.error); }
+        }
+        if let Some(n)=self.dabai.jimeng.balance { ui.label(format!("可用积分 {} · {} 更新",amount(n),self.dabai.jimeng.checked)); }
+        ui.collapsing("官方工具位置", |ui| {
+            ui.label("首次连接约需下载 37 MB。已有官方工具时可直接选择。");
+            if !self.settings.dabai.jimeng_cli.is_empty() { ui.label(&self.settings.dabai.jimeng_cli); }
+            ui.add_enabled_ui(self.dabai.jimeng.busy.is_none(), |ui| {
+                if ui.button("选择已安装的 CLI").clicked() {
+                    #[cfg(windows)]
+                    if let Ok(paths)=crate::system::pick_files_for("选择即梦官方 CLI",false) { if let Some(path)=paths.first() {
+                        self.settings.dabai.jimeng_cli=path.to_string_lossy().into_owned(); self.dabai.jimeng.balance=None;
+                        self.connect_jimeng(ui.ctx());
+                    }}
+                }
+                if !self.settings.dabai.jimeng_cli.is_empty() && ui.button("使用官方工具").clicked() {
+                    self.settings.dabai.jimeng_cli.clear(); self.dabai.jimeng.balance=None; self.connect_jimeng(ui.ctx());
+                }
             });
         });
     }

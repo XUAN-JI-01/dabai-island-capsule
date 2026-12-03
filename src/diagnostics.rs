@@ -1,225 +1,213 @@
-//! 启动错误与 Rust 异常保存在本机，不自动上传账号或应用数据。
+//! 本机启动记录、图形设备诊断与限次恢复。
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{atomic::{AtomicBool, Ordering}, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
-use std::path::{Path, PathBuf};
+const PRODUCT: &str = "大白的岛";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+static STARTED: OnceLock<Instant> = OnceLock::new();
+static RESTARTING: AtomicBool = AtomicBool::new(false);
 
-fn write_report(directory: &Path, title: &str, details: &str) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(directory)?;
+fn diagnostics_dir() -> PathBuf { daozai::model::config_dir().join("diagnostics") }
+fn now_seconds() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+fn uptime() -> Duration { STARTED.get().map(Instant::elapsed).unwrap_or_default() }
+
+fn write_report(directory: &Path, title: &str, details: &str) -> io::Result<PathBuf> {
     let path = directory.join("last-error.log");
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    std::fs::write(&path, format!(
-        "大白的岛 {}\n系统：{} / {}\n时间（Unix 秒）：{timestamp}\n{title}\n{details}\n",
-        env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
-    ))?;
+    let system = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let report = format!("{PRODUCT} {VERSION}\n系统：{system} / {arch}\n时间（Unix 秒）：{}\n{title}\n{details}\n", now_seconds());
+    fs::create_dir_all(directory)?;
+    daozai::model::atomic_write(&path, report.as_bytes())?;
     Ok(path)
 }
 
 fn message(directory: &Path, title: &str, details: &str) -> String {
     match write_report(directory, title, details) {
-        Ok(path) => format!("{title}\n\n请将以下日志发给开发者，帮助定位问题：\n{}", path.display()),
-        Err(error) => format!("{title}\n\n{details}\n\n日志无法保存：{error}\n请截图反馈。"),
+        Ok(file) => format!("{title}\n\n错误详情已保存在本机：\n{}", file.display()),
+        Err(cause) => format!("{title}\n\n{details}\n\n日志无法保存：{cause}"),
     }
 }
 
 pub fn report(title: &str, details: &str) {
-    let text = message(&daozai::model::config_dir().join("diagnostics"), title, details);
+    let body = message(&diagnostics_dir(), title, details);
     #[cfg(windows)]
     {
-        use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("大白的岛"), MB_OK | MB_ICONERROR); }
+        use windows::{core::{w, HSTRING}, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+        unsafe { MessageBoxW(None, &HSTRING::from(body), w!("大白的岛"), MB_ICONERROR | MB_OK); }
     }
     #[cfg(not(windows))]
-    eprintln!("{text}");
+    eprintln!("{body}");
 }
 
-/// 仅记录最近一次启动停留的阶段，不记录账号或用户内容。
-pub fn startup(stage:&str) {
-    let directory=daozai::model::config_dir().join("diagnostics");
-    if std::fs::create_dir_all(&directory).is_ok() {
-        let _=std::fs::write(directory.join("last-startup.log"),format!(
-            "大白的岛 {}\n进程：{}\n启动阶段：{stage}\n",env!("CARGO_PKG_VERSION"),std::process::id()));
-    }
+fn save_stage(name: &str, text: String) {
+    let root = diagnostics_dir();
+    if fs::create_dir_all(&root).is_ok() { let _ = fs::write(root.join(name), text); }
 }
 
-/// 记录实际使用的图形设备，避免把电脑里的显卡列表误当作当前渲染设备。
-pub fn graphics(cc:&eframe::CreationContext<'_>) {
-    use eframe::glow::HasContext;
-    let details=if let Some(gl)=&cc.gl {unsafe{format!("厂商：{}\n渲染器：{}\nOpenGL：{}\n",
-        gl.get_parameter_string(eframe::glow::VENDOR),gl.get_parameter_string(eframe::glow::RENDERER),gl.get_parameter_string(eframe::glow::VERSION))}}
-    else if let Some(state)=&cc.wgpu_render_state {
-        let info=state.adapter.get_info();format!("渲染器：{}\n图形后端：{:?}\n设备类型：{:?}\n",info.name,info.backend,info.device_type)
-    }else{return;};
-    let directory=daozai::model::config_dir().join("diagnostics");
-    if std::fs::create_dir_all(&directory).is_ok(){let _=std::fs::write(directory.join("last-graphics.log"),details);}
+pub fn startup(stage: &str) {
+    save_stage("last-startup.log", format!("{PRODUCT} {VERSION}\n进程：{}\n启动阶段：{stage}\n", std::process::id()));
 }
 
-static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
-fn diagnostics_dir() -> PathBuf { daozai::model::config_dir().join("diagnostics") }
-
-/// 自动重启的频率限制：本次至少运行 30 秒（避免启动即崩的死循环），且一小时内最多 3 次。
-fn restart_allowed(history: &str, now: u64, uptime: std::time::Duration) -> bool {
-    if uptime < std::time::Duration::from_secs(30) { return false; }
-    let recent = history.lines().filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
-        .filter(|at| now.saturating_sub(*at) < 3600).count();
-    recent < 3
+pub fn graphics(context: &eframe::CreationContext<'_>) {
+    use eframe::glow::{self, HasContext};
+    let summary = match (&context.gl, &context.wgpu_render_state) {
+        (Some(gl), _) => unsafe {
+            [(glow::VENDOR, "厂商"), (glow::RENDERER, "渲染器"), (glow::VERSION, "OpenGL")]
+                .map(|(field, name)| format!("{name}：{}", gl.get_parameter_string(field))).join("\n")
+        },
+        (_, Some(gpu)) => {
+            let adapter = gpu.adapter.get_info();
+            format!("渲染器：{}\n图形后端：{:?}\n设备类型：{:?}", adapter.name, adapter.backend, adapter.device_type)
+        }
+        _ => return,
+    };
+    save_stage("last-graphics.log", summary);
 }
 
-/// 启动一个新的大白的岛：它会先等当前进程退出，再走正常的单实例启动流程。
-pub fn spawn_replacement() -> bool {
-    spawn_replacement_with_args(&[])
+fn restart_allowed(history: &str, now: u64, age: Duration) -> bool {
+    if age.as_secs() < 30 { return false; }
+    let current_hour = history.lines().filter_map(|entry| entry.split_ascii_whitespace().next()?.parse::<u64>().ok())
+        .filter(|stamp| now.saturating_sub(*stamp) < 3600);
+    current_hour.take(3).count() < 3
 }
 
 pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut command = std::process::Command::new(exe);
-    daozai::model::inherit_profile(&mut command);
-    command.arg("--restart-after").arg(std::process::id().to_string()).args(args).env_remove("DAOZAI_TEST_CRASH");
-    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) { command.current_dir(dir); }
-    command.spawn().is_ok()
+    let Ok(binary) = std::env::current_exe() else { return false };
+    let mut child = std::process::Command::new(&binary);
+    if let Some(root) = binary.parent() { child.current_dir(root); }
+    daozai::model::inherit_profile(&mut child);
+    child.arg("--restart-after").arg(std::process::id().to_string()).args(args).spawn().is_ok()
 }
 
-/// 异常退出后自动重新拉起（受频率限制）；返回是否已安排重启。
+pub fn spawn_replacement() -> bool { spawn_replacement_with_args(&[]) }
+
+fn record_restart(directory: &Path, reason: &str, recovery: bool) -> bool {
+    use std::io::Read;
+    let timestamp = now_seconds();
+    let age = uptime();
+    let log = directory.join("auto-restart.log");
+    let mut history = String::new();
+    match fs::File::open(&log) {
+        Ok(file) => {
+            // Records we write are bounded to 20 short lines. Also accept the old rotating log.
+            if file.take(262_144).read_to_string(&mut history).is_err() { return false; }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    if recovery && !restart_allowed(&history, timestamp, age) { return false; }
+    let detail: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
+    let mut entries: Vec<_> = history.lines().rev().take(19).collect();
+    entries.reverse();
+    let entry = format!("{timestamp} 运行 {} 秒后请求重启：{detail}", age.as_secs());
+    entries.push(&entry);
+    let mut text = entries.join("\n");
+    text.push('\n');
+    fs::create_dir_all(directory).and_then(|_| daozai::model::atomic_write(&log, text.as_bytes())).is_ok()
+}
+
 fn relaunch_after_failure(reason: &str) -> bool {
-    let uptime = STARTED.get().map(|at| at.elapsed()).unwrap_or_default();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let path = diagnostics_dir().join("auto-restart.log");
-    let history = std::fs::read_to_string(&path).unwrap_or_default();
-    if !restart_allowed(&history, now, uptime) { return false; }
-    // 只保留最近 20 条，避免常驻程序无限累积。
-    let mut lines: Vec<&str> = history.lines().collect();
-    if lines.len() > 19 { lines.drain(..lines.len() - 19); }
-    let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
-    let entry = format!("{now} 运行 {} 秒后{reason}，已自动重启", uptime.as_secs());
-    lines.push(&entry);
-    let _ = std::fs::create_dir_all(diagnostics_dir());
-    let _ = std::fs::write(&path, lines.join("\n") + "\n");
-    spawn_replacement()
+    if RESTARTING.swap(true, Ordering::AcqRel) { return false; }
+    let launched = record_restart(&diagnostics_dir(), reason, true) && spawn_replacement();
+    if !launched { RESTARTING.store(false, Ordering::Release); }
+    launched
 }
 
-/// 兼容渲染为换显卡或换后端主动重启：记进自动重启记录，诊断里能看到原因。
-pub fn note_renderer_restart(reason: &str) {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let uptime = STARTED.get().map(|at| at.elapsed().as_secs()).unwrap_or(0);
-    let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
-    daozai::resources::append_log(&diagnostics_dir(), "auto-restart", &format!("{now} 运行 {uptime} 秒后{reason}，已自动重启"));
-}
+pub fn note_renderer_restart(reason: &str) { record_restart(&diagnostics_dir(), reason, false); }
 
-/// 换屏后为换用显卡而重启，10 分钟内最多一次：新显卡用不了时不会反复重启。
 pub fn display_adapter_restart_allowed() -> bool {
-    let path = diagnostics_dir().join("display-adapter-restart.txt");
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let last = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u64>().ok());
-    if last.is_some_and(|last| now.saturating_sub(last) < 600) { return false; }
-    let _ = std::fs::create_dir_all(diagnostics_dir());
-    std::fs::write(path, now.to_string()).is_ok()
+    let root = diagnostics_dir();
+    let file = root.join("display-adapter-restart.txt");
+    let now = now_seconds();
+    let previous = fs::read_to_string(&file).ok().and_then(|value| value.trim().parse().ok());
+    if previous.is_some_and(|last| now.saturating_sub(last) < 600) { return false; }
+    fs::create_dir_all(root).and_then(|_| daozai::model::atomic_write(&file, now.to_string().as_bytes())).is_ok()
 }
 
-/// wgpu 因内存耗尽而出错（#351 中 DX12 涨到几十 GB 后建缓冲失败）。只检查，不把内容写进日志。
-fn wgpu_out_of_memory(info: &std::panic::PanicHookInfo<'_>) -> bool {
-    let in_wgpu = info.location().is_some_and(|place| place.file().contains("wgpu"));
-    let message = info.payload().downcast_ref::<String>().map(String::as_str)
-        .or_else(|| info.payload().downcast_ref::<&str>().copied()).unwrap_or_default();
-    in_wgpu && (message.contains("OutOfMemory") || message.contains("out of memory") || message.contains("Not enough memory"))
-}
-
-/// 自动重启的新进程：等上一个大白的岛退出（最多 15 秒）再继续，避免单实例检查把自己挡住。
 pub fn wait_for_previous_instance() {
-    let mut args = std::env::args();
-    while let Some(arg) = args.next() {
-        if arg != "--restart-after" { continue; }
-        let Some(pid) = args.next().and_then(|v| v.parse::<u32>().ok()) else { return };
-        #[cfg(windows)]
-        unsafe {
-            use windows::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE}};
-            if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                WaitForSingleObject(process, 15_000);
-                let _ = CloseHandle(process);
+    #[cfg(windows)]
+    {
+        use windows::{core::Owned, Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE}};
+        let mut args = std::env::args_os().skip_while(|arg| arg != "--restart-after");
+        let pid = args.nth(1).and_then(|arg| arg.to_str()?.parse::<u32>().ok());
+        if let Some(pid) = pid.filter(|pid| *pid != 0 && *pid != std::process::id()) {
+            unsafe {
+                if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                    let owner = Owned::new(process);
+                    WaitForSingleObject(*owner, 15_000);
+                }
             }
         }
-        #[cfg(not(windows))]
-        let _ = pid;
-        return;
     }
 }
 
-/// 进程级崩溃（例如显卡驱动里访问了无效内存）：Rust 的 panic 记录覆盖不到，这里记下崩在哪个模块；
-/// 崩在显卡的 OpenGL 驱动里时，下次启动改用兼容渲染；随后按频率限制自动重启。
 #[cfg(windows)]
-mod native_crash {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows::Win32::{Foundation::HMODULE, System::{Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS},
-        LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT}}};
-    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
-    static HANDLING: AtomicBool = AtomicBool::new(false);
+mod native_failure {
+    use super::*;
+    use windows::{core::PCWSTR, Win32::{Foundation::HMODULE, System::{
+        Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS},
+        LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT},
+    }}};
 
-    /// 异常地址所在的模块文件名与模块内偏移。
-    unsafe fn module_at(address: usize) -> (String, usize) {
+    static RECORDING: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn module_offset(address: usize) -> (String, usize) {
         let mut module = HMODULE::default();
-        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        if GetModuleHandleExW(flags, windows::core::PCWSTR(address as *const u16), &mut module).is_err() { return ("未知模块".into(), address); }
-        let mut name = [0u16; 520];
-        let length = GetModuleFileNameW(module, &mut name) as usize;
-        let path = String::from_utf16_lossy(&name[..length.min(name.len())]);
-        let file = path.rsplit('\\').next().unwrap_or(&path).to_string();
-        (file, address.wrapping_sub(module.0 as usize))
-    }
-
-    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
-        if HANDLING.swap(true, Ordering::SeqCst) || info.is_null() || (*info).ExceptionRecord.is_null() { return EXCEPTION_CONTINUE_SEARCH; }
-        let record = &*(*info).ExceptionRecord;
-        let code = record.ExceptionCode.0 as u32;
-        let (module, offset) = module_at(record.ExceptionAddress as usize);
-        let uptime = super::STARTED.get().map(|at| at.elapsed().as_secs()).unwrap_or(0);
-        let gl_driver = daozai::renderer::is_gl_driver(&module);
-        let renderer = if daozai::renderer::compat_active() { "兼容渲染（Direct3D 12）" } else { "OpenGL" };
-        let mut details = format!("异常代码：{code:#010x}\n崩溃模块：{module}\n模块内偏移：{offset:#x}\n已运行：{uptime} 秒\n渲染方式：{renderer}\n");
-        if gl_driver && !daozai::renderer::compat_active() {
-            daozai::renderer::request_fallback(&module);
-            details.push_str("判断：崩在显卡的 OpenGL 驱动里，下次启动自动改用兼容渲染（Direct3D 12）。\n");
+        let flags = GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
+        if GetModuleHandleExW(flags, PCWSTR(address as *const u16), &mut module).is_err() {
+            return ("未知模块".to_owned(), 0);
         }
-        let restarted = super::relaunch_after_failure(&format!("进程崩溃（{module}）"));
-        details.push_str(if restarted { "已自动重新启动大白的岛。\n" } else { "未自动重启（运行不足 30 秒或一小时内已重启 3 次）。\n" });
-        let _ = super::write_report(&super::diagnostics_dir(), "大白的岛意外退出（进程崩溃）", &details);
-        // 交给系统继续处理，Windows 事件日志里仍会留下崩溃记录。
-        EXCEPTION_CONTINUE_SEARCH
+        let mut buffer = [0; 1024];
+        let len = GetModuleFileNameW(module, &mut buffer) as usize;
+        let name = String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
+        let name = Path::new(&name).file_name().and_then(|leaf| leaf.to_str()).unwrap_or("未知模块");
+        (name.to_owned(), address.saturating_sub(module.0 as usize))
     }
 
-    pub fn install() { unsafe { SetUnhandledExceptionFilter(Some(filter)); } }
+    unsafe extern "system" fn observe(context: *const EXCEPTION_POINTERS) -> i32 {
+        let Some(record) = context.as_ref().and_then(|info| info.ExceptionRecord.as_ref()) else { return 0 };
+        if RECORDING.swap(true, Ordering::AcqRel) { return 0; }
+        let (file, offset) = module_offset(record.ExceptionAddress as usize);
+        let compat = daozai::renderer::compat_active();
+        if !compat && daozai::renderer::is_gl_driver(&file) { daozai::renderer::request_fallback(&file); }
+        let summary = format!("异常代码：{:#010x}\n崩溃模块：{file}\n模块内偏移：{offset:#x}\n已运行：{} 秒\n渲染方式：{}",
+            record.ExceptionCode.0 as u32, uptime().as_secs(), if compat { "兼容渲染" } else { "OpenGL" });
+        let _ = write_report(&diagnostics_dir(), "大白的岛意外退出", &summary);
+        relaunch_after_failure(&format!("进程异常（{file}）"));
+        0 // EXCEPTION_CONTINUE_SEARCH hands control back to Windows.
+    }
 
-    /// 验收用：`DAOZAI_TEST_CRASH=native` 时，运行指定秒数后在大白的岛自身触发一次访问违规。
-    pub fn test_crash_hook() {
-        let Ok(value) = std::env::var("DAOZAI_TEST_CRASH") else { return };
-        let Some(seconds) = value.strip_prefix("native:").and_then(|s| s.parse::<u64>().ok()) else { return };
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(seconds));
-            unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 1); }
-        });
+    pub fn install() { unsafe { SetUnhandledExceptionFilter(Some(observe)); } }
+}
+
+fn panic_report(info: &std::panic::PanicHookInfo<'_>) {
+    let at = info.location();
+    let mut report_text = format!("代码位置：{}\n调用栈：\n{}", at.map(|v| v.to_string()).unwrap_or_else(|| "未知".into()), std::backtrace::Backtrace::force_capture());
+    if at.is_some_and(|place| place.file().contains("wgpu")) {
+        // Inspect known allocator messages without including application data in the report.
+        let text = info.payload().downcast_ref::<String>().map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied()).unwrap_or("");
+        if ["OutOfMemory", "out of memory", "Not enough memory"].iter().any(|needle| text.contains(needle))
+            && daozai::renderer::request_backend_fallback("图形内存耗尽") {
+            report_text.push_str("\n已安排在下次启动时切换图形后端。");
+        }
+    }
+    if std::thread::current().name() == Some("main") && relaunch_after_failure("主线程异常") {
+        let _ = write_report(&diagnostics_dir(), "大白的岛发生异常，已安排重启。", &report_text);
+    } else {
+        report("大白的岛发生异常，请重新启动。", &report_text);
     }
 }
 
 pub fn install() {
-    let _ = STARTED.set(std::time::Instant::now());
+    STARTED.get_or_init(Instant::now);
     #[cfg(windows)]
-    { native_crash::install(); native_crash::test_crash_hook(); }
-    std::panic::set_hook(Box::new(|info| {
-        // 不写入 panic 的数据载荷，避免把邮件、凭据或登录信息带进日志。
-        let location = info.location().map(|p| format!("{}:{}:{}", p.file(), p.line(), p.column()))
-            .unwrap_or_else(|| "未知".into());
-        let mut details = format!("代码位置：{location}\n调用栈：\n{}", std::backtrace::Backtrace::force_capture());
-        // DX12 内存耗尽：下次启动改用 Vulkan，避免重启后再涨一次。
-        if wgpu_out_of_memory(info) && daozai::renderer::request_backend_fallback("图形内存耗尽") {
-            details.push_str("\n判断：Direct3D 12 内存耗尽，下次启动改用 Vulkan。\n");
-        }
-        // 主线程出错会让整个大白的岛退出：记下原因后直接自动重启，不弹窗打断。后台线程出错不影响主界面，仍按原样提示。
-        if std::thread::current().name() == Some("main") && relaunch_after_failure("程序异常") {
-            let _ = write_report(&diagnostics_dir(), "大白的岛发生异常，已自动重新启动。", &details);
-            return;
-        }
-        report("大白的岛发生异常，请重新启动。", &details);
-    }));
+    native_failure::install();
+    std::panic::set_hook(Box::new(panic_report));
 }
 
 #[cfg(test)]

@@ -45,6 +45,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets/dabai.ico");
+    println!("cargo:rerun-if-changed=assets/windows.manifest");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DAOZAI_BUNDLED_HALO");
     println!("cargo:rustc-check-cfg=cfg(daozai_bundled_halo)");
@@ -72,6 +73,14 @@ fn main() {
             .args(["-i", "app.rc", "-O", "coff", "-o"])
             .arg(&out).status().expect("windres is required for the Windows application resources");
         assert!(status.success(), "windres could not compile app.rc");
+        // Some MinGW GCC endfile specs add default-manifest.o even when the program supplies
+        // RT_MANIFEST #1. Shadow only that optional object with a valid, empty ar archive.
+        // The explicit resource below also works with drivers that do not add a manifest.
+        let search = out_dir.join("manifest-search");
+        fs::create_dir_all(&search).expect("create private MinGW resource search directory");
+        fs::write(search.join("default-manifest.o"), b"!<arch>\n")
+            .expect("prepare the program-owned manifest override");
+        println!("cargo:rustc-link-arg=-B{}/", search.display().to_string().replace('\\', "/"));
         println!("cargo:rustc-link-arg={}", out.display());
         return;
     }
@@ -91,5 +100,6 @@ fn main() {
         println!("cargo:warning=rc.exe 编译 app.rc 失败");
         return;
     }
+    println!("cargo:rustc-link-arg=/MANIFEST:NO");
     println!("cargo:rustc-link-arg={}", out.display());
 }

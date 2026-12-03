@@ -36,6 +36,7 @@ fn gmail_proxy_routes_connection_test_background_mail_and_management() {
         use_windows_proxy: true,
     };
     let account = decode_accounts(&encode_accounts(&[account])).pop().unwrap();
+    let _in_memory = secrets::temporary_account(&account.credential_key());
     let _connection = TestConnection { credential: account.credential_key() };
     let password = "synthetic-imap-password";
     secrets::save(&account.credential_key(), password).unwrap();

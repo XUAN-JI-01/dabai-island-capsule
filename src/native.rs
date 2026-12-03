@@ -1,13 +1,4 @@
-//! Windows 的非激活窗口、形状区域与命中测试。
-//!
-//! 对齐原版实测（`BUILD-ORDER-v1.md` §1/§5）：
-//! - `WS_POPUP` + `WS_EX_TOPMOST|TOOLWINDOW|NOACTIVATE`，透明交换链窗口另有 `WS_EX_NOREDIRECTIONBITMAP`；
-//! - `SetWindowRgn` 用三种矩形：收起 179×34@(230,0)、展开 512×186@(64,0)、
-//!   极简收起 112×14@(264,0)，坐标是 640×190 逻辑点；
-//! - 命中区与 region 分开：收起 143×22@(253,5)、展开 416×132@(110,5)，
-//!   命中区外 `HTTRANSPARENT`，真实点击落给下层窗口；
-//! - 前台窗口切走（`EVENT_SYSTEM_FOREGROUND`，且不是本进程）时通知主线程收起；
-//! - 原版没有可用的 Esc 收起入口（§2.5），这里也不注册键盘钩子。
+//! Native desktop window, crop handoff and non-activating input routing.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +7,8 @@ use std::time::{Duration, Instant};
 use crate::poll_clock::PollClock;
 use crate::window_bounds::{preserve_overlap, WindowBounds};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR, WINDING};
+#[cfg(test)]
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON};
@@ -25,82 +17,44 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "native_capture.rs"]
 mod capture;
+mod outline;
+mod placement;
+mod crop_window;
+mod backplate;
+mod setup;
+mod timings;
+use timings::Phase;
+pub use timings::WindowUpdateTimings;
+mod appearance;
+mod pointer;
+mod messages;
+mod zorder;
+#[cfg(test)]use zorder::top_bar_above;
+use messages::{on_page_wheel,subclass,on_foreground,apply_style};
+#[cfg(test)]use messages::route_page_wheel;
+use pointer::{inside_hit,file_drag_region,DragCapture,PointerWake,collapsed_pill_edge,watch_drag};
+use appearance::{compositor_blur_allowed,enable_alpha_composition,glass_diagnostic};
+use outline::apply_outline_with_feather;
+#[cfg(test)]use outline::{glass_key,glass_region};
+#[cfg(test)]mod ownership_tests;
 
-const SUBCLASS_ID: usize = 0x4E55_5341; // "DAOZAI"
-#[allow(dead_code)]
-const WS_EX_NOREDIRECTIONBITMAP: isize = 0x0020_0000;
-
-#[derive(Default)]
-pub struct WindowUpdateTimings {
-    input: Duration,
-    crop: Duration,
-    gl_readback: Duration,
-    crop_overlay: Duration,
-    dwm_flush: Duration,
-    hit: Duration,
-    backdrop: Duration,
-    region: Duration,
-    style: Duration,
-}
-
-impl std::fmt::Display for WindowUpdateTimings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
-        write!(
-            f,
-            "输入 {:.1}、裁剪 {:.1}（GL 读回 {:.1}、过渡层 {:.1}、DwmFlush {:.1}）、命中区 {:.1}、模糊底板 {:.1}、轮廓 {:.1}、样式 {:.1}",
-            ms(self.input), ms(self.crop), ms(self.gl_readback), ms(self.crop_overlay),
-            ms(self.dwm_flush), ms(self.hit), ms(self.backdrop), ms(self.region), ms(self.style),
-        )
-    }
-}
+// Stable identifier for replacing/removing this window's own subclass.
+const SUBCLASS_ID: usize = 0x4E55_5341;
+type LogicalBox = (f32,f32,f32,f32);
+type ScreenEdges = (i32,i32,i32,i32);
 
 /// 命中区（物理像素，窗口坐标，left/top/right/bottom）。
-static HIT: OnceLock<Mutex<Vec<(i32, i32, i32, i32)>>> = OnceLock::new();
+static HIT: OnceLock<Mutex<Vec<ScreenEdges>>> = OnceLock::new();
 /// 前台窗口切到别的进程时置位，由主线程消费。
 static FG_CHANGED: AtomicBool = AtomicBool::new(false);
 static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 // 前台事件在安装钩子的 UI 线程上派发。
 thread_local! {
-    static FG_CONTEXT: std::cell::RefCell<Option<eframe::egui::Context>> = const { std::cell::RefCell::new(None) };
+    static FG_CONTEXT: std::cell::RefCell<Option<(HWND,eframe::egui::Context)>> = const { std::cell::RefCell::new(None) };
     static STRIP_ORDER_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGE_WHEEL_TARGET: std::cell::Cell<Option<(HWND,RECT)>> = const { std::cell::Cell::new(None) };
     static RESIZING_CROP: std::cell::Cell<Option<(HWND,bool)>> = const { std::cell::Cell::new(None) };
 }
-
-// 仅在切页把鼠标留在岛外时接续垂直滚轮。点击、横滚和移出都会立即交还下层窗口。
-unsafe extern "system" fn on_page_wheel(code:i32,wp:WPARAM,lp:LPARAM)->LRESULT {
-    if code==HC_ACTION as i32 {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL,VK_MENU,VK_SHIFT};
-        let msg=wp.0 as u32;
-        let modified=msg==WM_MOUSEWHEEL && [VK_CONTROL,VK_MENU,VK_SHIFT].iter().any(|key|GetAsyncKeyState(key.0 as i32)<0);
-        if route_page_wheel(msg,&*(lp.0 as *const MSLLHOOKSTRUCT),modified) {return LRESULT(1);}
-    }
-    CallNextHookEx(None,code,wp,lp)
-}
-
-unsafe fn route_page_wheel(msg:u32,event:&MSLLHOOKSTRUCT,modified:bool)->bool {
-    let Some((hwnd,area))=PAGE_WHEEL_TARGET.get() else {return false};
-    let p=event.pt;
-    let inside=p.x>=area.left && p.x<area.right && p.y>=area.top && p.y<area.bottom;
-    if inside && msg==WM_MOUSEMOVE {return false;}
-    if inside && msg==WM_MOUSEWHEEL {
-        // 新页边缘与续滚范围略有重叠，落在可操作区域内的滚轮仍走原生分发。
-        let mut window=RECT::default();
-        if GetWindowRect(hwnd,&mut window).is_ok() && inside_hit(p.x-window.left,p.y-window.top) {return false;}
-        if !modified {
-            let pos=LPARAM(((p.x as u16 as u32) | ((p.y as u16 as u32)<<16)) as isize);
-            if PostMessageW(hwnd,WM_MOUSEWHEEL,WPARAM((event.mouseData & 0xffff0000) as usize),pos).is_ok() {return true;}
-        }
-    }
-    PAGE_WHEEL_TARGET.set(None);
-    FG_CONTEXT.with_borrow(|ctx|{if let Some(ctx)=ctx {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}});
-    false
-}
-
-// `WS_EX_NOREDIRECTIONBITMAP` 只能在 CreateWindowEx 时设置（运行时 SetWindowLongPtrW
-// 会回 ERROR_INVALID_PARAMETER），本项目用 GL 合成窗口，加上这一位后画面上什么都
-// 看不到，因此不使用；具体见 `apply_style` 注释与交付说明。
 
 fn hit() -> &'static Mutex<Vec<(i32, i32, i32, i32)>> {
     HIT.get_or_init(|| Mutex::new(Vec::new()))
@@ -108,356 +62,8 @@ fn hit() -> &'static Mutex<Vec<(i32, i32, i32, i32)>> {
 
 static CIRCLE_HITS:OnceLock<Mutex<Vec<(i32,i32,i32,i32)>>>=OnceLock::new();
 fn circle_hits()->&'static Mutex<Vec<(i32,i32,i32,i32)>>{CIRCLE_HITS.get_or_init(||Mutex::new(Vec::new()))}
-fn inside_hit(x: i32, y: i32) -> bool {
-    hit().lock().unwrap_or_else(|e|e.into_inner()).iter().any(|&(l,t,r,b)|x>=l&&x<r&&y>=t&&y<b)
-        || circle_hits().lock().unwrap_or_else(|e|e.into_inner()).iter().any(|&(l,t,r,b)|{
-            if x<l || x>=r || y<t || y>=b {return false;}
-            let dx=2*(x-l)+1-(r-l);let dy=2*(y-t)+1-(b-t);let d=(r-l).min(b-t);
-            dx*dx+dy*dy<=d*d
-        })
-}
-
-fn file_drag_region(region:(i32,i32,i32,i32),zone:Option<(i32,i32,i32,i32)>,capture:bool)->(i32,i32,i32,i32){
-    match zone.filter(|_|capture) {
-        Some(zone)=>(region.0.min(zone.0),region.1.min(zone.1),region.2.max(zone.2),region.3.max(zone.3)),
-        None=>region,
-    }
-}
-
-#[derive(Default)]
-struct DragCapture {
-    origin: Option<(i32,i32)>,
-    moved: bool,
-}
-
-impl DragCapture {
-    fn update(&mut self,down:bool,cursor:Option<(i32,i32)>,zone:Option<(i32,i32,i32,i32)>,threshold:(i32,i32))->bool {
-        let Some(cursor)=cursor.filter(|_|down && zone.is_some()) else {
-            *self=Self::default();
-            return false;
-        };
-        let inside=|(x,y):(i32,i32)|zone.is_some_and(|(l,t,r,b)|x>=l && x<r && y>=t && y<b);
-        let origin=*self.origin.get_or_insert(cursor);
-        self.moved|=(cursor.0-origin.0).abs()>threshold.0 || (cursor.1-origin.1).abs()>threshold.1;
-        // 只接收从感应区外拖进来的文件：在岛下方的标签栏里按下（含连续点击、拖标签、选文字）
-        // 不能扩大窗口区域，否则 HTTRANSPARENT 拦不住跨进程点击，下层窗口会点不动。
-        self.moved && !inside(origin) && inside(cursor)
-    }
-}
-
-#[derive(Clone,Copy,Default)]
-struct PointerWake {
-    canvas: Option<RECT>,
-    pill_edge: Option<RECT>,
-    outside_hover_cursor: Option<(i32,i32)>,
-    face: Option<(crate::app::GazeWatch, (i32,i32), f32)>,
-}
-
-impl PointerWake {
-    fn samples_gestures(self, cursor: POINT) -> bool {
-        self.face.is_some_and(|(gaze, last, scale)| {
-            let delta = eframe::egui::vec2(cursor.x as f32 - last.0 as f32, cursor.y as f32 - last.1 as f32);
-            gaze.senses_near(delta / scale)
-        })
-    }
-
-    fn face_moved(self, cursor: POINT) -> bool {
-        self.face.is_some_and(|(gaze, previous, ppp)| {
-            let delta = eframe::egui::vec2(cursor.x as f32 - previous.0 as f32, cursor.y as f32 - previous.1 as f32);
-            gaze.moved_by(delta / ppp)
-        })
-    }
-
-    fn pill_edge_contains(self, cursor:POINT)->bool {
-        let Some((canvas,edge))=self.canvas.zip(self.pill_edge) else {return false;};
-        let (x,y)=(cursor.x-canvas.left,cursor.y-canvas.top);
-        x>=edge.left && x<edge.right && y>=edge.top && y<edge.bottom
-    }
-}
-
-fn collapsed_pill_edge(hit:eframe::egui::Rect,ppp:f32,dock:crate::model::Dock)->Option<RECT> {
-    if !hit.is_positive() || dock.is_side() {return None;}
-    let gap=crate::app::PILL_GAP.min(hit.height());
-    let (top,bottom)=if dock==crate::model::Dock::Bottom {(hit.bottom()-gap,hit.bottom())}
-        else {(hit.top(),hit.top()+gap)};
-    let px=|v:f32|(v*ppp).round() as i32;
-    Some(RECT{left:px(hit.left()),top:px(top),right:px(hit.right()),bottom:px(bottom)})
-}
-
-/// 复用拖放的光标采样。仅在大白附近已经移动时短暂提高采样率。
-fn watch_drag(hwnd:HWND,ctx:eframe::egui::Context,wake:Arc<Mutex<PointerWake>>){
-    let raw=hwnd.0 as isize;
-    let mut was_down=false;
-    let mut last_hover=None;
-    let mut was_over_pill_edge=false;
-    let mut last_sample=None;
-    let mut quick_until=Instant::now();
-    let _=std::thread::Builder::new().name("daozai-drag-watch".into()).spawn(move||loop{
-        std::thread::sleep(Duration::from_millis(if Instant::now()<quick_until {24} else {80}));
-        unsafe {
-            let hwnd=HWND(raw as *mut _);
-            if !IsWindow(hwnd).as_bool(){return;}
-            let down=GetAsyncKeyState(VK_LBUTTON.0 as i32)<0 || GetAsyncKeyState(VK_RBUTTON.0 as i32)<0;
-            // 松开后补一帧，让拖放状态及时复位；否则静止时一秒才画一帧，连续点击会沿用上次的按下位置。
-            if was_down && !down {ctx.request_repaint();}
-            was_down=down;
-            let passive=GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0;
-            let wake=*wake.lock().unwrap_or_else(|e|e.into_inner());
-            let mut cursor=POINT::default();
-            let needs_cursor=down || passive || wake.pill_edge.is_some() || wake.outside_hover_cursor.is_some() || wake.face.is_some();
-            if needs_cursor && GetCursorPos(&mut cursor).is_err(){continue;}
-            let current=(cursor.x,cursor.y);
-            let moved=needs_cursor && last_sample.is_some_and(|last|last!=current);
-            last_sample=needs_cursor.then_some(current);
-            if !down && moved && wake.samples_gestures(cursor) {
-                quick_until=Instant::now()+Duration::from_millis(320);
-            }
-            if wake.outside_hover_cursor.is_some_and(|last| last != (cursor.x,cursor.y)) || wake.face_moved(cursor) {
-                ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
-            }
-            let over_pill_edge=!down && wake.pill_edge_contains(cursor);
-            if over_pill_edge && !was_over_pill_edge {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}
-            was_over_pill_edge=over_pill_edge;
-            if !down && !passive {last_hover=None;continue;}
-            let mut rect=RECT::default();
-            if GetWindowRect(hwnd,&mut rect).is_err(){continue;}
-            if down {
-                // 感应区允许从可见框外拖入，缩紧外框后仍按原画布唤醒。
-                if let Some(bounds)=wake.canvas {rect=bounds;}
-            } else {
-                // 细条点穿后收不到鼠标移入事件，在它的可见区域内移动才唤醒绘制。
-                let pos=(cursor.x-rect.left,cursor.y-rect.top);
-                if last_hover.replace(pos)==Some(pos){continue;}
-                let mut bounds=RECT::default();
-                windows::Win32::Graphics::Gdi::GetWindowRgnBox(hwnd,&mut bounds);
-                if pos.0<bounds.left || pos.0>=bounds.right || pos.1<bounds.top || pos.1>=bounds.bottom {continue;}
-            }
-            if cursor.x>=rect.left && cursor.x<rect.right && cursor.y>=rect.top && cursor.y<rect.bottom {ctx.request_repaint();}
-        }
-    });
-}
-
-// 图形上下文和原生样式就绪后重新启用逐像素合成；不能只依赖创建 HWND 时的请求。
-fn enable_alpha_composition(hwnd:HWND)->windows::core::Result<()> {
-    #[cfg(feature = "sdk-material")]
-    if eframe::egui_wgpu::winit::direct_composition_active(hwnd.0 as isize) {return Ok(());}
-    use windows::Win32::Graphics::Dwm::{DwmEnableBlurBehindWindow,DWM_BLURBEHIND,DWM_BB_ENABLE,DWM_BB_BLURREGION};
-    unsafe {
-        let region=CreateRectRgn(0,0,-1,-1);
-        if region.0.is_null(){return Err(windows::core::Error::from_win32());}
-        let blur=DWM_BLURBEHIND{dwFlags:DWM_BB_ENABLE|DWM_BB_BLURREGION,fEnable:true.into(),hRgnBlur:region,..Default::default()};
-        let result=DwmEnableBlurBehindWindow(hwnd,&blur);
-        let _=DeleteObject(region);
-        result
-    }
-}
-
-// ---------- 毛玻璃：窗口区域 ----------
-//
-// 兼容后端（无逐像素透明）按轮廓裁剪窗口区域；毛玻璃的实时模糊见 `composition.rs`。
-
-/// Windows「透明效果」开关；读不到时返回 None。
-fn system_transparency() -> Option<bool> {
-    use windows::{core::w, Win32::System::Registry::*};
-    let mut value = 1u32; let mut size = 4u32;
-    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size)) }.is_ok();
-    ok.then_some(value != 0)
-}
-
-/// 是否使用合成引擎的实时模糊。系统「透明效果」关闭时宿主背景画刷只会画出一块纯色，
-/// 却仍要合成器为这扇窗口持续工作；部分核显旧驱动在这种状态下会整机闪屏卡死，因此直接不用，
-/// 由岛体自己画半透明底色。注册表每 2 秒最多读一次；状态变化时写一条诊断。
-fn compositor_blur_allowed() -> bool {
-    use std::cell::Cell;
-    thread_local! { static CACHE: Cell<(Option<std::time::Instant>, Option<bool>)> = const { Cell::new((None, None)) }; }
-    CACHE.with(|cache| {
-        let (at, last) = cache.get();
-        if let (Some(at), Some(last)) = (at, last) { if at.elapsed() < Duration::from_secs(2) { return last; } }
-        let allowed = system_transparency() != Some(false);
-        if last.is_some_and(|last| last != allowed) || last.is_none() && !allowed {
-            glass_diagnostic(if allowed { "系统透明效果已开启，恢复合成引擎模糊" } else { "系统透明效果关闭，不使用合成引擎模糊" });
-        }
-        cache.set((Some(std::time::Instant::now()), Some(allowed)));
-        allowed
-    })
-}
-
-/// 毛玻璃诊断：写到数据目录的 glass-diagnostics.txt（只记录状态变化，不会持续增长）。
-fn glass_diagnostic(message: &str) {
-    use std::io::Write;
-    let path = crate::model::config_dir().join("glass-diagnostics.txt");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) { let _ = std::fs::write(&path, b""); }
-    let transparency = {
-        match system_transparency() { Some(true) => "开", Some(false) => "关", None => "未知" }
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{} · {} · 系统透明效果：{}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), message, transparency);
-    }
-}
-
-/// 把逻辑坐标的轮廓换算成物理像素，作为去重的键和区域的输入。
-fn glass_key(shapes: &[crate::app::GlassShape], ppp: f32) -> Vec<i32> {
-    use crate::app::GlassShape;
-    let px = |v: f32| (v * ppp).round() as i32;
-    let mut key = Vec::new();
-    for shape in shapes {
-        match shape {
-            GlassShape::Outline(_) | GlassShape::Notch { .. } | GlassShape::Docked { .. } => {
-                let points = shape.outline();
-                key.push(-1);
-                key.push(points.len() as i32);
-                for p in &points { key.push(px(p.x)); key.push(px(p.y)); }
-            }
-            GlassShape::Round(r, radius) => {
-                key.extend([-2, px(r.left()), px(r.top()), px(r.right()), px(r.bottom()), px(*radius * 2.0)]);
-            }
-        }
-    }
-    key
-}
-
-/// 按 `glass_key` 的结果合成窗口区域（多块轮廓取并集）。
-unsafe fn glass_region(key: &[i32]) -> Option<HRGN> {
-    let mut out: Option<HRGN> = None;
-    let mut i = 0;
-    while i < key.len() {
-        let part = match key[i] {
-            -1 => {
-                let n = key[i + 1] as usize;
-                let points: Vec<POINT> = (0..n).map(|j| POINT { x: key[i + 2 + j * 2], y: key[i + 3 + j * 2] }).collect();
-                i += 2 + n * 2;
-                if points.len() < 3 { continue; }
-                CreatePolygonRgn(&points, WINDING)
-            }
-            _ => {
-                let (l, t, r, b, d) = (key[i + 1], key[i + 2], key[i + 3], key[i + 4], key[i + 5]);
-                i += 6;
-                CreateRoundRectRgn(l, t, r + 1, b + 1, d, d)
-            }
-        };
-        if part.0.is_null() { continue; }
-        match out {
-            None => out = Some(part),
-            Some(all) => {
-                let _ = CombineRgn(all, all, part, RGN_OR);
-                let _ = DeleteObject(part);
-            }
-        }
-    }
-    out
-}
-
-/// 窗口接管设置成功的区域，设置失败时由调用方释放。
 pub(crate) fn apply_outline(hwnd:HWND,key:&[i32],redraw:bool)->bool {
     apply_outline_with_feather(hwnd,key,redraw,false,[0,0])
-}
-
-fn apply_outline_with_feather(hwnd:HWND,key:&[i32],redraw:bool,feather:bool,[x,y]:[i32;2])->bool {
-    use windows::Win32::Graphics::Gdi::{OffsetRgn, RGN_COPY};
-    unsafe {
-        let Some(rgn)=glass_region(key) else{return false;};
-        if feather {
-            // 常驻窗口仍按形状让出透明留白，边界保留 2 个物理像素给羽化和坐标取整。
-            let edge=CreateRectRgn(0,0,0,0);
-            if !edge.0.is_null() {
-                for (dx,dy) in [(1,0),(-1,0),(0,1),(0,-1)] {
-                    for _ in 0..2 {
-                        let _=CombineRgn(edge,rgn,HRGN::default(),RGN_COPY);
-                        let _=OffsetRgn(edge,dx,dy);
-                        let _=CombineRgn(rgn,rgn,edge,RGN_OR);
-                    }
-                }
-                let _=DeleteObject(edge);
-            }
-        }
-        if x!=0 || y!=0 {let _=OffsetRgn(rgn,-x,-y);}
-        if SetWindowRgn(hwnd,rgn,redraw)!=0 {return true;}
-        let _=DeleteObject(rgn);
-        false
-    }
-}
-
-/// 命中区外 `HTTRANSPARENT`（鼠标投给下层窗口），命中区内 `HTCLIENT`。
-unsafe extern "system" fn subclass(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    if msg==WM_NCCALCSIZE && wp.0!=0 && lp.0!=0
-        && RESIZING_CROP.get().is_some_and(|(window,_)|window==hwnd)
-    {
-        let params=lp.0 as *mut NCCALCSIZE_PARAMS;
-        let previous=(*params).rgrc[2];
-        let result=DefSubclassProc(hwnd,msg,wp,lp);
-        if let Some(common)=preserve_overlap(previous,(*params).rgrc[0]) {
-            // 有效源和目标都是同一块屏幕区域。默认保留客户区左上角会把旧画面搬走。
-            (*params).rgrc[1]=common;
-            (*params).rgrc[2]=common;
-            RESIZING_CROP.set(Some((hwnd,true)));
-            return LRESULT(WVR_VALIDRECTS as isize);
-        }
-        return result;
-    }
-    if msg==WM_DISPLAYCHANGE || (msg==WM_SETTINGCHANGE && wp.0==SPI_SETWORKAREA.0 as usize) {
-        DISPLAY_CHANGED.store(true,Ordering::Relaxed);
-    }
-    if matches!(msg,WM_DWMCOMPOSITIONCHANGED|WM_DISPLAYCHANGE|WM_DWMCOLORIZATIONCOLORCHANGED)
-        || (msg==WM_SHOWWINDOW && wp.0!=0) {
-        // 隐藏创建到首次显示、隐藏后恢复时也要恢复透明；等框架处理完窗口状态再应用。
-        let result=DefSubclassProc(hwnd,msg,wp,lp);
-        let _=enable_alpha_composition(hwnd);
-        return result;
-    }
-    // 保留框架的焦点通知；lParam=-1 禁止系统在激活时重画透明窗口的顶边。
-    if msg==WM_NCACTIVATE {return DefSubclassProc(hwnd,msg,wp,LPARAM(-1));}
-    if msg==WM_NCPAINT {return LRESULT(0);}
-    if msg == WM_MOUSEACTIVATE
-        && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize != 0
-    {
-        return LRESULT(MA_NOACTIVATE as isize);
-    }
-    if msg == WM_NCHITTEST {
-        let x = (lp.0 & 0xffff) as u16 as i16 as i32;
-        let y = ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32;
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok() {
-            let px = x - rect.left;
-            let py = y - rect.top;
-            return if inside_hit(px, py) {
-                LRESULT(HTCLIENT as isize)
-            } else {
-                LRESULT(HTTRANSPARENT as isize)
-            };
-        }
-    }
-    DefSubclassProc(hwnd, msg, wp, lp)
-}
-
-unsafe extern "system" fn on_foreground(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    _object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
-        return;
-    }
-    let mut pid = 0u32;
-    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    // 自己（含托盘窗口）拿到前台不算「切走」
-    if pid != 0 && pid != GetCurrentProcessId() {
-        PAGE_WHEEL_TARGET.set(None);
-        FG_CHANGED.store(true, Ordering::Relaxed);
-        FG_CONTEXT.with_borrow(|context| {
-            if let Some(ctx)=context {ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}
-        });
-    }
 }
 
 /// Some tool windows change their z-order without ever taking the foreground.
@@ -476,9 +82,7 @@ unsafe extern "system" fn on_strip_order(
     if !(object == OBJID_WINDOW.0 || desktop && object == OBJID_CLIENT.0)
         || !desktop && GetAncestor(hwnd, GA_ROOT) != hwnd { return; }
     if !STRIP_ORDER_CHANGED.replace(true) {
-        FG_CONTEXT.with_borrow(|ctx| {
-            if let Some(ctx) = ctx { ctx.request_repaint_of(eframe::egui::ViewportId::ROOT); }
-        });
+        messages::redraw_root();
     }
 }
 
@@ -513,153 +117,69 @@ impl Drop for StripOrderWatch {
     fn drop(&mut self) { self.stop(); }
 }
 
-/// winit 会在显示/改属性时重写窗口样式，所以每帧按需兜一次底。
-unsafe fn apply_style(hwnd: HWND, editing: bool, raise: bool) {
-    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    let want = (style | WS_POPUP.0 as isize)
-        & !((WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
-            as isize);
-    let mut frame_changed = false;
-    if want != style {
-        SetWindowLongPtrW(hwnd, GWL_STYLE, want);
-        frame_changed = true;
-    }
-    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    // 透明交换链的 WS_EX_NOREDIRECTIONBITMAP 在创建窗口时设置，这里保留已有的位。
-    // 去掉会露在任务栏的 APPWINDOW；拖放由 OLE RegisterDragDrop 处理，也去掉 ACCEPTFILES。
-    // 置顶由 SetWindowPos 管理，避免样式标记与实际窗口层级脱节。
-    let mut want_ex = (ex | WS_EX_TOOLWINDOW.0 as isize)
-        & !(WS_EX_APPWINDOW.0 as isize)
-        & !(WS_EX_ACCEPTFILES.0 as isize);
-    if editing {
-        want_ex &= !(WS_EX_NOACTIVATE.0 as isize);
-    } else {
-        want_ex |= WS_EX_NOACTIVATE.0 as isize;
-    }
-    if want_ex != ex {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want_ex);
-    }
-    let topmost = ex & WS_EX_TOPMOST.0 as isize != 0;
-    if frame_changed || !topmost || raise {
-        // 只有真的 SetWindowPos(HWND_TOPMOST) 才会让 TOPMOST 位生效
-        // 每次展开重新抬高实际层级；标记存在时仍可能被别的窗口盖住。
-        let mut flags=SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-        // 输入状态只切换激活权限，避免重画无边框窗口的非客户区。
-        if frame_changed {flags|=SWP_FRAMECHANGED;}
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            flags,
-        );
-    }
-}
-
-/// 这些渲染路径交给系统的画面可能没有可用的透明通道，透明画布会显示成黑框（#72：AMD RX 6750 GRE 等）。
-/// 但同为 AMD，也有不少机器逐像素透明完全正常（#152 RX 5600、#114 AMD 核显）。所以这里只决定
-/// 「不直接信任系统合成」：画面改由分层窗口逐像素显示（见 `present_frame`），两类机器都不会有黑框，
-/// 边缘也保持抗锯齿；不再像 v0.6.63–0.6.64 那样直接用二值的窗口区域硬裁剪（圆角、肩部全是台阶）。
-fn surface_needs_outline_clip(backend:Option<eframe::wgpu::Backend>,vendor:&str,renderer:&str)->bool {
+fn surface_needs_outline_clip(backend:Option<eframe::wgpu::Backend>,vendor:&str,renderer:&str)->bool{
     use eframe::wgpu::Backend;
-    if matches!(backend,Some(Backend::Dx12|Backend::Vulkan)){return true;}
-    if renderer.to_ascii_lowercase().contains("radeon"){return true;}
-    [vendor,renderer].into_iter().any(|name|{
-        let name=name.to_ascii_lowercase();
-        name.contains("advanced micro devices") || name.split(|c:char|!c.is_ascii_alphanumeric()).any(|word|matches!(word,"amd"|"ati"))
+    let contains=|s:&str,term:&[u8]|s.as_bytes().windows(term.len()).any(|w|w.eq_ignore_ascii_case(term));
+    matches!(backend,Some(Backend::Dx12|Backend::Vulkan)) || contains(renderer,b"radeon") || [vendor,renderer].iter().any(|s| {
+        contains(s,b"advanced micro devices") || s.split(|c:char|!c.is_ascii_alphanumeric()).any(|v|v.eq_ignore_ascii_case("amd")||v.eq_ignore_ascii_case("ati"))
     })
 }
 
-/// 只识别同屏顶部的宽条窗口，普通弹窗、全屏窗口和其他屏幕不触发抬高。
-unsafe fn top_bar_above(hwnd:HWND,bounds:crate::display_layout::Bounds,target:Option<RECT>)->bool {
-    use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION};
-    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-
-    let mut island=RECT::default();
-    if !IsWindowVisible(hwnd).as_bool() || GetWindowRect(hwnd,&mut island).is_err(){return false;}
-    if let Some(target)=target {
-        if GetWindowRgnBox(hwnd,&mut RECT::default())==NULLREGION {return false;}
-        island.left=island.left.max(target.left);
-        island.top=island.top.max(target.top);
-        island.right=island.right.min(target.right);
-        island.bottom=island.bottom.min(target.bottom);
-        if island.left>=island.right || island.top>=island.bottom {return false;}
-    }
-    let mut current=hwnd;
-    let click_through=(WS_EX_LAYERED|WS_EX_TRANSPARENT).0 as isize;
-    while let Ok(previous)=GetWindow(current,GW_HWNDPREV) {
-        current=previous;
-        let style=GetWindowLongPtrW(current,GWL_EXSTYLE);
-        if style&WS_EX_TOPMOST.0 as isize==0 || style&click_through==click_through
-            || !IsWindowVisible(current).as_bool() || !IsWindowEnabled(current).as_bool() {continue;}
-        let mut bar=RECT::default();
-        if GetWindowRect(current,&mut bar).is_ok()
-            && bar.top<=bounds.top && bar.bottom>bounds.top
-            && bar.bottom-bar.top<=(bounds.bottom-bounds.top)/8
-            && bar.right-bar.left>=(bounds.right-bounds.left)/2
-            && bar.left<island.right && bar.right>island.left
-            && bar.top<island.bottom && bar.bottom>island.top {
-            return true;
-        }
-    }
-    false
-}
-
-/// 兼容后端的分层窗口状态。Direct3D 首帧交付前先保持主窗口的区域为空。
+/// The presentation backend owns the overlay only after it can deliver a valid frame.
 #[derive(Default)]
 enum Layering {
-    Starting(Option<Instant>),
-    /// 不需要（透明合成正常）或还没收到第一帧。
     #[default]
     Pending,
-    Active(crate::layered::Layered),
-    /// 读不到 alpha 或系统拒绝：一直用轮廓裁剪。
     Unavailable,
+    Starting(Option<Instant>),
+    Active(crate::layered::Layered),
 }
-
-/// 本机验证分层显示的开关：None 不启用；Some(false) 按需要分层的显卡处理；Some(true) 另外假装读回的画面没有透明通道。
-fn layering_disabled()->bool {
-    std::env::var("DAOZAI_LAYERED").is_ok_and(|value|value.trim()=="0")
-}
-
-fn outline_test()->Option<bool> {
-    static VALUE:std::sync::OnceLock<Option<bool>>=std::sync::OnceLock::new();
-    *VALUE.get_or_init(||match std::env::var("DAOZAI_OUTLINE_TEST").ok()?.trim().to_ascii_lowercase().as_str() {
-        "alpha"=>Some(false),
-        "opaque"=>Some(true),
-        _=>None,
+fn outline_test()->Option<bool>{
+    static OVERRIDE:OnceLock<Option<bool>>=OnceLock::new();
+    *OVERRIDE.get_or_init(||{
+        let text=std::env::var("DAOZAI_OUTLINE_TEST").ok()?;
+        let mode=text.trim();
+        if mode.eq_ignore_ascii_case("alpha"){Some(false)}
+        else if mode.eq_ignore_ascii_case("opaque"){Some(true)}
+        else{None}
     })
+}
+
+#[derive(Default)]
+struct Front {
+    ready: bool,
+    used: Option<Instant>,
+    pixels: Vec<u8>,
 }
 
 #[derive(Default)]
 struct Crop {
+    // Coordinates are relative to the uncropped canvas.
     full: Option<RECT>,
-    wide_placement: Option<(f32, f32)>,
     applied: Option<RECT>,
-    plan: WindowBounds,
-    requested: Option<(eframe::egui::Rect,bool)>,
-    supported: bool,
     managed_surface: bool,
+    wide_placement: Option<(f32,f32)>,
     canvas_changed: bool,
+    requested: Option<(eframe::egui::Rect,bool)>,
+    plan: WindowBounds,
+    supported: bool,
+    drag_wake: Arc<Mutex<PointerWake>>,
+    // Only the OpenGL crop handoff allocates a front image.
+    front: Front,
     gl: Option<Arc<eframe::glow::Context>>,
-    front_ready: bool,
-    front_pixels: Vec<u8>,
-    last_front_read: Option<Instant>,
     bridge: Option<crate::layered::Layered>,
     bridge_visible: bool,
-    drag_wake: Arc<Mutex<PointerWake>>,
+    region_work: Vec<i32>,
 }
 
 impl Crop {
     fn discard_idle_pixels(&mut self, now: Instant) {
         // Keep both buffers through a burst of resizes, including the frame still on screen.
-        if self.bridge_visible || !self.last_front_read.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(3)) {
+        if self.bridge_visible || !self.front.used.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(3)) {
             return;
         }
-        self.last_front_read = None;
-        self.front_pixels = Vec::new();
+        self.front.used = None;
+        self.front.pixels = Vec::new();
         if let Some(layer) = &mut self.bridge {
             layer.discard_detached_pixels();
         }
@@ -668,22 +188,19 @@ impl Crop {
 
 pub struct Window {
     hwnd: HWND,
-    capture_exclusion: capture::Exclusion,
-    crop: Crop,
-    layering: Layering,
-    region: (i32, i32, i32, i32),
+    hooks: setup::Hooks,
     expanded: bool,
-    hook: HWINEVENTHOOK,
-    page_wheel_hook: Option<HHOOK>,
     browser_state: (Option<bool>,PollClock),
     drag_capture: DragCapture,
-    /// 当前生效的贴合轮廓（物理像素键）、毛玻璃的合成模糊层与其状态。
-    glass: Option<Vec<i32>>,
-    backdrop: Option<crate::composition::Backdrop>,
-    blur: bool,
-    blur_unavailable: bool,
+    // Track the actual capture and composition resources of this owner separately
+    // from the logical canvas; a failed crop must never invalidate user privacy.
+    capture_exclusion: capture::Exclusion,
+    crop: Crop,
+    frost: backplate::Frost,
+    layering: Layering,
     opaque_surface: bool,
-    /// 读回画面没有透明通道时，用来补算边缘 alpha 的岛体轮廓（物理像素）。
+    region: ScreenEdges,
+    glass: Option<Vec<i32>>,
     outline: ShapeAlpha,
 }
 
@@ -693,27 +210,29 @@ struct ShapeAlpha {
     /// 读回的画面确实没有透明通道，正在用轮廓补 alpha。
     active: bool,
     key: Vec<i32>,
-    polygons: Vec<Vec<(f32, f32)>>,
-    mask: Option<([usize; 2], Vec<i32>, Vec<u8>)>,
-    frame: Vec<u8>,
+    probe: Vec<i32>,
+    polygons: Vec<Vec<(f32,f32)>>,
+    mask: Option<([usize;2],Vec<u8>)>,
 }
 
 impl ShapeAlpha {
     fn set_shapes(&mut self, shapes: &[crate::app::GlassShape], ppp: f32) {
-        let key = glass_key(shapes, ppp);
-        if key == self.key { return; }
-        self.polygons = shapes.iter().map(|shape| shape.outline().iter().map(|p| (p.x * ppp, p.y * ppp)).collect()).collect();
-        self.key = key;
+        outline::encode(shapes,ppp,&mut self.probe);
+        if self.probe==self.key{return;}
+        std::mem::swap(&mut self.probe,&mut self.key);
+        self.polygons.resize_with(shapes.len(),Vec::new);
+        for (vertices,shape) in self.polygons.iter_mut().zip(shapes){
+            vertices.clear();
+            vertices.extend(outline::points(shape).iter().map(|p|(p.x*ppp,p.y*ppp)));
+        }
+        self.mask=None;
     }
 
-    /// 把读回的画面套上轮廓 alpha，返回交给分层窗口的画面。
-    fn apply(&mut self, size: [usize; 2], rgba: &[u8]) -> &[u8] {
-        if !self.mask.as_ref().is_some_and(|(s, k, _)| *s == size && *k == self.key) {
-            self.mask = Some((size, self.key.clone(), crate::layered::coverage_mask(size, &self.polygons)));
+    fn coverage(&mut self, size: [usize; 2]) -> &[u8] {
+        if self.mask.as_ref().is_none_or(|(previous, _)| *previous != size) {
+            self.mask = Some((size, crate::layered::coverage_mask(size, &self.polygons)));
         }
-        let (_, _, mask) = self.mask.as_ref().unwrap();
-        crate::layered::apply_mask(rgba, mask, &mut self.frame);
-        &self.frame
+        &self.mask.as_ref().expect("coverage matches the surface").1
     }
 }
 
@@ -727,242 +246,8 @@ impl Window {
         self.capture_exclusion.set(desired, targets);
     }
 
-    #[cfg(feature = "sdk-material")]
-    pub fn ensure_material_capture_exclusion(&mut self) -> Result<bool, String> {
-        let targets = self.capture_targets();
-        self.capture_exclusion.ensure(targets)
-    }
-
-    #[cfg(feature = "sdk-material")]
-    pub fn restore_capture_exclusion(&mut self, desired: bool) {
-        let targets = self.capture_targets();
-        self.capture_exclusion.restore(desired, targets);
-    }
-
     pub fn take_capture_exclusion_error(&mut self) -> Option<String> {
         self.capture_exclusion.take_error()
-    }
-
-    fn capture_targets(&self) -> capture::Targets {
-        use capture::Target;
-        [
-            Some(Target { hwnd: self.hwnd, name: "大白的岛主窗口" }),
-            match &self.layering {
-                Layering::Active(layered) => Some(Target { hwnd: layered.display(), name: "大白的岛分层显示窗口" }),
-                _ => None,
-            },
-            self.crop.bridge.as_ref().map(|layer| Target { hwnd: layer.display(), name: "大白的岛裁剪过渡窗口" }),
-            self.backdrop.as_ref().map(|backdrop| Target { hwnd: backdrop.hwnd(), name: "大白的岛毛玻璃底板" }),
-        ]
-    }
-
-    fn apply_capture_to_new_window(&mut self, hwnd: HWND, name: &'static str) {
-        let existing = self.capture_targets();
-        self.capture_exclusion.add(capture::Target { hwnd, name }, existing);
-    }
-
-    pub fn page_scroll_cancelled(&self)->bool {
-        self.page_wheel_hook.is_some() && PAGE_WHEEL_TARGET.get().is_none()
-    }
-
-    pub fn set_page_scroll_area(&mut self,area:Option<eframe::egui::Rect>,ppp:f32) {
-        unsafe {
-            if let Some((r,window))=area.zip(self.canvas_rect()) {
-                let x=|v:f32|window.left+(v*ppp).round() as i32;
-                let y=|v:f32|window.top+(v*ppp).round() as i32;
-                if self.page_wheel_hook.is_none() {
-                    use windows::Win32::{Foundation::HINSTANCE,System::LibraryLoader::GetModuleHandleW};
-                    self.page_wheel_hook=GetModuleHandleW(None).ok().and_then(|m|
-                        SetWindowsHookExW(WH_MOUSE_LL,Some(on_page_wheel),HINSTANCE(m.0),0).ok());
-                }
-                PAGE_WHEEL_TARGET.set(Some((self.hwnd,RECT{left:x(r.left()),top:y(r.top()),right:x(r.right()),bottom:y(r.bottom())})));
-            } else if let Some(hook)=self.page_wheel_hook.take() {
-                PAGE_WHEEL_TARGET.set(None);
-                let _=UnhookWindowsHookEx(hook);
-            }
-        }
-    }
-
-    pub fn holding_through_strip(&self)->bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_MBUTTON;
-        unsafe {GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0
-            && [VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|key|GetAsyncKeyState(key.0 as i32)<0)}
-    }
-
-    fn screen_rect(&self, rect: eframe::egui::Rect, ppp: f32) -> Option<RECT> {
-        let canvas = self.canvas_rect()?;
-        let to_x = |x: f32| canvas.left + (x * ppp).round() as i32;
-        let to_y = |y: f32| canvas.top + (y * ppp).round() as i32;
-        Some(RECT { left: to_x(rect.left()), top: to_y(rect.top()),
-            right: to_x(rect.right()), bottom: to_y(rect.bottom()) })
-    }
-
-    // The input HWND's region alone cannot clip a separate display surface.
-    pub fn clip_fullscreen_layers(&mut self, strip: Option<eframe::egui::Rect>, ppp: f32) {
-        let rect = strip.map(|s| self.screen_rect(s, ppp).unwrap_or_default());
-        if let Layering::Active(layer) = &mut self.layering { layer.clip_to_screen(rect); }
-        if let Some(bridge) = &mut self.crop.bridge { bridge.clip_to_screen(rect); }
-    }
-
-    /// Restore the small visible surface if another window actually covers it.
-    pub fn keep_strip_visible(&mut self, strip: eframe::egui::Rect, ppp: f32) -> bool {
-        use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, NULLREGION, RGN_ERROR};
-        let Some(target) = self.screen_rect(strip, ppp) else { return false; };
-        if target.left >= target.right || target.top >= target.bottom { return false; }
-        let own_layers = self.capture_targets();
-        unsafe {
-            if !IsWindowVisible(self.hwnd).as_bool()
-                || GetWindowRgnBox(self.hwnd, &mut RECT::default()) == NULLREGION { return false; }
-            let mut window = self.hwnd;
-            while let Ok(above) = GetWindow(window, GW_HWNDPREV) {
-                window = above;
-                if own_layers.iter().flatten().any(|layer| layer.hwnd == above) { continue; }
-                let mut bounds = RECT::default();
-                if GetWindowRect(above, &mut bounds).is_err() || bounds.left >= target.right
-                    || bounds.right <= target.left || bounds.top >= target.bottom || bounds.bottom <= target.top
-                    || !crate::system::visible_desktop_window(above) { continue; }
-                let mut window_region = RECT::default();
-                let kind = GetWindowRgnBox(above, &mut window_region);
-                if kind == NULLREGION { continue; }
-                if kind != RGN_ERROR && (bounds.left + window_region.left >= target.right
-                    || bounds.left + window_region.right <= target.left || bounds.top + window_region.top >= target.bottom
-                    || bounds.top + window_region.bottom <= target.top) { continue; }
-                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                if SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags).is_err() { return false; }
-                if let Layering::Active(layered) = &mut self.layering { layered.sync(self.hwnd, true); }
-                if self.crop.bridge_visible {
-                    if let Some(bridge) = &mut self.crop.bridge { bridge.sync(self.hwnd, true); }
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    /// 顶栏遮挡通知或整岛时，恢复输入窗口及分层画面的层级，保留前台焦点。
-    pub fn keep_above_top_bar(&mut self,bounds:crate::display_layout::Bounds,notice:Option<(eframe::egui::Rect,f32)>) {
-        let target=if let Some((rect,ppp))=notice {
-            let Some(target)=self.screen_rect(rect,ppp) else {return;};
-            Some(target)
-        } else {None};
-        let raised=unsafe{
-            top_bar_above(self.hwnd,bounds,target)
-                && SetWindowPos(self.hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE).is_ok()
-        };
-        if raised {
-            if let Layering::Active(layered)=&mut self.layering {layered.sync(self.hwnd,true);}
-        }
-    }
-
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
-        let RawWindowHandle::Win32(handle) = cc.window_handle().ok()?.as_raw() else { return None };
-        let hwnd = HWND(handle.hwnd.get() as *mut _);
-        #[cfg(feature = "sdk-material")]
-        let direct_composition=eframe::egui_wgpu::winit::direct_composition_active(handle.hwnd.get());
-        #[cfg(not(feature = "sdk-material"))]
-        let direct_composition=false;
-        let hook = unsafe {
-            apply_style(hwnd, false, false);
-            let _=enable_alpha_composition(hwnd);
-            let _ = SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0);
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(on_foreground),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        if !hook.is_invalid(){FG_CONTEXT.set(Some(cc.egui_ctx.clone()));}
-        // 区域用哨兵值：首帧（包括启动即隐藏的空区域）也必须真正调用 SetWindowRgn，
-        // 否则整块透明画布会挡住下层程序的点击。
-        let backend=cc.wgpu_render_state.as_ref().map(|state|state.adapter.get_info().backend);
-        let (vendor,renderer)=cc.gl.as_ref().map(|gl|{
-            use eframe::glow::HasContext;
-            unsafe{(gl.get_parameter_string(eframe::glow::VENDOR),gl.get_parameter_string(eframe::glow::RENDERER))}
-        }).unwrap_or_default();
-        // 本机验证用：DAOZAI_OUTLINE_TEST=alpha 按 AMD 等路径处理；=opaque 再假装读回的画面没有透明通道。
-        let opaque_surface=!direct_composition && (surface_needs_outline_clip(backend,&vendor,&renderer) || outline_test().is_some());
-        if opaque_surface{glass_diagnostic(&format!("渲染兼容：{vendor} {renderer} {backend:?}，不直接信任系统透明合成，首帧前先按轮廓裁剪"));}
-        // 收紧外框只走 OpenGL 前缓冲读回；GPU 材质的透明交换链不收紧。
-        let crop=Crop{supported:cc.gl.is_some() && !opaque_surface && !direct_composition,gl:cc.gl.clone(),..Default::default()};
-        watch_drag(hwnd,cc.egui_ctx.clone(),Arc::clone(&crop.drag_wake));
-        // 排障用：DAOZAI_LAYERED=0 不读回画面，直接走轮廓裁剪，用来区分内存问题出在读回还是图形后端本身。
-        let layering=if direct_composition || layering_disabled() {Layering::Unavailable}
-            else if backend==Some(eframe::wgpu::Backend::Dx12) {Layering::Starting(None)} else {Layering::Pending};
-        if opaque_surface && layering_disabled() {glass_diagnostic("渲染兼容：排障开关已关闭分层窗口，按轮廓裁剪显示");}
-        Some(Self { hwnd, capture_exclusion: capture::Exclusion::default(), crop, layering, region: (i32::MIN, 0, 0, 0), expanded: false, hook, page_wheel_hook:None, browser_state:(None,PollClock::default()), drag_capture:DragCapture::default(), glass:None, backdrop:None, blur:false, blur_unavailable:false, opaque_surface, outline:ShapeAlpha::default() })
-    }
-
-    /// 使用目标屏幕的物理坐标定位，并在缩放、岛体大小、水平位置或屏幕连接变化后重新校正。
-    /// `scale` 是主窗口的实际像素比（系统 DPI × 岛体大小），画布按它同步调整物理尺寸。
-    /// `shift` 是 OLED 像素偏移的位移（物理像素），按当前停靠画面的屏幕余量收窄后叠加。
-    pub fn place_on_display(&mut self, scale:f32, bounds:crate::display_layout::Bounds, offset:f32, dock:crate::model::Dock, shift:(i32,i32), drag:eframe::egui::Vec2, horizontal_width:f32)->bool {
-        unsafe {
-            let horizontal_width=horizontal_width.max(crate::app::WIN_W);
-            // 顶部：水平居中 + 水平偏移；左右：贴边 + 竖直偏移，画布换成竖向的大小。
-            let origin=if dock.is_side() {
-                crate::display_layout::side_origin(bounds,dock,(crate::side_dock::SIDE_W,crate::side_dock::SIDE_H),crate::side_dock::SIDE_HALF_EXTENT,scale,offset)
-            } else {crate::display_layout::horizontal_origin_for_width(bounds,dock,scale,offset,horizontal_width)};
-            let Some((x,y))=origin else{return false;};
-            // OLED 像素偏移只沿不贴边的一轴让开。位置拉满或屏幕太窄时少挪、不挪，
-            // 贴边的一侧也保持严丝合缝，刘海不会和屏幕边缘裂开。
-            let half=if dock.is_side() {crate::side_dock::SIDE_HALF_EXTENT}
-                else {crate::display_layout::horizontal_half_extent(horizontal_width)};
-            let (back,forth)=crate::display_layout::shift_slack(bounds,scale,half,offset,dock);
-            let (dx,dy)=(shift.0.clamp(-back,forth),shift.1.clamp(-back,forth));
-            let (x,y)=if dock.is_side() {(x,y+dy)} else {(x+dx,y)};
-            // Use the target monitor's scale, including when crossing a mixed-DPI seam.
-            // Canvas and native crop keep the same origin relative to the island contents.
-            let (x,y)=(x+(drag.x*scale).round() as i32,y+(drag.y*scale).round() as i32);
-            let (canvas_w,canvas_h)=if dock.is_side() {(crate::side_dock::SIDE_W,crate::side_dock::SIDE_H)}
-                else {(horizontal_width+crate::app::CANVAS_W-crate::app::WIN_W,crate::app::WIN_H)};
-            let (w,h)=((canvas_w*scale).round() as i32,(canvas_h*scale).round() as i32);
-            let full=RECT{left:0,top:0,right:w,bottom:h};
-            let region=self.crop.applied.unwrap_or(full);
-            let (x,y,w,h)=(x+region.left,y+region.top,region.right-region.left,region.bottom-region.top);
-            let mut current=RECT::default();
-            if GetWindowRect(self.hwnd,&mut current).is_err(){return false;}
-            let moved=(current.left,current.top)!=(x,y);
-            let old_size=(current.right-current.left,current.bottom-current.top);
-            let resized=old_size!=(w,h);
-            if moved||resized {
-                let flags=SWP_NOACTIVATE|SWP_NOZORDER|if resized{SET_WINDOW_POS_FLAGS(0)}else{SWP_NOSIZE};
-                if SetWindowPos(self.hwnd,None,x,y,w,h,flags).is_err(){return false;}
-                if !dock.is_side() && offset == 0.0 && self.crop.applied.is_none()
-                    && w > old_size.0 && h == old_size.1 && current.top == y
-                    && ((current.left - x) - (w - old_size.0) / 2).abs() <= 1 {
-                    if let Layering::Active(layered) = &mut self.layering {
-                        layered.keep_frame_position_after_widening(x - current.left);
-                    }
-                }
-            }
-            self.crop.canvas_changed|=self.crop.full!=Some(full) && self.crop.applied.is_some();
-            self.crop.full=Some(full);
-            self.crop.wide_placement=(!dock.is_side() && horizontal_width>crate::app::WIN_W)
-                .then_some((horizontal_width,scale));
-            self.crop.drag_wake.lock().unwrap_or_else(|e|e.into_inner()).canvas=self.canvas_rect();
-            true
-        }
-    }
-
-    pub fn paint_offset(&self)->Option<[i32;2]> {
-        self.crop.managed_surface.then(||self.crop.applied.map_or([0,0],|r|[r.left,r.top]))
-    }
-
-    fn canvas_rect(&self)->Option<RECT>{
-        let mut r=RECT::default();
-        unsafe {GetWindowRect(self.hwnd,&mut r).ok()?;}
-        if let Some(full)=self.crop.full {
-            let [x,y]=self.paint_offset().unwrap_or_default();
-            r.left-=x;
-            r.top-=y;
-            r.right=r.left+full.right;
-            r.bottom=r.top+full.bottom;
-        }
-        Some(r)
     }
 
     pub fn watch_outside_hover(&mut self, pill_hit: Option<eframe::egui::Rect>, cursor: Option<(i32,i32)>,
@@ -980,130 +265,14 @@ impl Window {
 
     pub fn supports_compact_bounds(&self)->bool {self.crop.supported && self.crop.full.is_some()}
 
-    pub fn begin_crop_frame(&mut self, front_ready:bool) {
-        self.crop.front_ready=front_ready;
-        if front_ready && self.crop.bridge_visible {
-            // 新尺寸的主窗口已完成上一帧的交换，旧画面可以撤下。
-            if let Some(layer)=&mut self.crop.bridge {layer.detach(self.hwnd);}
-            self.crop.bridge_visible=false;
-        }
-        self.crop.discard_idle_pixels(Instant::now());
-    }
-
-    fn cover_previous_frame(&mut self, current:RECT, timings:&mut WindowUpdateTimings)->bool {
-        use crate::crop_front_buffer::{mask_outside_rect, read_front};
-        let (w,h)=(current.right-current.left,current.bottom-current.top);
-        if !self.crop.front_ready || self.crop.bridge_visible {
-            return false;
-        }
-        let start=Instant::now();
-        self.crop.last_front_read = Some(start);
-        let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut self.crop.front_pixels));
-        timings.gl_readback=start.elapsed();
-        if !read {return false;}
-        let overlay_start=Instant::now();
-        let (l,t,r,b)=self.region;
-        if !mask_outside_rect(&mut self.crop.front_pixels,w,h,RECT{left:l,top:t,right:r,bottom:b}) {
-            timings.crop_overlay=overlay_start.elapsed();
-            return false;
-        }
-        if self.crop.bridge.is_none() {
-            if let Ok(layered) = crate::layered::Layered::new() {
-                self.apply_capture_to_new_window(layered.display(), "大白的岛裁剪过渡窗口");
-                self.crop.bridge = Some(layered);
-            }
-        }
-        let targets = self.capture_targets();
-        let hwnd = self.hwnd;
-        let Some(layer)=&mut self.crop.bridge else {
-            timings.crop_overlay=overlay_start.elapsed();
-            return false;
-        };
-        let pixels = &self.crop.front_pixels;
-        let shown = matches!(self.capture_exclusion.render(targets, None, || {
-            layer.cover(hwnd, [w as usize, h as usize], pixels)
-        }), Ok(true));
-        timings.crop_overlay=overlay_start.elapsed();
-        let ready=shown && {
-            let start=Instant::now();
-            let ready=unsafe{windows::Win32::Graphics::Dwm::DwmFlush().is_ok()};
-            timings.dwm_flush=start.elapsed();
-            ready
-        };
-        if !ready {layer.detach(self.hwnd);}
-        self.crop.bridge_visible=ready;
-        ready
-    }
-
-    fn resize_crop(&mut self, canvas:RECT, current:RECT, target:RECT, frame:RECT, timings:&mut WindowUpdateTimings)->bool {
-        // 上一帧的画面单独留在原屏幕位置，本轮移动的 HWND 只承载新画面与输入。
-        if !self.cover_previous_frame(current,timings) {return false;}
-        // 改外框之前保留旧画面和当前保守剪区。外框切换后下一帧再安装精确的剪区。
-        let current_region=RECT{
-            left:self.region.0.saturating_add(current.left),
-            top:self.region.1.saturating_add(current.top),
-            right:self.region.2.saturating_add(current.left),
-            bottom:self.region.3.saturating_add(current.top),
-        };
-        let cover=RECT{
-            left:current_region.left.min(frame.left)-current.left.max(target.left),
-            top:current_region.top.min(frame.top)-current.top.max(target.top),
-            right:current_region.right.max(frame.right)-current.left.min(target.left),
-            bottom:current_region.bottom.max(frame.bottom)-current.top.min(target.top),
-        };
-        unsafe {
-            let region=CreateRectRgn(cover.left,cover.top,cover.right,cover.bottom);
-            if SetWindowRgn(self.hwnd,region,false)==0 {
-                let _=DeleteObject(region);
-                return false;
-            }
-            self.region=(cover.left,cover.top,cover.right,cover.bottom);
-            self.glass=None;
-            RESIZING_CROP.set(Some((self.hwnd,false)));
-            let result=SetWindowPos(self.hwnd,None,canvas.left+target.left,canvas.top+target.top,
-                target.right-target.left,target.bottom-target.top,SWP_NOACTIVATE|SWP_NOZORDER|SWP_FRAMECHANGED);
-            let preserved=RESIZING_CROP.replace(None).is_some_and(|(_,preserved)|preserved);
-            if result.is_err() {return false;}
-            self.crop.applied=(Some(target)!=self.crop.full).then_some(target);
-            self.crop.managed_surface=true;
-            if !preserved {
-                // 合成器未接受同屏幕坐标保留，后续沿用原固定外框。
-                self.crop.supported=false;
-                self.crop.requested=None;
-            }
-            true
-        }
-    }
-
-    fn restore_full_canvas(&mut self, canvas:RECT)->bool {
-        if self.crop.bridge_visible {
-            if let Some(layer)=&mut self.crop.bridge {layer.detach(self.hwnd);}
-            self.crop.bridge_visible=false;
-        }
-        // 前缓冲不可用时直接恢复外框，旧剪区和输入坐标在本帧重算。
-        if unsafe {SetWindowPos(self.hwnd,None,canvas.left,canvas.top,canvas.right-canvas.left,canvas.bottom-canvas.top,
-            SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOCOPYBITS)}.is_err() {return false;}
-        self.crop.applied=None;
-        self.crop.canvas_changed=false;
-        self.region=(i32::MIN,0,0,0);
-        self.glass=None;
-        true
-    }
-
-    /// 系统背景模糊是否正在生效（毛玻璃皮肤据此选择着色深浅）。
-    pub fn blur_active(&self)->bool {self.blur}
     pub fn opaque_surface(&self)->bool {self.opaque_surface}
 
-    #[cfg(feature = "sdk-material")]
-    pub fn material_window(&self) -> Option<HWND> {
-        eframe::egui_wgpu::winit::direct_composition_active(self.hwnd.0 as isize).then_some(self.hwnd)
+    pub fn wants_frames(&self)->bool{
+        match self.layering { Layering::Unavailable=>false,_=>self.opaque_surface }
     }
-
-    /// 是否需要每帧读回画面交给分层窗口（兼容后端，且分层窗口仍可用）。
-    pub fn wants_frames(&self)->bool {self.opaque_surface && !matches!(self.layering,Layering::Unavailable)}
-
-    pub fn waiting_for_first_layered_frame(&self)->bool {matches!(self.layering,Layering::Starting(_))}
-
+    pub fn waiting_for_first_layered_frame(&self)->bool{
+        matches!(self.layering,Layering::Starting(_))
+    }
     pub fn layered_readback_surface(&self) -> Option<[u32; 2]> {
         if !matches!(self.layering, Layering::Active(_)) || self.outline.active || self.crop.applied.is_some() {
             return None;
@@ -1118,103 +287,217 @@ impl Window {
         self.present_readback(size, rgba, None)
     }
 
-    pub fn present_readback(&mut self, size: [usize; 2], rgba: &[u8], region: Option<eframe::egui_wgpu::capture::ReadbackRegion>) -> bool {
-        if !self.wants_frames(){return false;}
-        if let Some(region) = region {
-            if self.layered_readback_surface() != Some(region.surface) || size != region.size.map(|axis| axis as usize) {
+    pub fn present_readback(
+        &mut self,
+        size: [usize; 2],
+        rgba: &[u8],
+        area: Option<eframe::egui_wgpu::capture::ReadbackRegion>,
+    ) -> bool {
+        if !self.wants_frames() || size[0].checked_mul(size[1]).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+            || rgba.is_empty()
+        {
+            return false;
+        }
+        if let Some(tile) = area {
+            if self.layered_readback_surface() != Some(tile.surface) || tile.size.map(|v| v as usize) != size {
                 return false;
             }
         }
-        if matches!(self.layering,Layering::Starting(_) | Layering::Pending) {
-            let real=crate::layered::has_real_alpha(size,rgba) && outline_test()!=Some(true);
-            // 还没收到过岛体轮廓时无从补 alpha，先保持轮廓裁剪，等下一帧。
-            if !real && self.outline.polygons.is_empty() {return false;}
-            if real && !rgba.chunks_exact(4).any(|pixel|pixel[3]!=0) {return false;}
-            match crate::layered::Layered::new() {
-                Ok(mut layered)=>{
-                    let target = capture::Target { hwnd: layered.display(), name: "大白的岛分层显示窗口" };
-                    self.apply_capture_to_new_window(target.hwnd, target.name);
-                    let targets = self.capture_targets();
-                    let hwnd = self.hwnd;
-                    let frame=if real {rgba} else {self.outline.apply(size,rgba)};
-                    match self.capture_exclusion.render(targets, Some(target), || layered.present(hwnd, size, frame)) {
-                        Ok(true)=>{
-                            self.outline.active=!real;
-                            glass_diagnostic(if real {"渲染兼容：已切换为分层窗口逐像素透明（边缘抗锯齿）"}
-                                else {"渲染兼容：读回的画面没有透明通道，按岛体轮廓补算边缘透明度（分层窗口，边缘抗锯齿）"});
-                            self.layering=Layering::Active(layered);
-                            return true;
-                        }
-                        Ok(false)=>return false,
-                        Err(error)=>{
-                            layered.detach(self.hwnd);
-                            glass_diagnostic(&format!("渲染兼容：首帧无法交给分层窗口，回到轮廓裁剪：{error:?}"));
-                            self.layering=Layering::Unavailable;
-                            return false;
-                        }
-                    }
+        let first = !matches!(self.layering, Layering::Active(_));
+        let use_coverage = if first {
+            let native_alpha = outline_test() != Some(true) && crate::layered::has_real_alpha(size, rgba);
+            if native_alpha {
+                if !rgba.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+                    return false;
                 }
-                Err(error)=>{
-                    glass_diagnostic(&format!("渲染兼容：分层显示窗口创建失败：{error:?}"));
-                    self.layering=Layering::Unavailable;return false;
+            } else if self.outline.polygons.is_empty() {
+                return false;
+            }
+            !native_alpha
+        } else {
+            self.outline.active
+        };
+        let mut incoming = None;
+        if first {
+            match crate::layered::Layered::new() {
+                Ok(display) => incoming = Some(display),
+                Err(error) => {
+                    glass_diagnostic(&format!("分层显示窗口创建失败，使用轮廓区域：{error:?}"));
+                    self.layering = Layering::Unavailable;
+                    return false;
                 }
             }
         }
-        let targets = self.capture_targets();
-        let hwnd = self.hwnd;
-        let Layering::Active(layered)=&mut self.layering else {return false};
-        let frame=if self.outline.active {self.outline.apply(size,rgba)} else {rgba};
-        match self.capture_exclusion.render(targets, None, || match region {
-            Some(region) => layered.present_region(hwnd, region, frame),
-            None => layered.present(hwnd, size, frame),
-        }) {
-            // 切到分层窗口后，下一次 update 换回矩形区域（大白的岛窗口本身已几乎不可见，只负责命中）。
-            Ok(changed)=>changed,
-            Err(error)=>{
-                glass_diagnostic(&format!("渲染兼容：分层窗口不可用，回到轮廓裁剪：{error:?}"));
-                layered.detach(self.hwnd);
-                self.layering=Layering::Unavailable;
-                self.glass=None;self.region=(i32::MIN,0,0,0);
+        let target = incoming.as_ref().map(|display| capture::Target {
+            hwnd: display.display(),
+            name: "大白的岛分层显示窗口",
+        });
+        if let Some(item) = target {
+            self.apply_capture_to_new_window(item.hwnd, item.name);
+        }
+        let layers = self.capture_targets();
+        let owner = self.hwnd;
+        let dst = match (&mut incoming, &mut self.layering) {
+            (Some(display), _) | (None, Layering::Active(display)) => display,
+            _ => return false,
+        };
+        let mask = use_coverage.then(|| self.outline.coverage(size));
+        match self.capture_exclusion.render(layers, target, || dst.present_readback(owner, size, rgba, area, mask)) {
+            Ok(true) => {
+                if let Some(display) = incoming {
+                    self.outline.active = use_coverage;
+                    self.layering = Layering::Active(display);
+                    glass_diagnostic(if use_coverage {
+                        "渲染兼容：窗口使用岛体轮廓补算的透明度"
+                    } else {
+                        "渲染兼容：窗口使用原始逐像素透明度"
+                    });
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                dst.detach(owner);
+                self.layering = Layering::Unavailable;
+                self.outline.mask = None;
+                if !first {
+                    self.region = (i32::MIN, 0, 0, 0);
+                    self.glass = None;
+                }
+                glass_diagnostic(&format!("分层显示交付失败，切回轮廓区域：{error:?}"));
                 false
             }
         }
     }
 
-    pub fn logical_origin(&self,scale:f32)->Option<eframe::egui::Pos2>{
-        let r=self.canvas_rect()?;
-        Some(eframe::egui::pos2(r.left as f32/scale,r.top as f32/scale))
+    pub fn logical_origin(&self, scale: f32) -> Option<eframe::egui::Pos2> {
+        let origin = self.canvas_rect()?;
+        Some(eframe::egui::pos2(origin.left as f32 / scale, origin.top as f32 / scale))
     }
 
-    pub fn take_display_change(&self)->bool {DISPLAY_CHANGED.swap(false,Ordering::Relaxed)}
-
-    pub fn take_foreground_change(&mut self)->bool {
-        let changed=FG_CHANGED.swap(false,Ordering::Relaxed);
-        if changed {self.browser_state.1=PollClock::default();}
-        changed
+    pub fn take_display_change(&self) -> bool {
+        DISPLAY_CHANGED.swap(false, Ordering::Relaxed)
     }
 
-    pub fn browser_at_top(&mut self,settings:&crate::model::Settings)->Option<bool> {
-        if self.browser_state.1.ready(Duration::from_millis(100)) {
-            let bounds=self.canvas_rect().map(|mut rect|{
-                if let Some((width,scale))=self.crop.wide_placement {
-                    // 浏览器避让以原有面板宽度为判断区间，保持实际屏幕中心和 DPI。
-                    rect.left+=((width-crate::app::WIN_W)*scale/2.0).round() as i32;
-                    rect.right=rect.left+(crate::app::CANVAS_W*scale).round() as i32;
-                }
-                rect
-            });
-            self.browser_state=(crate::system::browser_at_top(bounds.unwrap_or_default(),settings),PollClock::now());
+    pub fn take_foreground_change(&mut self) -> bool {
+        let invalidated = FG_CHANGED.swap(false, Ordering::Relaxed);
+        if invalidated {
+            self.browser_state.1 = PollClock::default();
         }
-        self.browser_state.0
+        invalidated
+    }
+
+    pub fn browser_at_top(&mut self, settings: &crate::model::Settings) -> Option<bool> {
+        if !self.browser_state.1.ready(Duration::from_millis(100)) {
+            return self.browser_state.0;
+        }
+        let mut location = self.canvas_rect().unwrap_or_default();
+        if let Some((width, scale)) = self.crop.wide_placement {
+            if location.right > location.left && location.bottom > location.top {
+                let extra = ((width - crate::app::WIN_W) * scale / 2.).round() as i32;
+                location.left = location.left.saturating_add(extra);
+                location.right = location.left.saturating_add((crate::app::CANVAS_W * scale).round() as i32);
+            }
+        }
+        let active = crate::system::browser_at_top(location, settings);
+        self.browser_state = (active, PollClock::now());
+        active
+    }
+
+    fn track_file_entry(
+        &mut self,
+        canvas: Option<RECT>,
+        drop_area: Option<(i32, i32, i32, i32)>,
+    ) -> bool {
+        // The shell delivers the drop after a drag started outside our island. Ordinary clicks
+        // must leave the compact hit mask alone. There is no reason to sample the cursor on idle frames.
+        let pressed = drop_area.is_some() && canvas.is_some() && unsafe {
+            [VK_LBUTTON, VK_RBUTTON].iter().any(|key| GetAsyncKeyState(key.0 as i32) < 0)
+        };
+        if !pressed {
+            self.drag_capture = DragCapture::default();
+            return false;
+        }
+        let cursor = canvas.and_then(|window| {
+            let mut screen = POINT::default();
+            unsafe { GetCursorPos(&mut screen) }.ok()?;
+            Some((screen.x.saturating_sub(window.left), screen.y.saturating_sub(window.top)))
+        });
+        let distance = |axis| (unsafe { GetSystemMetrics(axis) } / 2).max(1);
+        self.drag_capture.update(true, cursor, drop_area, (distance(SM_CXDRAG), distance(SM_CYDRAG)))
+    }
+
+    fn reconcile_crop(
+        &mut self,
+        canvas: Option<RECT>,
+        visible: RECT,
+        scale: f32,
+        dragging_file: bool,
+        trace: &mut WindowUpdateTimings,
+    ) -> (bool, Option<Duration>) {
+        let Some((desktop, full)) = canvas.zip(self.crop.full) else { return (false, None); };
+        if visible.left >= visible.right || visible.top >= visible.bottom {
+            return (false, None);
+        }
+        let current = self.crop.applied.unwrap_or(full);
+        let request = if self.crop.canvas_changed { None } else { self.crop.requested };
+        let (next, delay) = match request {
+            Some((requested, moving)) => {
+                let needed = if dragging_file {
+                    full
+                } else {
+                    let enclosing = RECT {
+                        left: (requested.left() * scale).floor() as i32,
+                        top: (requested.top() * scale).floor() as i32,
+                        right: (requested.right() * scale).ceil() as i32,
+                        bottom: (requested.bottom() * scale).ceil() as i32,
+                    };
+                    preserve_overlap(enclosing, visible)
+                        .and_then(|bounds| preserve_overlap(bounds, full))
+                        .unwrap_or_default()
+                };
+                self.crop.plan.target(current, needed, full, moving || dragging_file, Instant::now())
+            }
+            None => {
+                self.crop.plan = WindowBounds::default();
+                (full, None)
+            }
+        };
+        if current == next {
+            self.crop.canvas_changed = false;
+            return (false, delay);
+        }
+        if self.crop.supported && self.resize_crop(desktop, current, next, visible, trace) {
+            self.crop.canvas_changed = false;
+            return (true, Some(Duration::ZERO));
+        }
+
+        // If carrying the previous pixels to the resized window failed, abandon cropping for
+        // this window and restore its full canvas immediately. A failed restoration keeps the
+        // previous geometry and the plan's retry delay.
+        self.crop.supported = false;
+        self.crop.requested = None;
+        let restored = self.crop.applied.is_some() && self.restore_full_canvas(desktop);
+        (false, if restored { Some(Duration::ZERO) } else { delay })
+    }
+
+    fn waiting_for_transparent_pixels(&mut self, now: Instant) -> bool {
+        let Layering::Starting(first) = &mut self.layering else { return false; };
+        let start = *first.get_or_insert(now);
+        if now.saturating_duration_since(start) >= Duration::from_secs(1) {
+            self.layering = Layering::Pending;
+            return false;
+        }
+        true
     }
 
     /// 区域参数均为画布内的逻辑坐标 (x, y, 宽, 高)。
     pub fn update(
         &mut self,
-        region: (f32, f32, f32, f32),
-        hit_rect: (f32, f32, f32, f32),
-        notice_hit: Option<(f32,f32,f32,f32)>,
-        file_drop_zone: Option<(f32,f32,f32,f32)>,
+        region: LogicalBox,
+        hit_rect: LogicalBox,
+        notice_hit: Option<LogicalBox>,
+        file_drop_zone: Option<LogicalBox>,
         glass: Option<&[crate::app::GlassShape]>,
         blur: bool,
         ppp: f32,
@@ -1223,127 +506,54 @@ impl Window {
         resident_clip: Option<&[crate::app::GlassShape]>,
         source_hits: &[eframe::egui::Rect],
     ) -> (Option<Duration>, WindowUpdateTimings) {
-        let mut timings=WindowUpdateTimings::default();
-        let mut stage_start=Instant::now();
-        let mut stage_elapsed=||{
-            let now=Instant::now();
-            now-std::mem::replace(&mut stage_start,now)
+        let mut timings = WindowUpdateTimings::default();
+        let mut mark = Instant::now();
+        let mut stage_elapsed = || {
+            let finish = Instant::now();
+            let elapsed = finish.duration_since(mark);
+            mark = finish;
+            elapsed
         };
-        let px = |v: f32| (v * ppp).round() as i32;
-        let r = (px(region.0), px(region.1), px(region.0 + region.2), px(region.1 + region.3));
-        // 仅在拖动进入感应区后扩大 OLE 接收区域，避免普通点击改变透明窗口裁剪。
-        let button_down=unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)<0 || GetAsyncKeyState(VK_RBUTTON.0 as i32)<0};
-        let zone=file_drop_zone.map(|(x,y,w,h)|(px(x),px(y),px(x+w),px(y+h)));
-        let canvas=self.canvas_rect();
-        let mut cursor=POINT::default();
-        let cursor=canvas.filter(|_|unsafe{GetCursorPos(&mut cursor).is_ok()}).map(|r|(cursor.x-r.left,cursor.y-r.top));
-        let threshold=unsafe{((GetSystemMetrics(SM_CXDRAG)/2).max(1),(GetSystemMetrics(SM_CYDRAG)/2).max(1))};
-        let capture=self.drag_capture.update(button_down,cursor,zone,threshold);
-        let r=file_drag_region(r,zone,capture);
-        timings.input=stage_elapsed();
-        let mut wait=None;
-        let mut resized=false;
-        if let Some((canvas,full))=canvas.zip(self.crop.full) {
-            let current=self.crop.applied.unwrap_or(full);
-            let frame=RECT{left:r.0,top:r.1,right:r.2,bottom:r.3};
-            // 隐藏时照常清空窗口区域，避免用 1×1 窗口触发显卡重配。
-            if frame.left<frame.right && frame.top<frame.bottom {
-                let target=if let Some((tight,transitioning))=self.crop.requested.filter(|_|!self.crop.canvas_changed) {
-                    let to_px=|v:f32|v*ppp;
-                    let tight=RECT{
-                        left:(to_px(tight.left()).floor() as i32).max(frame.left).clamp(0,full.right),
-                        top:(to_px(tight.top()).floor() as i32).max(frame.top).clamp(0,full.bottom),
-                        right:(to_px(tight.right()).ceil() as i32).min(frame.right).clamp(0,full.right),
-                        bottom:(to_px(tight.bottom()).ceil() as i32).min(frame.bottom).clamp(0,full.bottom),
-                    };
-                    let (target,delay)=self.crop.plan.target(current,if capture {full} else {tight},full,transitioning||capture,Instant::now());
-                    wait=delay;
-                    target
-                } else {
-                    self.crop.plan=WindowBounds::default();
-                    full
-                };
-                if target!=current {
-                    resized=self.crop.supported && self.resize_crop(canvas,current,target,frame,&mut timings);
-                    if !resized {
-                        self.crop.supported=false;
-                        self.crop.requested=None;
-                    }
-                    // 正常切换在下一帧结束交接，失败时本帧直接恢复固定外框。
-                    if resized || self.crop.applied.is_some() && self.restore_full_canvas(canvas) {
-                        wait=Some(Duration::ZERO);
-                    }
-                }
-                if target==current || resized {self.crop.canvas_changed=false;}
-            }
-        }
-        timings.crop=stage_elapsed();
-        let [x,y]=self.paint_offset().unwrap_or_default();
-        let local=|(l,t,r,b):(i32,i32,i32,i32)|(l-x,t-y,r-x,b-y);
-        // 读回长期不可用时沿用轮廓裁剪，避免岛体一直隐藏。
-        let hold_startup=if let Layering::Starting(since)=&mut self.layering {
-            let now=Instant::now();
-            if now.duration_since(*since.get_or_insert(now))<Duration::from_secs(1) {true}
-            else {self.layering=Layering::Pending;false}
-        } else {false};
-        let r=if hold_startup {(0,0,0,0)} else {local(r)};
-        let h = (
-            px(hit_rect.0),
-            px(hit_rect.1),
-            px(hit_rect.0 + hit_rect.2),
-            px(hit_rect.1 + hit_rect.3),
-        );
-        let mut hits=vec![local(h)];
-        // 仍有画面但没有点击目标时，让系统直接把输入分派给下层进程。
+        let px = |edge: f32| (edge * ppp).round() as i32;
+        let physical_box = |(left, top, width, height): (f32, f32, f32, f32)| {
+            (px(left), px(top), px(left + width), px(top + height))
+        };
+        let canvas = self.canvas_rect();
+        let zone = file_drop_zone.map(physical_box);
+        let capture = self.track_file_entry(canvas, zone);
+        let surface = file_drag_region(physical_box(region), zone, capture);
+        timings.record(Phase::Input,stage_elapsed());
+
+        let frame = RECT { left: surface.0, top: surface.1, right: surface.2, bottom: surface.3 };
+        let (resized, wait) = self.reconcile_crop(canvas, frame, ppp, capture, &mut timings);
+        timings.record(Phase::Crop,stage_elapsed());
+
+        let [x, y] = self.paint_offset().unwrap_or_default();
+        let local = |(left, top, right, bottom): (i32, i32, i32, i32)| {
+            (left.saturating_sub(x), top.saturating_sub(y), right.saturating_sub(x), bottom.saturating_sub(y))
+        };
+        let hold_startup = self.waiting_for_transparent_pixels(Instant::now());
+        let r = if hold_startup { (0, 0, 0, 0) } else { local(surface) };
+        let h = physical_box(hit_rect);
         let passive=r.2>r.0 && r.3>r.1 && h.2==h.0 && notice_hit.is_none() && source_hits.is_empty() && !capture;
-        if let Some((x,y,w,h))=notice_hit {hits.push(local((px(x),px(y),px(x+w),px(y+h))));}
-        *hit().lock().unwrap_or_else(|e| e.into_inner()) = hits;
-        let mut circles=circle_hits().lock().unwrap_or_else(|e|e.into_inner());
-        circles.clear();circles.extend(source_hits.iter().map(|r|local((px(r.left()),px(r.top()),px(r.right()),px(r.bottom())))));
-        drop(circles);
-        // 收起时主窗口和毛玻璃底板都按可见轮廓向下层进程让出鼠标。
-        let resident_key=resident_clip.filter(|_|!capture && !hold_startup && r.0<r.2 && r.1<r.3)
-            .map(|shapes|glass_key(shapes,ppp));
-        timings.hit=stage_elapsed();
-        // 分层窗口显示的是带真实透明通道的画面时，系统模糊同样能透出来（模糊底板紧贴在大白的岛窗口下方，
-        // 分层显示窗口在上方）；只有轮廓裁剪或按轮廓补 alpha（内部不透明）时才关掉模糊。
-        let layered_alpha=matches!(self.layering,Layering::Active(_)) && !self.outline.active;
-        match glass.filter(|g|blur && !passive && !g.is_empty() && !self.blur_unavailable && self.crop.applied.is_none() && (!self.opaque_surface || layered_alpha) && compositor_blur_allowed()) {
-            Some(shapes) => {
-                if self.backdrop.is_none() {
-                    match crate::composition::Backdrop::new() {
-                        Ok(backdrop) => {
-                            self.apply_capture_to_new_window(backdrop.hwnd(), "大白的岛毛玻璃底板");
-                            glass_diagnostic("合成引擎模糊底板已创建");
-                            self.backdrop = Some(backdrop);
-                        }
-                        Err(error) => {
-                            glass_diagnostic(&format!("合成引擎模糊层创建失败：{error:?}"));
-                            self.blur_unavailable = true;
-                        }
-                    }
-                }
-                let targets = self.capture_targets();
-                let hwnd = self.hwnd;
-                if let Some(backdrop) = &mut self.backdrop {
-                    let pieces = crate::app::blur_pieces(shapes, ppp);
-                    match self.capture_exclusion.render(targets, None, || backdrop.show(hwnd, &pieces, resident_key.as_deref())) {
-                        Ok(()) => self.blur = true,
-                        Err(error) => {
-                            glass_diagnostic(&format!("模糊层更新失败：{error:?}"));
-                            backdrop.hide();
-                            self.blur = false;
-                            self.blur_unavailable = true;
-                        }
-                    }
-                }
-            }
-            None => {
-                if let Some(backdrop) = &mut self.backdrop { backdrop.hide(); }
-                self.blur = false;
-            }
+        {
+            let mut rectangles=hit().lock().unwrap_or_else(|p|p.into_inner());
+            rectangles.clear();
+            rectangles.push(local(h));
+            if let Some(bounds) = notice_hit { rectangles.push(local(physical_box(bounds))); }
         }
-        timings.backdrop=stage_elapsed();
+        {
+            let mut circles=circle_hits().lock().unwrap_or_else(|p|p.into_inner());
+            circles.clear();
+            circles.extend(source_hits.iter().map(|r|local((px(r.left()),px(r.top()),px(r.right()),px(r.bottom())))));
+        }
+        // 收起时主窗口和毛玻璃底板都按可见轮廓向下层进程让出鼠标。
+        let resident=resident_clip.filter(|_|!capture && !hold_startup && r.0<r.2 && r.1<r.3);
+        let mut key=std::mem::take(&mut self.crop.region_work);
+        if let Some(shapes)=resident{outline::encode(shapes,ppp,&mut key);}
+        timings.record(Phase::Hit,stage_elapsed());
+        self.update_frost(glass,ppp,resident.map(|_|key.as_slice()),blur && !passive);
+        timings.record(Phase::Frost,stage_elapsed());
         // 记下岛体轮廓：读回画面没有透明通道时，分层窗口按它补算边缘 alpha。
         if self.opaque_surface {
             if let Some(shapes)=glass.filter(|g|!g.is_empty()) {self.outline.set_shapes(shapes,ppp);}
@@ -1351,62 +561,22 @@ impl Window {
         // 不可靠的透明合成路径按真实轮廓裁剪，避免圆角外侧和透明画布留下黑底。
         let outline_clip=self.opaque_surface && !hold_startup && !matches!(self.layering,Layering::Active(_));
         // 可靠的透明合成直接绘制软边，分层显示和不透明兜底仍使用原有的输入轮廓。
-        let feather=resident_key.is_some() && !self.opaque_surface;
-        match resident_key.or_else(||glass.filter(|_|outline_clip).map(|shapes|glass_key(shapes,ppp))) {
-            Some(key) => {
-                if !resized && self.glass.as_ref()!=Some(&key) && apply_outline_with_feather(self.hwnd,&key,true,feather,[x,y]) {
-                    self.glass=Some(key);
-                    // 保留可见外框，供紧凑窗口切换时遮罩上一帧。
-                    self.region=r;
-                }
+        let outline_input=resident.or_else(||glass.filter(|_|outline_clip));
+        if let Some(shapes)=outline_input{
+            if resident.is_none(){outline::encode(shapes,ppp,&mut key);}
+            if !resized && self.glass.as_deref()!=Some(key.as_slice()) && apply_outline_with_feather(self.hwnd,&key,true,resident.is_some()&&!self.opaque_surface,[x,y]) {
+                key=self.glass.replace(key).unwrap_or_default();
+                self.region=r;
             }
-            None if !resized && (self.region != r || self.glass.is_some()) => {
-                unsafe {
-                    let rgn = CreateRectRgn(r.0, r.1, r.2, r.3);
-                    if SetWindowRgn(self.hwnd, rgn, true) != 0 {
-                        self.region = r;
-                        self.glass=None;
-                    } else {
-                        let _ = DeleteObject(rgn);
-                    }
-                }
-            }
-            None => {}
+        }else if !resized&&(self.region!=r||self.glass.is_some()){
+            let bounds=RECT{left:r.0,top:r.1,right:r.2,bottom:r.3};
+            if outline::Region::rect(bounds).is_some_and(|area|area.install(self.hwnd,true)){self.region=r;self.glass=None;}
         }
-        timings.region=stage_elapsed();
-        let raise=expanded && !self.expanded;
-        unsafe { apply_style(self.hwnd, editing, raise) };
-        if let Layering::Active(layered)=&mut self.layering {layered.sync(self.hwnd,raise);}
-        unsafe {
-            let ex=GetWindowLongPtrW(self.hwnd,GWL_EXSTYLE);
-            let transparent=WS_EX_TRANSPARENT.0 as isize;
-            let layered=WS_EX_LAYERED.0 as isize;
-            if passive && (ex & (transparent|layered)) != (transparent|layered) {
-                SetWindowLongPtrW(self.hwnd,GWL_EXSTYLE,ex|transparent|layered);
-                if !self.crop.bridge_visible && !matches!(self.layering,Layering::Active(_)) {
-                    let _=SetLayeredWindowAttributes(self.hwnd,windows::Win32::Foundation::COLORREF(0),255,LWA_ALPHA);
-                }
-            } else if !passive && ex & transparent != 0 {
-                let remove=if self.crop.bridge_visible || matches!(self.layering,Layering::Active(_)){transparent}else{transparent|layered};
-                SetWindowLongPtrW(self.hwnd,GWL_EXSTYLE,ex & !remove);
-            }
-        }
-        self.expanded = expanded;
-        timings.style=stage_elapsed();
+        self.crop.region_work=key;
+        timings.record(Phase::Region,stage_elapsed());
+        self.sync_input_style(editing,expanded,passive);
+        timings.record(Phase::Style,stage_elapsed());
         (wait,timings)
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        self.set_page_scroll_area(None,1.0);
-        unsafe {
-            let _ = RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID);
-            if !self.hook.is_invalid() {
-                let _ = UnhookWinEvent(self.hook);
-                FG_CONTEXT.set(None);
-            }
-        }
     }
 }
 
@@ -1416,17 +586,17 @@ mod tests {
     fn crop_pixels_survive_a_visible_handoff_then_expire_while_idle() {
         let now = std::time::Instant::now();
         let mut crop = super::Crop::default();
-        crop.front_pixels.resize(384 * 1024, 7);
-        crop.last_front_read = Some(now);
+        crop.front.pixels.resize(384 * 1024, 7);
+        crop.front.used = Some(now);
         crop.discard_idle_pixels(now + std::time::Duration::from_millis(2999));
-        assert_eq!(crop.front_pixels.len(), 384 * 1024);
+        assert_eq!(crop.front.pixels.len(), 384 * 1024);
         crop.bridge_visible = true;
         crop.discard_idle_pixels(now + std::time::Duration::from_secs(30));
-        assert_eq!(crop.front_pixels[0], 7);
+        assert_eq!(crop.front.pixels[0], 7);
         crop.bridge_visible = false;
         crop.discard_idle_pixels(now + std::time::Duration::from_secs(31));
-        assert_eq!(crop.front_pixels.capacity(), 0);
-        assert!(crop.last_front_read.is_none());
+        assert_eq!(crop.front.pixels.capacity(), 0);
+        assert!(crop.front.used.is_none());
     }
 
     use super::*;
@@ -1456,9 +626,8 @@ mod tests {
         let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,windows::core::w!("STATIC"),None,
             WS_POPUP,-3000,-500,32,32,None,None,None,None).unwrap();
         let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,
-            region:(0,0,0,0),expanded:false,hook:Default::default(),page_wheel_hook:None,
-            browser_state:(None,PollClock::default()),drag_capture:Default::default(),glass:None,backdrop:None,
-            blur:false,blur_unavailable:true,opaque_surface:false,outline:Default::default()};
+            region:(0,0,0,0),expanded:false,hooks:Default::default(),
+            browser_state:(None,PollClock::default()),drag_capture:Default::default(),glass:None,frost:backplate::Frost::for_test(true),opaque_surface:false,outline:Default::default()};
         let bounds=Bounds{left:-1900,top:-215,right:20,bottom:865};
         for scale in [1.0,1.5] {for dock in Dock::ALL {
             let crop=RECT{left:13,top:7,right:224,bottom:83};
@@ -1556,7 +725,7 @@ mod tests {
             let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,windows::core::w!("STATIC"),windows::core::w!(""),WS_POPUP,-10000,-10000,px(400.0),px(200.0),None,None,None,None).unwrap();
             let saved=hit().lock().unwrap_or_else(|e|e.into_inner()).clone();
             {
-                let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable,opaque_surface:surface_needs_outline_clip(backend,vendor,renderer),outline:ShapeAlpha::default()};
+                let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(blur_unavailable),opaque_surface:surface_needs_outline_clip(backend,vendor,renderer),outline:ShapeAlpha::default()};
                 let shapes=[crate::app::GlassShape::Round(eframe::egui::Rect::from_min_max(eframe::egui::pos2(80.0,60.0),eframe::egui::pos2(320.0,160.0)),25.0)];
                 native.update((0.0,0.0,400.0,200.0),(80.0,60.0,240.0,100.0),None,None,Some(&shapes),true,ppp,false,false,None,&[]);
                 let region=CreateRectRgn(0,0,0,0);
@@ -1564,8 +733,8 @@ mod tests {
                 assert!(PtInRegion(region,px(200.0),px(100.0)).as_bool());
                 assert!(!PtInRegion(region,px(10.0),px(10.0)).as_bool(),"兼容后端不能保留画布上的黑色背景：{backend:?} / {vendor} / {renderer}");
                 assert!(!PtInRegion(region,px(81.0),px(61.0)).as_bool(),"圆角外侧必须透出桌面");
-                assert!(!native.blur);
-                assert!(native.backdrop.is_none(),"轮廓兼容模式不能再启用独立模糊底板");
+                assert!(!native.blur_active());
+                assert!(native.frost.hwnd().is_none(),"轮廓兼容模式不能再启用独立模糊底板");
                 native.update((0.0,0.0,0.0,0.0),(0.0,0.0,0.0,0.0),None,None,None,false,ppp,false,false,None,&[]);
                 GetWindowRgn(hwnd,region);
                 assert!(!PtInRegion(region,px(200.0),px(100.0)).as_bool(),"隐藏时不能留下上一帧轮廓");
@@ -1588,7 +757,7 @@ mod tests {
             let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,windows::core::w!("BUTTON"),windows::core::w!(""),WS_POPUP|WS_VISIBLE,-10000,-10000,w as i32,h as i32,None,None,None,None).unwrap();
             let saved=hit().lock().unwrap_or_else(|e|e.into_inner()).clone();
             {
-                let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:false,opaque_surface:true,outline:ShapeAlpha::default()};
+                let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:true,outline:ShapeAlpha::default()};
                 let island=crate::shape::outline(Rect::from_min_max(pos2(80.0,0.0),pos2(320.0,60.0)),12.0,10.0,20.0);
                 let shapes=[GlassShape::Outline(island)];
                 // 读回的画面：岛体黑色、画布也是黑色，alpha 全部 255——和 AMD OpenGL 读回的一样。
@@ -1599,7 +768,8 @@ mod tests {
                 assert!(native.wants_frames());
                 assert!(native.present_frame([w,h],&opaque),"读不到透明通道也要切到分层窗口");
                 assert!(matches!(native.layering,Layering::Active(_)) && native.outline.active);
-                let frame=&native.outline.frame;
+                let Layering::Active(display) = &native.layering else { unreachable!() };
+                let frame = display.test_display_bytes();
                 let alpha=|x:usize,y:usize|frame[(y*w+x)*4+3];
                 assert_eq!(alpha(200,30),255,"岛体内部不透明");
                 assert_eq!(alpha(10,150),0,"画布空白处透明，不能留黑底");
@@ -1627,7 +797,7 @@ mod tests {
             let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,windows::core::w!("STATIC"),windows::core::w!(""),WS_POPUP|WS_VISIBLE,-10000,-10000,32,16,None,None,None,None).unwrap();
             let saved=hit().lock().unwrap_or_else(|e|e.into_inner()).clone();
             {
-                let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Starting(None),region:(i32::MIN,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:true,opaque_surface:true,outline:ShapeAlpha::default()};
+                let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Starting(None),region:(i32::MIN,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(true),opaque_surface:true,outline:ShapeAlpha::default()};
                 let shapes=[GlassShape::Round(Rect::from_min_max(pos2(3.0,1.0),pos2(28.0,14.0)),4.0)];
                 let update=|window:&mut Window| window.update((0.0,0.0,32.0,16.0),(3.0,1.0,25.0,13.0),None,None,Some(&shapes),true,1.0,false,false,None,&[]);
                 let mut frame=[0u8;32*16*4];
@@ -1713,7 +883,7 @@ mod tests {
         let _guard=NATIVE_STATE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         unsafe {
             let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,windows::core::w!("STATIC"),windows::core::w!(""),WS_POPUP,-10000,-10000,1000,200,None,None,None,None).unwrap();
-            let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:true,opaque_surface:false,outline:ShapeAlpha::default()};
+            let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(true),opaque_surface:false,outline:ShapeAlpha::default()};
             use eframe::egui::{pos2,vec2,Rect};
             use crate::app::GlassShape;
             for width in [180.0,500.0] {
@@ -1794,7 +964,7 @@ mod tests {
             let create=||TestWindow(CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,windows::core::w!("STATIC"),windows::core::w!(""),WS_POPUP|WS_VISIBLE,-10000,-10000,416,140,None,None,None,None).unwrap());
             for layered in [false,true] {
                 let island=create();let cover=create();
-                let mut native=Window{hwnd:island.0,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+                let mut native=Window{hwnd:island.0,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:false,outline:ShapeAlpha::default()};
                 if layered {
                     let mut display=crate::layered::Layered::new().unwrap();
                     display.present(island.0,[416,140],&vec![0;416*140*4]).unwrap();
@@ -1893,7 +1063,7 @@ mod tests {
                 let island=create(left,450,120);
                 let cover=create(bounds.left,1920,48);
                 SetWindowSubclass(island.0,Some(subclass),SUBCLASS_ID,0).unwrap();
-                let mut native=Window{hwnd:island.0,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+                let mut native=Window{hwnd:island.0,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:false,outline:ShapeAlpha::default()};
                 if layered {
                     let mut display=crate::layered::Layered::new().unwrap();
                     assert!(display.present(island.0,[450,120],&vec![255;450*120*4]).unwrap());
@@ -1961,7 +1131,7 @@ mod tests {
             assert!(above(cover.0,island.0),"先复现其他窗口盖住岛体");
             let foreground=GetForegroundWindow();
             let saved=hit().lock().unwrap_or_else(|e|e.into_inner()).clone();
-            let mut native=Window{hwnd:island.0,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+            let mut native=Window{hwnd:island.0,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:false,outline:ShapeAlpha::default()};
             let update=|native:&mut Window,expanded|native.update((0.0,0.0,416.0,140.0),(0.0,0.0,416.0,140.0),None,None,None,false,1.0,false,expanded,None,&[]);
             update(&mut native,true);
             assert!(above(island.0,cover.0),"展开时必须重新抬高实际窗口层级，不能只检查置顶标记");
@@ -2008,10 +1178,9 @@ mod tests {
             let clip=CreateRectRgn(0,0,90,45);
             assert_ne!(SetWindowRgn(hwnd,clip,false),0);
             let mut native=Window{hwnd,capture_exclusion:Default::default(),
-                crop:Crop{full:Some(full),applied:Some(compact),supported:true,managed_surface:true,front_ready:true,..Default::default()},
-                layering:Layering::Pending,region:(0,0,90,45),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,
-                browser_state:(None,PollClock::now()),drag_capture:Default::default(),glass:None,backdrop:None,
-                blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+                crop:Crop{full:Some(full),applied:Some(compact),supported:true,managed_surface:true,front:Front{ready:true,..Default::default()},..Default::default()},
+                layering:Layering::Pending,region:(0,0,90,45),expanded:false,hooks:Default::default(),
+                browser_state:(None,PollClock::now()),drag_capture:Default::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:false,outline:ShapeAlpha::default()};
             let body=eframe::egui::Rect::from_min_max(eframe::egui::pos2(48.0,12.0),eframe::egui::pos2(248.0,138.0));
             native.request_crop(Some(body),true);
             // 没有可读的 OpenGL 前缓冲，展开时仍须恢复完整画布。
@@ -2034,8 +1203,8 @@ mod tests {
             assert_eq!(offset,Some([0,0]));
             assert!(!supported);
             assert_eq!(repaint,Some(Duration::ZERO));
-            assert_eq!(timings.crop_overlay,Duration::ZERO);
-            assert_eq!(timings.dwm_flush,Duration::ZERO);
+            assert_eq!(timings.elapsed(Phase::Bridge),Duration::ZERO);
+            assert_eq!(timings.elapsed(Phase::Flush),Duration::ZERO);
         }
     }
 
@@ -2063,7 +1232,7 @@ mod tests {
             let create=||CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST,windows::core::w!("BUTTON"),windows::core::w!(""),WS_POPUP|WS_VISIBLE,80,80,80,32,None,None,None,None).unwrap();
             let tab=create();
             let island=create();
-            let mut native=Window{hwnd:island,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+            let mut native=Window{hwnd:island,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,region:(0,0,0,0),expanded:false,hooks:Default::default(),browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:false,outline:ShapeAlpha::default()};
             let saved=hit().lock().unwrap_or_else(|e|e.into_inner()).clone();
             let find=|x,y|std::thread::spawn(move||WindowFromPoint(POINT{x,y}).0 as usize).join().unwrap();
             let region=(0.0,0.0,80.0,32.0);
@@ -2093,9 +1262,8 @@ mod tests {
                 windows::core::w!(""),WS_POPUP,-7200,-4800,960,480,None,None,None,None).unwrap();
             SetWindowSubclass(hwnd,Some(subclass),SUBCLASS_ID,0).unwrap();
             let mut native=Window{hwnd,capture_exclusion:Default::default(),crop:Crop::default(),layering:Layering::Pending,
-                region:(0,0,0,0),expanded:false,hook:HWINEVENTHOOK::default(),page_wheel_hook:None,
-                browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,backdrop:None,
-                blur:false,blur_unavailable:false,opaque_surface:false,outline:ShapeAlpha::default()};
+                region:(0,0,0,0),expanded:false,hooks:Default::default(),
+                browser_state:(None,PollClock::now()),drag_capture:DragCapture::default(),glass:None,frost:backplate::Frost::for_test(false),opaque_surface:false,outline:ShapeAlpha::default()};
             let screen=Rect::from_min_size(pos2(0.,0.),vec2(600.,280.));
             let mut observed=Vec::new();
             for scale in [1.,1.25,1.5,2.] {

@@ -259,11 +259,7 @@ pub(super) fn feature_icon(ui: &mut egui::Ui, page: usize, fallback: egui::Image
     }
     match font {
         Some(font) => { ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, ui.visuals().text_color()); }
-        None => {
-            let mut icon=egui::Image::new(fallback);
-            if matches!(page,crate::app::WATER_PAGE|crate::app::SHELF_PAGE){icon=icon.tint(ui.visuals().text_color());}
-            icon.paint_at(ui,egui::Rect::from_center_size(rect.center(),egui::vec2(22.0,22.0)));
-        }
+        None => egui::Image::new(fallback).paint_at(ui,egui::Rect::from_center_size(rect.center(),egui::vec2(22.0,22.0))),
     }
 }
 

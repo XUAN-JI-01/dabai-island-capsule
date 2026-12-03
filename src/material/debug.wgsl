@@ -1,19 +1,20 @@
-fn material(i : MaterialIn) -> vec4<f32> {
-    let fill = 1.0 - smoothstep(-0.6, 0.6, body_sdf(i.px));
-    // 逐像素读取底片，避免在有效纹理边缘插值，方便核对屏幕坐标。
-    let pixel = clamp(vec2<i32>(i.px), vec2<i32>(0), vec2<i32>(frame.tex.zw) - 1);
-    let desktop = textureLoad(backdrop, pixel, 0).rgb;
-    var border = 0.0;
-    for (var index = 0u; index < min(frame.count.x, 16u); index += 1u) {
-        let rect = frame.ctl_rect[index];
-        let shape = frame.ctl_shape[index];
-        if (shape.y > 0.5) {
-            let half_size = rect.zw * 0.5;
-            let radius = min(shape.x, min(half_size.x, half_size.y));
-            let distance = rr_sdf(i.px - rect.xy - half_size, half_size, radius);
-            border = max(border, 1.0 - smoothstep(0.35, 1.25, abs(distance)));
-        }
+// Compare screen-coordinate capture pixels with the exact hit regions of controls.
+fn debug_edge(point: vec2f, slot: u32) -> f32 {
+    let block = frame.ctl_rect[slot];
+    let properties = frame.ctl_shape[slot];
+    let extent = 0.5 * block.zw;
+    let from_center = point - block.xy - extent;
+    let distance = abs(rr_sdf(from_center, extent, clamp(properties.x, 0.0, min(extent.x, extent.y))));
+    return select(0.0, 1.0 - smoothstep(0.35, 1.25, distance), properties.y > 0.5);
+}
+fn material(input: MaterialIn) -> vec4f {
+    let cell = clamp(vec2i(floor(input.px)), vec2i(0), vec2i(frame.tex.zw) - 1);
+    let plate = textureLoad(backdrop, cell, 0).rgb;
+    let coverage = smoothstep(-0.6, 0.6, -body_sdf(input.px));
+    var ink = 0.0;
+    for (var slot = min(frame.count.x,16u); slot > 0u; slot -= 1u) {
+        ink = max(ink, debug_edge(input.px,slot - 1u));
     }
-    let color = vec3<f32>(0.0, 0.9, 0.8);
-    return vec4<f32>(mix(desktop * fill, color, border), mix(fill, 1.0, border));
+    let image = vec4f(plate,1.0) * coverage;
+    return mix(image, vec4f(0.0,0.9,0.8,1.0), ink);
 }

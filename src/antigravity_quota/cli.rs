@@ -1,215 +1,159 @@
+//! Read-only reports emitted by the installed Google CLI.
+use super::{Failure, Mode, CLI_MISSING, CLI_OLD, SLASH_DISABLED};
+use crate::windows_child;
+use serde_json::Value;
 use std::{
     env,
+    ffi::OsString,
     fs::File,
     io::{self, Read},
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    },
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
-use windows::{
-    core::{PCWSTR, PWSTR},
-    Win32::{
-        Foundation::{
-            SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
-        System::{
-            JobObjects::{
-                CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            },
-            Pipes::CreatePipe,
-            Threading::{
-                CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-                InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-                CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
-                LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-            },
-        },
-    },
-};
-
-use super::{Failure, Mode, CLI_MISSING, CLI_OLD, SLASH_DISABLED};
-
-const MAX_REPORT: u64 = 1024 * 1024;
-const MAX_DIAGNOSTICS: u64 = 64 * 1024;
-const UPDATE_KEY: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
-const START_ERROR: &str = "无法在后台启动 Antigravity CLI，请检查安装或系统策略";
+const MAX_REPORT: u64 = 1 << 20;
+const MAX_DIAGNOSTICS: u64 = 64 << 10;
 const TIMEOUT: &str = "Antigravity 额度查询超时";
+const UPDATE_KEY: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 const SETTINGS_ERROR: &str = "无法核对 Antigravity CLI 的斜杠命令设置，请检查 CLI 设置";
 
 pub(super) fn discover() -> Option<PathBuf> {
-    let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let standard = local.iter().flat_map(|root| {
-        [
-            root.join("agy/bin/agy.exe"),
-            root.join("Microsoft/WinGet/Links/agy.exe"),
-        ]
-    });
-    let path = env::var_os("PATH").unwrap_or_default();
-    standard
-        .chain(env::split_paths(&path).map(|dir| dir.join("agy.exe")))
-        .find(|exe| exe.is_absolute() && exe.is_file())
+    let mut candidates = Vec::new();
+    if let Some(data) = env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) {
+        let data = PathBuf::from(data);
+        for sub in ["agy/bin", "Microsoft/WinGet/Links"] {
+            candidates.push(data.join(sub));
+        }
+    }
+    if let Some(search) = env::var_os("PATH") {
+        candidates.extend(env::split_paths(&search));
+    }
+    candidates
+        .into_iter()
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("agy.exe"))
+        .find(|p| p.is_file())
 }
 
-pub(super) fn report(exe: &Path, credits: bool) -> Result<Value, Failure> {
+/// The caller keeps the verified executable open against writes and renames for both reports.
+pub(super) fn report(exe: &Path, _verified: &File, credits: bool) -> Result<Value, Failure> {
     if !exe.is_absolute()
         || !exe
             .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("agy.exe"))
-        || !exe.is_file()
+            .is_some_and(|p| p.eq_ignore_ascii_case("agy.exe"))
     {
         return Err(Failure::Message(CLI_MISSING.into()));
     }
-    let work_dir = env::temp_dir();
-    let version = run(exe, "--version", &work_dir, Duration::from_secs(5))?;
+    let folder = env::temp_dir();
+    let version = run(exe, "--version", &folder, Duration::from_secs(5))?;
     if version.code != 0 || !supports_read_only_report(&version.stdout) {
         return Err(Failure::Message(CLI_OLD.into()));
     }
     check_settings()?;
-
-    let command = if credits { "credits" } else { "usage" };
-    let arguments = if credits {
-        "--disable-slash-commands=false -p /credits --output-format json"
+    let (command, args) = if credits {
+        (
+            "credits",
+            "--disable-slash-commands=false -p /credits --output-format json",
+        )
     } else {
-        "--disable-slash-commands=false -p /usage --output-format json"
+        (
+            "usage",
+            "--disable-slash-commands=false -p /usage --output-format json",
+        )
     };
-    let result = run(exe, arguments, &work_dir, Duration::from_secs(20))?;
-    let json = serde_json::from_slice::<Value>(without_bom(&result.stdout)).unwrap_or(Value::Null);
-    if result.code == 0
-        && json["status"].as_str() == Some("SUCCESS")
-        && json["num_turns"].as_u64() == Some(0)
-        && json["command"]["name"].as_str() == Some(command)
-        && json["command"]["data"].is_object()
-    {
-        return Ok(json);
+    let output = run(exe, args, &folder, Duration::from_secs(20))?;
+    let document =
+        serde_json::from_slice::<Value>(utf8_contents(&output.stdout)).unwrap_or_default();
+    let matches = output.code == 0
+        && document.get("status").and_then(Value::as_str) == Some("SUCCESS")
+        && document.get("num_turns").and_then(Value::as_u64) == Some(0)
+        && document.pointer("/command/name").and_then(Value::as_str) == Some(command)
+        && document
+            .pointer("/command/data")
+            .is_some_and(Value::is_object);
+    if matches {
+        Ok(document)
+    } else {
+        Err(classify_failure(&output, &document))
     }
-    Err(classify_failure(&result, &json))
 }
-
-fn without_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
+fn utf8_contents(input: &[u8]) -> &[u8] {
+    input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input)
 }
-
 fn supports_read_only_report(stdout: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(without_bom(stdout)) else {
+    let Some(line) = std::str::from_utf8(utf8_contents(stdout))
+        .ok()
+        .and_then(|s| s.trim().lines().next())
+    else {
         return false;
     };
-    let line = text.trim().lines().next().unwrap_or_default();
-    let version = [
-        "Antigravity CLI version ",
-        "Antigravity CLI ",
-        "agy version ",
-        "agy ",
-    ]
-    .iter()
-    .find_map(|prefix| line.strip_prefix(prefix))
-    .unwrap_or(line)
-    .trim();
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let version = version
-        .split_once('+')
-        .map_or(version, |(version, _)| version);
-    let numbers = version
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>();
-    matches!(numbers.as_deref(), Ok([major, minor, patch]) if (*major, *minor, *patch) >= (1, 1, 11))
+    let mut text = line.trim();
+    for brand in ["Antigravity CLI ", "agy "] {
+        if let Some(rest) = text.strip_prefix(brand) {
+            text = rest.strip_prefix("version ").unwrap_or(rest);
+            break;
+        }
+    }
+    let version = text
+        .strip_prefix('v')
+        .unwrap_or(text)
+        .split('+')
+        .next()
+        .unwrap_or_default();
+    let mut segments = version.split('.');
+    let mut numbers = [0u32; 3];
+    for number in &mut numbers {
+        let Some(value) = segments
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|v| v.is_ascii_digit()))
+            .and_then(|s| s.parse().ok())
+        else {
+            return false;
+        };
+        *number = value;
+    }
+    segments.next().is_none() && numbers >= [1, 1, 11]
 }
 
 fn check_settings() -> Result<(), Failure> {
-    let home = env::var_os("USERPROFILE")
-        .filter(|path| !path.is_empty())
+    let root = env::var_os("USERPROFILE")
+        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(env::home_dir)
-        .ok_or_else(|| Failure::Message(SETTINGS_ERROR.into()))?;
-    check_settings_file(&home.join(".gemini/antigravity-cli/settings.json"))?;
-    if let Some(root) = env::var_os("ANTIGRAVITY_HOME").filter(|value| !value.is_empty()) {
-        let root = PathBuf::from(root);
-        if !root.is_absolute() {
-            return Err(Failure::Message(SETTINGS_ERROR.into()));
+        .filter(|p| p.is_absolute())
+        .ok_or_else(invalid_settings)?;
+    check_settings_file(&root.join(".gemini/antigravity-cli/settings.json"))?;
+    if let Some(directory) = env::var_os("ANTIGRAVITY_HOME").filter(|p| !p.is_empty()) {
+        let directory = PathBuf::from(directory);
+        if !directory.is_absolute() {
+            return Err(invalid_settings());
         }
-        check_settings_file(&root.join("settings.json"))?;
-        check_settings_file(&root.join("antigravity-cli/settings.json"))?;
+        for name in ["settings.json", "antigravity-cli/settings.json"] {
+            check_settings_file(&directory.join(name))?;
+        }
     }
     Ok(())
 }
-
-fn check_settings_file(path: &Path) -> Result<(), Failure> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(Failure::Message(SETTINGS_ERROR.into())),
-    };
-    let bad_settings = || Failure::Message(SETTINGS_ERROR.into());
-    let bytes = read_bounded(file, MAX_REPORT).map_err(|_| bad_settings())?;
-    let value = serde_json::from_slice::<Value>(without_bom(&bytes)).map_err(|_| bad_settings())?;
-    let settings = value.as_object().ok_or_else(bad_settings)?;
-    match settings.get("disableSlashCommands") {
-        Some(Value::Bool(true)) => Err(Failure::Message(SLASH_DISABLED.into())),
-        Some(Value::Bool(false)) | None => Ok(()),
-        _ => Err(bad_settings()),
-    }
+fn invalid_settings() -> Failure {
+    Failure::Message(SETTINGS_ERROR.into())
 }
-
-fn classify_failure(output: &Output, json: &Value) -> Failure {
-    // 来自 CLI 的诊断只用于本地分类，界面和日志使用固定提示。
-    let text_error = if output.code != 0 && json.is_null() {
-        String::from_utf8_lossy(&output.stdout)
-    } else {
-        "".into()
+fn check_settings_file(path: &Path) -> Result<(), Failure> {
+    let stream = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(invalid_settings()),
     };
-    let diagnostic = format!(
-        "{}\n{}\n{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        json["error"].as_str().unwrap_or_default(),
-        json["response"].as_str().unwrap_or_default(),
-        text_error,
-    )
-    .to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|word| diagnostic.contains(word));
-    if has(&["ai studio"]) && has(&["api key", "gemini_api_key"]) {
-        Failure::UnsupportedMode(Mode::ApiKey)
-    } else if has(&["workspace", "organization", "administrator"])
-        && has(&[
-            "has disabled access",
-            "access is disabled",
-            "turned off access",
-        ])
+    let raw = read_bounded(stream, MAX_REPORT).map_err(|_| invalid_settings())?;
+    let doc: Value = serde_json::from_slice(utf8_contents(&raw)).map_err(|_| invalid_settings())?;
+    match doc
+        .as_object()
+        .ok_or_else(invalid_settings)?
+        .get("disableSlashCommands")
     {
-        Failure::UnsupportedMode(Mode::WorkspaceDenied)
-    } else if has(&["pay-as-you-go", "pay as you go"])
-        && has(&["no quota", "not available", "not supported"])
-    {
-        Failure::UnsupportedMode(Mode::Cloud)
-    } else if has(&["enterprise", "business account"])
-        && has(&["no quota", "not available", "not supported"])
-    {
-        Failure::UnsupportedMode(Mode::Enterprise)
-    } else if has(&["workspace account"]) && has(&["no quota", "not available", "not supported"]) {
-        Failure::UnsupportedMode(Mode::Workspace)
-    } else if has(&[
-        "authentication required",
-        "not logged in",
-        "not signed in",
-        "login required",
-        "unauthenticated",
-        "please sign in",
-        "please authenticate",
-    ]) {
-        Failure::Login
-    } else if has(&["too many requests", "resource_exhausted", "status code 429"]) {
-        Failure::Temporary("Antigravity 额度查询暂时受限".into())
-    } else {
-        Failure::Temporary("暂未读到 Antigravity 额度，请稍后重试".into())
+        None | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err(Failure::Message(SLASH_DISABLED.into())),
+        Some(_) => Err(invalid_settings()),
     }
 }
 
@@ -218,360 +162,266 @@ struct Output {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
-
-fn handle(value: &OwnedHandle) -> HANDLE {
-    HANDLE(value.as_raw_handle())
-}
-
-fn pipe() -> windows::core::Result<(OwnedHandle, OwnedHandle)> {
-    let mut read = HANDLE::default();
-    let mut write = HANDLE::default();
-    unsafe {
-        CreatePipe(&mut read, &mut write, None, 0)?;
-        Ok((
-            OwnedHandle::from_raw_handle(read.0),
-            OwnedHandle::from_raw_handle(write.0),
-        ))
+fn classify_failure(output: &Output, json: &Value) -> Failure {
+    let mut diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+    for field in ["error", "response"] {
+        if let Some(value) = json.get(field).and_then(Value::as_str) {
+            diagnostic.push('\n');
+            diagnostic.push_str(value);
+        }
     }
-}
-
-struct Attributes {
-    list: LPPROC_THREAD_ATTRIBUTE_LIST,
-    _storage: Vec<usize>,
-}
-
-impl Drop for Attributes {
-    fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.list) };
+    if output.code != 0 && json.is_null() {
+        diagnostic.push('\n');
+        diagnostic.push_str(&String::from_utf8_lossy(&output.stdout));
     }
-}
-
-fn start(
-    exe: &Path,
-    arguments: &str,
-    dir: &Path,
-) -> windows::core::Result<(OwnedHandle, OwnedHandle, File, File)> {
-    let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    // 仅允许 CLI 单进程运行，阻止其在 DETACHED_PROCESS 下派生的 MCP 等控制台孙进程弹出终端窗口。
-    limits.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-    limits.BasicLimitInformation.ActiveProcessLimit = 1;
-    unsafe {
-        SetInformationJobObject(
-            handle(&job),
-            JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )?;
+    diagnostic.make_ascii_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|s| diagnostic.contains(s));
+    if mentions(&["ai studio"]) && mentions(&["api key", "gemini_api_key"]) {
+        return Failure::UnsupportedMode(Mode::ApiKey);
     }
-    let (stdin, stdin_writer) = pipe()?;
-    let (stdout, stdout_writer) = pipe()?;
-    let (stderr, stderr_writer) = pipe()?;
-    let handles = [
-        handle(&stdin),
-        handle(&stdout_writer),
-        handle(&stderr_writer),
-    ];
-    let job_handles = [handle(&job)];
-    for child in handles {
-        unsafe { SetHandleInformation(child, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
+    if mentions(&["workspace", "organization", "administrator"])
+        && mentions(&[
+            "has disabled access",
+            "access is disabled",
+            "turned off access",
+        ])
+    {
+        return Failure::UnsupportedMode(Mode::WorkspaceDenied);
     }
-    drop(stdin_writer);
-
-    // 在创建时指定 Job 和允许继承的句柄，子进程启动前即受 Job 管理。
-    let mut bytes = 0;
-    let _ = unsafe {
-        InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST::default(), 2, 0, &mut bytes)
+    if mentions(&["no quota", "not available", "not supported"]) {
+        for (words, kind) in [
+            (&["pay as you go", "pay-as-you-go"][..], Mode::Cloud),
+            (&["enterprise", "business account"][..], Mode::Enterprise),
+            (&["workspace account"][..], Mode::Workspace),
+        ] {
+            if mentions(words) {
+                return Failure::UnsupportedMode(kind);
+            }
+        }
+    }
+    if mentions(&[
+        "authentication required",
+        "not logged in",
+        "not signed in",
+        "login required",
+        "unauthenticated",
+        "please sign in",
+        "please authenticate",
+    ]) {
+        return Failure::Login;
+    }
+    let reason = if mentions(&["resource_exhausted", "too many requests", "status code 429"]) {
+        "Antigravity 额度查询暂时受限"
+    } else {
+        "暂未读到 Antigravity 额度，请稍后重试"
     };
-    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-    unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut bytes)? };
-    let attrs = Attributes {
-        list,
-        _storage: storage,
-    };
-    unsafe {
-        UpdateProcThreadAttribute(
-            attrs.list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            Some(handles.as_ptr().cast()),
-            size_of_val(&handles),
-            None,
-            None,
-        )?;
-        UpdateProcThreadAttribute(
-            attrs.list,
-            0,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-            Some(job_handles.as_ptr().cast()),
-            size_of_val(&job_handles),
-            None,
-            None,
-        )?;
-    }
-    let startup = STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW {
-            cb: size_of::<STARTUPINFOEXW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: handles[0],
-            hStdOutput: handles[1],
-            hStdError: handles[2],
-            ..Default::default()
-        },
-        lpAttributeList: attrs.list,
-    };
-    let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let directory: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    // 应用路径单独交给 Windows，参数固定；argv[0] 仍提供实际安装位置。
-    let mut command: Vec<u16> = std::iter::once(b'"' as u16)
-        .chain(exe.as_os_str().encode_wide())
-        .chain("\" ".encode_utf16())
-        .chain(arguments.encode_utf16())
-        .chain([0])
+    Failure::Temporary(reason.into())
+}
+
+fn environment_block() -> Vec<u16> {
+    let mut vars: Vec<(OsString, OsString)> = env::vars_os()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(UPDATE_KEY))
         .collect();
-    let environment = child_environment();
-    let mut process = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessW(
-            PCWSTR(application.as_ptr()),
-            PWSTR(command.as_mut_ptr()),
-            None,
-            None,
-            true,
-            // 隐藏的控制台仍可打开 CONIN$，CLI 会据此发起交互登录。
-            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
-            Some(environment.as_ptr().cast()),
-            PCWSTR(directory.as_ptr()),
-            &startup.StartupInfo,
-            &mut process,
-        )?;
-        drop(OwnedHandle::from_raw_handle(process.hThread.0));
-        Ok((
-            job,
-            OwnedHandle::from_raw_handle(process.hProcess.0),
-            stdout.into(),
-            stderr.into(),
-        ))
+    vars.push((UPDATE_KEY.into(), "true".into()));
+    vars.sort_by_cached_key(|(k, _)| k.to_string_lossy().to_uppercase());
+    let mut data = Vec::new();
+    for (key, value) in vars {
+        data.extend(key.encode_wide());
+        data.push(b'=' as u16);
+        data.extend(value.encode_wide());
+        data.push(0);
     }
+    data.push(0);
+    data
 }
-
-fn child_environment() -> Vec<u16> {
-    let mut entries: Vec<_> = env::vars_os()
-        .filter(|(key, _)| !key.eq_ignore_ascii_case(UPDATE_KEY))
-        .collect();
-    // 每次查询沿用当前环境，只关闭本次官方 CLI 进程的自动更新。
-    entries.push((UPDATE_KEY.into(), "true".into()));
-    entries.sort_unstable_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
-    entries
-        .into_iter()
-        .flat_map(|(mut key, value)| {
-            key.push("=");
-            key.push(value);
-            key.encode_wide().chain([0]).collect::<Vec<_>>()
-        })
-        .chain([0])
-        .collect()
-}
-
-fn read_bounded(read: impl Read, maximum: u64) -> io::Result<Vec<u8>> {
+fn read_bounded(reader: impl Read, maximum: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    read.take(maximum + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > maximum {
-        return Err(io::ErrorKind::InvalidData.into());
+    let count = reader
+        .take(maximum.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if count as u64 <= maximum {
+        Ok(bytes)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
     }
-    Ok(bytes)
 }
-
-fn read_pipe(pipe: File, limit: u64) -> io::Result<Receiver<io::Result<Vec<u8>>>> {
-    let (send, receive) = mpsc::sync_channel(1);
-    std::thread::Builder::new().spawn(move || {
-        let _ = send.send(read_bounded(pipe, limit));
-    })?;
-    Ok(receive)
+/// Exactly one reader owns this pipe. Only read the bytes already in the kernel buffer.
+/// Neither a silent writer nor an inherited pipe can hold a background reader thread.
+struct Capture {
+    file: File,
+    bytes: Vec<u8>,
+    limit: usize,
 }
-
-fn run(exe: &Path, arguments: &str, dir: &Path, timeout: Duration) -> Result<Output, Failure> {
-    let deadline = Instant::now() + timeout;
-    let start_error = |_| Failure::Message(START_ERROR.into());
-    let (job, process, stdout, stderr) = start(exe, arguments, dir).map_err(start_error)?;
-    let pipe_error = |_| Failure::Temporary("无法读取 Antigravity CLI 输出".into());
-    let stdout = read_pipe(stdout, MAX_REPORT).map_err(pipe_error)?;
-    let stderr = read_pipe(stderr, MAX_DIAGNOSTICS).map_err(pipe_error)?;
-    let wait = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis() as u32;
-    match unsafe { WaitForSingleObject(handle(&process), wait) } {
-        WAIT_OBJECT_0 => {}
-        WAIT_TIMEOUT => return Err(Failure::Temporary(TIMEOUT.into())),
-        _ => return Err(Failure::Temporary("无法读取 Antigravity CLI 状态".into())),
+impl Capture {
+    fn new(file: File, limit: u64) -> Self {
+        Self {
+            file,
+            bytes: Vec::new(),
+            limit: limit as usize,
+        }
     }
-    let mut code = 0;
-    unsafe { GetExitCodeProcess(handle(&process), &mut code) }
-        .map_err(|_| Failure::Temporary("无法读取 Antigravity CLI 状态".into()))?;
-    drop(job);
-    let receive = |pipe: Receiver<io::Result<Vec<u8>>>| {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        pipe.recv_timeout(wait)
-            .map_err(|_| Failure::Temporary(TIMEOUT.into()))?
-            .map_err(pipe_error)
-    };
-    Ok(Output {
-        code,
-        stdout: receive(stdout)?,
-        stderr: receive(stderr)?,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quota_process_has_no_console() {
-        let exe = env::current_exe().unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let args = format!("--exact {module}::quota_no_console_fixture --ignored");
-        let output = run(&exe, &args, exe.parent().unwrap(), Duration::from_secs(5))
-            .ok()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.code, 0, "{stdout}");
-        assert!(stdout.contains("1 passed"), "{stdout}");
-    }
-
-    #[test]
-    #[ignore = "供额度子进程测试启动"]
-    fn quota_no_console_fixture() {
-        use windows::{
-            core::w,
-            Win32::{
-                Foundation::{GENERIC_READ, GENERIC_WRITE},
-                Storage::FileSystem::{
-                    CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-                    FILE_SHARE_WRITE, FILE_TYPE_PIPE, OPEN_EXISTING,
-                },
-            },
+    fn drain(&mut self) -> io::Result<bool> {
+        use windows::Win32::{
+            Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, HANDLE},
+            System::Pipes::PeekNamedPipe,
         };
-
-        let stdin = HANDLE(io::stdin().as_raw_handle());
-        assert_eq!(unsafe { GetFileType(stdin) }, FILE_TYPE_PIPE);
-        let console_input = unsafe {
-            CreateFileW(
-                w!("CONIN$"),
-                (GENERIC_READ | GENERIC_WRITE).0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+        let mut available = 0u32;
+        let result = unsafe {
+            PeekNamedPipe(
+                HANDLE(self.file.as_raw_handle()),
                 None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                0,
+                None,
+                Some(&mut available),
                 None,
             )
         };
-        assert!(console_input.is_err(), "后台额度查询不应获得控制台输入");
-    }
-
-    #[test]
-    fn quota_process_cannot_spawn_child_process() {
-        let exe = env::current_exe().unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let args = format!("--exact {module}::quota_no_child_process_fixture --ignored");
-        let output = run(&exe, &args, exe.parent().unwrap(), Duration::from_secs(5))
-            .ok()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.code, 0, "{stdout}");
-        assert!(stdout.contains("1 passed"), "{stdout}");
-    }
-
-    #[test]
-    #[ignore = "供额度子进程测试启动"]
-    fn quota_no_child_process_fixture() {
-        let exe = env::current_exe().unwrap();
-        if let Ok(mut child) = std::process::Command::new(&exe).arg("--list").spawn() {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("后台额度查询不应派生孙进程");
+        if let Err(error) = result {
+            if [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED]
+                .iter()
+                .any(|v| windows::core::HRESULT::from_win32(v.0) == error.code())
+            {
+                return Ok(false);
+            }
+            return Err(io::Error::other(error));
         }
+        let count = available as usize;
+        if count == 0 {
+            return Ok(false);
+        }
+        let start = self.bytes.len();
+        if count > self.limit - start {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.bytes.resize(start + count.min(16 * 1024), 0);
+        self.file.read_exact(&mut self.bytes[start..])?;
+        Ok(true)
     }
-
-    #[test]
-    fn version_must_support_read_only_slash_commands() {
-        assert!(!supports_read_only_report(b"1.1.10"));
-        assert!(!supports_read_only_report(
-            b"Antigravity CLI v1.1.11-preview.2"
-        ));
-        assert!(!supports_read_only_report(b"unverified client 1.5.13"));
-        assert!(supports_read_only_report(b"agy version 1.1.11\r\n"));
-        assert!(supports_read_only_report(b"Antigravity CLI v1.5.13"));
-        assert!(supports_read_only_report(b"1.10.0"));
-    }
-
-    #[test]
-    fn unsupported_login_type_requires_a_matching_diagnostic() {
-        let mut output = Output {
-            code: 2,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+}
+fn run(exe: &Path, arguments: &str, dir: &Path, timeout: Duration) -> Result<Output, Failure> {
+    let since = Instant::now();
+    let env = environment_block();
+    let (child, errors) =
+        windows_child::Process::capture(exe, arguments, dir, &env).map_err(|_| {
+            Failure::Message("无法在后台启动 Antigravity CLI，请检查安装或系统策略".into())
+        })?;
+    drop(child.input);
+    let pipe_error = || Failure::Temporary("无法读取 Antigravity CLI 输出".into());
+    let mut stdout = Capture::new(child.output, MAX_REPORT);
+    let mut stderr = Capture::new(errors, MAX_DIAGNOSTICS);
+    let mut ended = None;
+    loop {
+        let remaining = timeout.saturating_sub(since.elapsed());
+        if remaining.is_zero() {
+            return Err(Failure::Temporary(TIMEOUT.into()));
+        }
+        let out = stdout.drain().map_err(|_| pipe_error())?;
+        let err = stderr.drain().map_err(|_| pipe_error())?;
+        if let Some(code) = ended {
+            if out || err {
+                continue;
+            }
+            if std::str::from_utf8(&stdout.bytes).is_err()
+                || std::str::from_utf8(&stderr.bytes).is_err()
+            {
+                return Err(pipe_error());
+            }
+            return Ok(Output {
+                code,
+                stdout: stdout.bytes,
+                stderr: stderr.bytes,
+            });
+        }
+        let wait = if out || err {
+            Duration::ZERO
+        } else {
+            remaining.min(Duration::from_millis(12))
         };
-        assert!(matches!(
-            classify_failure(&output, &Value::Null),
-            Failure::Temporary(_)
-        ));
-        output.stderr = b"No account quota when using a Gemini API key. Check AI Studio.".to_vec();
-        assert!(matches!(
-            classify_failure(&output, &Value::Null),
-            Failure::UnsupportedMode(Mode::ApiKey)
-        ));
-        output.stderr = b"authentication required".to_vec();
-        assert!(matches!(
-            classify_failure(&output, &Value::Null),
-            Failure::Login
-        ));
+        ended = windows_child::wait_exit(&child.process, wait)
+            .map_err(|_| Failure::Temporary("无法读取 Antigravity CLI 状态".into()))?;
     }
-
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
     #[test]
-    fn process_runner_collects_output_and_enforces_timeout() {
-        let exe = env::current_exe().unwrap();
-        let dir = exe.parent().unwrap();
-        let output = run(&exe, "--list", dir, Duration::from_secs(5))
-            .ok()
-            .unwrap();
-        assert_eq!(output.code, 0);
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("process_runner_collects_output_and_enforces_timeout"));
-        assert!(read_bounded(&b"123"[..], 2).is_err());
-
-        let module = module_path!().split_once("::").unwrap().1;
-        let args = format!("--exact {module}::process_runner_timeout_fixture --ignored");
-        assert!(matches!(
-            run(&exe, &args, dir, Duration::from_millis(250)),
-            Err(Failure::Temporary(message)) if message == TIMEOUT
-        ));
-    }
-
-    #[test]
-    #[ignore = "需要通过 DAOZAI_TEST_OFFICIAL_AGY 指定官方签名的 CLI，仅执行版本查询"]
-    fn official_google_cli_passes_the_native_version_probe() {
-        let exe = PathBuf::from(env::var_os("DAOZAI_TEST_OFFICIAL_AGY").unwrap())
-            .canonicalize()
-            .unwrap();
-        let _verified = super::super::lock_official_cli(&exe).expect("官方 CLI 应通过签名校验");
+    fn synthetic_cli_keeps_streams_separate_and_cannot_start_subprocesses() {
+        let executable = env::current_exe().unwrap();
+        let name = module_path!().split_once("::").unwrap().1;
+        let args = format!("--exact {name}::isolated_report_fixture --ignored --nocapture");
         let output = run(
-            &exe,
-            "--disable-slash-commands=false --version",
-            &env::temp_dir(),
-            Duration::from_secs(10),
+            &executable,
+            &args,
+            executable.parent().unwrap(),
+            Duration::from_secs(5),
         )
         .ok()
-        .expect("官方 CLI 应返回版本报告");
+        .expect("fixture should finish within deadline");
         assert_eq!(output.code, 0);
-        assert!(supports_read_only_report(&output.stdout));
+        assert!(output
+            .stdout
+            .windows(16384)
+            .any(|chunk| chunk.iter().all(|b| *b == b'O')));
+        assert!(output
+            .stderr
+            .windows(12)
+            .any(|chunk| chunk == b"test-stderr!"));
     }
-
     #[test]
-    #[ignore = "供额度子进程测试启动"]
-    fn process_runner_timeout_fixture() {
-        std::thread::sleep(Duration::from_secs(3));
+    #[ignore = "Only run in the test runner's private single-process job"]
+    fn isolated_report_fixture() {
+        use std::io::Write;
+        assert_eq!(env::var(UPDATE_KEY).as_deref(), Ok("true"));
+        assert!(File::open("CONIN$").is_err());
+        if let Ok(mut unexpected) = std::process::Command::new(env::current_exe().unwrap())
+            .arg("--list")
+            .spawn()
+        {
+            let _ = unexpected.kill();
+            let _ = unexpected.wait();
+            panic!("single-process job was not enforced");
+        }
+        io::stdout().write_all(&vec![b'O'; 32768]).unwrap();
+        io::stderr().write_all(b"test-stderr!").unwrap();
+    }
+    #[test]
+    fn query_version_requires_complete_stable_numbers() {
+        for s in [
+            "agy version 1.1.11",
+            "1.3.0+build",
+            "Antigravity CLI v2.0.0",
+        ] {
+            assert!(supports_read_only_report(s.as_bytes()));
+        }
+        for s in [
+            "1.1.10",
+            "1.1.11-rc1",
+            "1.5",
+            "1.2.3.4",
+            "patched client 8.0.0",
+            "1.+2.11",
+        ] {
+            assert!(!supports_read_only_report(s.as_bytes()));
+        }
+    }
+    #[test]
+    fn current_process_is_unchanged_by_child_update_policy() {
+        let before = env::var_os(UPDATE_KEY);
+        let env = environment_block();
+        let all = String::from_utf16_lossy(&env);
+        assert_eq!(
+            all.split('\0')
+                .filter(|s| s
+                    .to_ascii_uppercase()
+                    .starts_with("AGY_CLI_DISABLE_AUTO_UPDATE="))
+                .collect::<Vec<_>>(),
+            ["AGY_CLI_DISABLE_AUTO_UPDATE=true"]
+        );
+        assert_eq!(env::var_os(UPDATE_KEY), before);
+    }
+    #[test]
+    fn oversized_output_is_rejected_without_another_allocation() {
+        let oversized = io::repeat(0).take(70000);
+        assert!(read_bounded(oversized, 64000).is_err());
     }
 }

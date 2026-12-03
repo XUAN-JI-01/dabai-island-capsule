@@ -29,11 +29,13 @@ impl Sampler {
         Self { selection, wake }
     }
 
-    pub fn set_points(&self, points: Vec<(i32, i32)>) {
+    pub fn set_points(&self, points: impl AsRef<[Point]>) {
+        let points = points.as_ref();
         let mut selection = self.selection.lock().unwrap_or_else(|e| e.into_inner());
         let wake = selection.points.is_empty() != points.is_empty();
-        if selection.points != points {
-            selection.points = points;
+        if selection.points.as_slice() != points {
+            selection.points.clear();
+            selection.points.extend_from_slice(points);
             if wake {
                 let _ = self.wake.try_send(());
             }
@@ -55,13 +57,10 @@ fn observe(
     mut read: impl FnMut(&[Point]) -> Option<Color>,
 ) {
     // Closing the only sender releases either wait immediately when the theme changes.
+    let mut points = Vec::new();
     while changes.recv().is_ok() {
         loop {
-            let points = selection
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .points
-                .clone();
+            points.clone_from(&selection.lock().unwrap_or_else(|e| e.into_inner()).points);
             if points.is_empty() {
                 break;
             }
@@ -95,14 +94,13 @@ fn desktop_color(points: &[Point]) -> Option<Color> {
     if dc.0.is_null() {
         return None;
     }
-    let pixels: Vec<_> = points
-        .iter()
-        .filter_map(|&(x, y)| colorref(unsafe { GetPixel(dc, x, y) }.0))
-        .collect();
+    let sampled = crate::glass::estimate_pixels(points.iter().filter_map(|&(x, y)| {
+        colorref(unsafe { GetPixel(dc, x, y) }.0)
+    }));
     unsafe {
         let _ = ReleaseDC(None, dc);
     }
-    crate::glass::backdrop_estimate(&pixels)
+    sampled
 }
 
 #[cfg(test)]

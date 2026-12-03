@@ -6,6 +6,10 @@
 小唐的Token、轻九九九、AsamiAkito、flyl1u、Javis603 和 Lucide 贡献者。
 项目及其适用部分的 MIT 版权声明和许可全文见随附 LICENSE。
 
+歌词排版使用 Unicode 15.0.0 字符数据库中的双向类别与表现形式数据。
+Copyright © 1991–2026 Unicode, Inc. 本文所附 UNICODE LICENSE V3 同样适用于这些数据。
+https://www.unicode.org/license.txt
+
 Google Antigravity 品牌标识
 
 功能导航图标采用 Lucide（https://lucide.dev），完整 ISC 与 Feather MIT 许可见 assets/desk-lucide/LICENSE。
@@ -61997,7 +62001,7 @@ https://github.com/microsoft/microsoft-ui-xaml/blob/a4e0218c82ab895523b28e6b3201
     SOFTWARE
 
 Microsoft Fluent UI System Icons
-设置侧栏使用微软 Fluent System Icons。部分单色图标在本项目中着色。
+设置侧栏采用微软 Fluent System Icons 的 24 单位彩色矢量图标，Windows 对比度主题优先使用系统符号。
 https://github.com/microsoft/fluentui-system-icons/tree/a3de63245b4fa49c30e20d9838593a105affe774
 
 MIT License

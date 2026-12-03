@@ -12,10 +12,8 @@ use std::{
 };
 mod brightness;
 use brightness::{Brightness, BrightnessDevice, Screen};
+mod proxy;
 
-#[cfg(windows)]
-#[path = "control_page/clash.rs"]
-mod clash;
 #[cfg(windows)]
 #[path = "control_page/windows.rs"]
 mod native;
@@ -31,13 +29,6 @@ mod native {
     }
     pub(super) fn brightness(_: &[Screen], _: Option<(&[String], u8)>) -> Reading<Vec<BrightnessDevice>> {
         Reading::new(Vec::new())
-    }
-}
-#[cfg(not(windows))]
-mod clash {
-    use super::*;
-    pub(super) fn inspect(_: Option<Mode>) -> Reading<Proxy> {
-        Reading::new(Proxy::Absent)
     }
 }
 
@@ -75,28 +66,6 @@ impl RadioState {
             Self::Unknown => "不可用",
         }
     }
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
-    Rule,
-    Global,
-    Direct,
-}
-impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Rule => "规则",
-            Self::Global => "全局",
-            Self::Direct => "直连",
-        }
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-enum Proxy {
-    #[default]
-    Absent,
-    Offline,
-    Mode(Mode),
 }
 
 struct Reading<T> {
@@ -170,15 +139,26 @@ impl<T: Send + 'static> Worker<T> {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     radios: Worker<[RadioState; 2]>,
     brightness: Brightness,
-    proxy: Worker<Proxy>,
+    proxy: Worker<proxy::View>,
+    proxy_preference: Option<proxy::Client>,
     switching_radio: Option<usize>,
     slider_preview: [Option<u8>; 2],
     #[cfg(test)]
     fixture: bool,
+}
+impl Default for State {
+    fn default() -> Self {
+        #[cfg(all(windows, not(test)))]
+        proxy::resume();
+        Self {
+            radios: Default::default(), brightness: Default::default(), proxy: Default::default(),
+            proxy_preference: None, switching_radio: None, slider_preview: [None; 2],
+            #[cfg(test)] fixture: false,
+        }
+    }
 }
 impl State {
     #[cfg(test)]
@@ -191,11 +171,7 @@ impl State {
         s.brightness.worker.value = devices.iter().map(|&(id, label, value, software)| BrightnessDevice {
             id: id.into(), label: label.into(), value, software, error: None,
         }).collect();
-        s.proxy.value = if clash {
-            Proxy::Mode(Mode::Rule)
-        } else {
-            Proxy::Absent
-        };
+        if clash { s.proxy.value = proxy::View::preview(); }
         s
     }
     fn refresh(&mut self, ctx: &egui::Context, displays: &[Display]) {
@@ -215,7 +191,8 @@ impl State {
             self.radios.run(ctx, false, || Reading::new(native::radios()));
         }
         if self.proxy.due(RADIO_POLL) {
-            self.proxy.run(ctx, false, || clash::inspect(None));
+            let preferred = self.proxy_preference;
+            self.proxy.run(ctx, false, move || proxy::inspect(preferred, None));
         }
         ctx.request_repaint_after(RADIO_POLL);
     }
@@ -260,13 +237,14 @@ impl State {
         }
         self.brightness.queue_write(ctx, ids, value);
     }
-    fn mode(&mut self, ctx: &egui::Context, mode: Mode) {
+    fn system_proxy(&mut self, ctx: &egui::Context, change: proxy::Change) {
         #[cfg(test)]
         if self.fixture {
-            self.proxy.value = Proxy::Mode(mode);
+            self.proxy.value.switch = Some(proxy::Switch::Ready { endpoint: change.endpoint, on: change.on });
             return;
         }
-        self.proxy.run(ctx, true, move || clash::inspect(Some(mode)));
+        self.proxy_preference = Some(change.client);
+        self.proxy.run(ctx, true, move || proxy::inspect(Some(change.client), Some(change)));
     }
 }
 
@@ -335,6 +313,13 @@ fn open_settings(cmds: &mut Vec<Cmd>, uri: &str) {
     cmds.push(Cmd::Open(uri.into()));
 }
 
+fn switch_track(c: &Card, x: f32, cy: f32, on: bool, enabled: bool) {
+    let tint = if !enabled { theme::DIM } else if on { ACCENT } else { theme::GRAY };
+    c.stroke(x, cy - 7.5, 26.0, 15.0, 7.5, 1.0, tint);
+    if on { c.fill(x, cy - 7.5, 26.0, 15.0, 7.5, tint); }
+    c.circle(x + if on { 19.5 } else { 6.5 }, cy, 4.4, if on { theme::BLUE_DEEP } else { tint });
+}
+
 fn radio_tile(
     c: &Card,
     index: usize,
@@ -393,17 +378,7 @@ fn radio_tile(
         tint,
     );
     if state.target().is_some() {
-        c.stroke(x + 92.0, y + 14.0, 26.0, 15.0, 7.5, 1.0, tint);
-        if on {
-            c.fill(x + 92.0, y + 14.0, 26.0, 15.0, 7.5, ACCENT);
-        }
-        let spot = if on { 13.0 } else { 0.0 };
-        c.circle(
-            x + 98.5 + spot,
-            y + 21.5,
-            4.4,
-            if on { theme::BLUE_DEEP } else { tint },
-        );
+        switch_track(c, x + 92.0, y + 21.5, on, !busy);
     } else {
         c.seg((x + 101.0, y + 21.5), (x + 110.0, y + 21.5), 1.3, theme::DIM);
     }
@@ -635,63 +610,47 @@ impl State {
         ) {
             state.set_brightness(ctx, selected, v);
         }
-        if state.proxy.value != Proxy::Absent {
+        if let (Some(client), Some(status)) = (state.proxy.value.selected, state.proxy.value.switch) {
             c.seg((36.0, 190.0), (383.0, 190.0), 1.0, Color32::from_white_alpha(21));
-            repaint_text(c, 38.0, 209.0, "Clash Verge", 12.0, W::Semibold, theme::WHITE);
-            if let Proxy::Mode(current) = state.proxy.value {
-                for (i, mode) in [Mode::Rule, Mode::Global, Mode::Direct].into_iter().enumerate() {
-                    let x = 222.0 + 54.0 * i as f32;
-                    let r = c.hit(x, 197.0, 50.0, 24.0, ("verge-mode", i));
-                    r.widget_info(|| {
-                        WidgetInfo::selected(
-                            WidgetType::RadioButton,
-                            !state.proxy.writing,
-                            mode == current,
-                            mode.label(),
-                        )
-                    });
-                    c.fill(
-                        x,
-                        197.0,
-                        50.0,
-                        24.0,
-                        5.0,
-                        Color32::from_white_alpha(if current == mode {
-                            35
-                        } else if r.hovered() {
-                            25
-                        } else {
-                            12
-                        }),
-                    );
-                    c.centered_text(
-                        x + 25.0,
-                        209.0,
-                        mode.label(),
-                        11.0,
-                        if current == mode { W::Semibold } else { W::Regular },
-                        if current == mode { ACCENT } else { theme::GRAY },
-                        H::Center,
-                    );
-                    if c.live && r.clicked() && current != mode && !state.proxy.writing {
-                        state.mode(ctx, mode);
-                    }
+            repaint_text(c, 38.0, 209.0, "系统代理", 12.0, W::Semibold, theme::WHITE);
+            let another = state.proxy.value.next();
+            let source = c.fit(client.name(), 11.0, W::Regular, 125.0);
+            repaint_text(c, 101.0, 209.0, &source, 11.0, W::Regular, theme::GRAY);
+            if let Some(next) = another {
+                let right = 101.0 + c.text_w(&source, 11.0, W::Regular);
+                crate::desk_ui::icon(c, "chevron-right", right + 2.0, 203.5, 11.0, theme::GRAY);
+                let select = c.hit(96.0, 194.0, right - 80.0, 30.0, "system-proxy-client")
+                    .on_hover_text(format!("切换到 {}", next.name()));
+                select.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !state.proxy.writing, "切换代理客户端"));
+                if select.has_focus() { c.stroke(96.0, 195.0, right - 80.0, 28.0, 4.0, 1.0, ACCENT); }
+                if c.live && select.clicked() && !state.proxy.writing {
+                    state.proxy_preference = Some(next);
+                    state.proxy.run(ctx, true, move || proxy::inspect(Some(next), None));
                 }
-            } else {
-                c.centered_text(
-                    375.0,
-                    209.0,
-                    "本机控制器未连接",
-                    10.5,
-                    W::Regular,
-                    theme::GRAY,
-                    H::Right,
-                );
+            }
+            let on = matches!(status, proxy::Switch::Ready { on: true, .. });
+            let enabled = matches!(status, proxy::Switch::Ready { .. }) && !state.proxy.writing;
+            let (label, hint) = match status {
+                _ if state.proxy.writing => ("切换中", "正在确认 Windows 代理状态"),
+                proxy::Switch::Ready { on: true, .. } => ("已开启", "关闭此客户端的 Windows 系统代理"),
+                proxy::Switch::Ready { on: false, .. } => ("已关闭", "启用此客户端的 Windows 系统代理"),
+                proxy::Switch::Locked(reason) => (reason, reason),
+            };
+            c.centered_text(341.0, 209.0, &c.fit(label, 10.5, W::Regular, 105.0), 10.5, W::Regular,
+                if on { ACCENT } else { theme::GRAY }, H::Right);
+            let toggle = c.hit(345.0, 194.0, 38.0, 30.0, "enable-system-proxy").on_hover_text(hint);
+            toggle.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, format!("启用 {} 的系统代理", client.name())));
+            if toggle.has_focus() { c.stroke(345.0, 195.0, 38.0, 28.0, 5.0, 1.0, ACCENT); }
+            switch_track(c, 351.0, 209.0, on, enabled);
+            if let proxy::Switch::Ready { endpoint, .. } = status {
+                if c.live && enabled && toggle.clicked() {
+                    state.system_proxy(ctx, proxy::Change { client, endpoint, on: !on });
+                }
             }
         }
         let brightness_notice = state.brightness.notice(selected);
         if let Some(error) = state.radios.error.or(brightness_notice.as_deref()).or(state.proxy.error) {
-            let y = if state.proxy.value == Proxy::Absent { 205.0 } else { 232.0 };
+            let y = if state.proxy.value.selected.is_none() { 205.0 } else { 232.0 };
             repaint_text(c, 36.0, y, &c.fit(error, 10.0, W::Regular, 345.0), 10.0, W::Regular, theme::GRAY);
         }
         false
@@ -782,12 +741,14 @@ mod tests {
         assert_eq!(h.state.radios.value, [RadioState::Off, RadioState::Off]);
         h.click(269.0, 88.0);
         assert_eq!(h.state.radios.value, [RadioState::Off, RadioState::On]);
-        h.click(298.0, 208.0);
-        assert_eq!(h.state.proxy.value, Proxy::Mode(Mode::Global));
-        h.state.proxy.value = Proxy::Absent;
+        h.click(365.0, 208.0);
+        assert!(matches!(h.state.proxy.value.switch, Some(proxy::Switch::Ready { on: true, .. })));
+        h.click(365.0, 208.0);
+        assert!(matches!(h.state.proxy.value.switch, Some(proxy::Switch::Ready { on: false, .. })));
+        h.state.proxy.value = proxy::View::default();
         h.frame(vec![]);
-        assert!(h.click(298.0, 208.0).is_empty());
-        assert_eq!(h.state.proxy.value, Proxy::Absent);
+        assert!(h.click(365.0, 208.0).is_empty());
+        assert_eq!(h.state.proxy.value, proxy::View::default());
         assert!(
             h.state.radios.task.is_none() && h.state.brightness.worker.task.is_none() && h.state.proxy.task.is_none()
         );
@@ -902,9 +863,9 @@ mod tests {
         let screens = crate::display_layout::connected();
         let devices = screens.iter().map(|d| Screen::from_display(d, screens.len() == 1)).collect::<Vec<_>>();
         let brightness = native::brightness(&devices, None).value;
-        let proxy = clash::inspect(None).value;
+        let proxy = proxy::inspect(None, None).value;
         eprintln!(
-            "WLAN {:?}, Bluetooth {:?}, physical displays {}, brightness available {}, Clash {:?}",
+            "WLAN {:?}, Bluetooth {:?}, physical displays {}, brightness available {}, system proxy {:?}",
             radios[0],
             radios[1],
             brightness.len(), brightness.iter().filter(|d| d.value.is_some()).count(),

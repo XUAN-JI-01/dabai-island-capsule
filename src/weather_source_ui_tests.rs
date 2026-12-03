@@ -199,8 +199,18 @@ fn qweather_configuration_site_opens_developer_console(){
 fn qweather_source_card_shows_account_free_quota_separately_from_local_usage(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=fixture(SettingsTheme::Dark);qweather_data_fixture(&mut h);h.app.weather_source.config_open=false;
     for _ in 0..3{draw(&mut h,vec![],egui::vec2(740.0,1200.0),1.0);}
-    let text=h.shapes.iter().filter_map(|s|if let egui::Shape::Text(t)=&s.shape{Some(t.galley.text())}else{None}).collect::<Vec<_>>().join("\n");
-    assert!(text.contains("本机本月已请求")&&text.contains("免费额度 50,000 次"));assert!(!text.contains("5,000"),"来源卡不能把本机保护值写成账号免费额度");
+    let rendered_quota=|h:&H| h.shapes.iter().filter_map(|s|match &s.shape {
+        egui::Shape::Text(t) if s.clip_rect.intersects(t.visual_bounding_rect())=>Some(t.galley.text()), _=>None
+    }).collect::<Vec<_>>().join("\n");
+    let mut text=rendered_quota(&h);
+    for step in 0..18 {
+        let mouse=egui::Event::PointerMoved(Pos2::new(490.0,990.0));
+        let mut events=vec![mouse];
+        if step==0 {events.push(egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.0,-360.0),modifiers:Default::default()});}
+        draw(&mut h,events,egui::vec2(740.0,1200.0),1.0);
+        text.push_str(&rendered_quota(&h));
+    }
+    assert!(text.contains("本机本月已请求")&&text.contains("免费额度 50,000 次"),"应可在天气页滚动查看本机用量和账号额度");assert!(!text.contains("5,000"),"来源卡不能把本机保护值写成账号免费额度");
 }
 
 #[test]

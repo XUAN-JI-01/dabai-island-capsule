@@ -5,11 +5,10 @@ mod reply_files;
 use crate::agent_bridge::{Agent, Event, Stage};
 use std::{
     collections::HashMap,
-    ffi::{c_char, c_int, c_void, CStr, CString},
+    ffi::{CStr, CString},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    ptr,
     sync::mpsc,
     time::Duration,
 };
@@ -20,72 +19,11 @@ pub(crate) struct Observation {
     pub notify: bool,
 }
 
-#[link(name = "winsqlite3", kind = "raw-dylib")]
-extern "C" {
-    fn sqlite3_open_v2(
-        name: *const c_char,
-        db: *mut *mut c_void,
-        flags: c_int,
-        vfs: *const c_char,
-    ) -> c_int;
-    fn sqlite3_close(db: *mut c_void) -> c_int;
-    fn sqlite3_exec(
-        db: *mut c_void,
-        sql: *const c_char,
-        row: Option<
-            unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-        >,
-        data: *mut c_void,
-        error: *mut *mut c_char,
-    ) -> c_int;
-}
-
 fn metadata<const N:usize>(path: &Path, sql: &CStr) -> Option<Vec<[String; N]>> {
-    let mut rows = Vec::new();
-    if !path.is_file() {
-        return Some(rows);
-    }
-    let Ok(name) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return Some(rows);
-    };
-    unsafe extern "C" fn row<const N:usize>(
-        data: *mut c_void,
-        n: c_int,
-        values: *mut *mut c_char,
-        _: *mut *mut c_char,
-    ) -> c_int {
-        if n == N as c_int && !values.is_null() {
-            let values = unsafe { std::slice::from_raw_parts(values, N) };
-            let strings = std::array::from_fn(|i| {
-                if values[i].is_null() {
-                    String::new()
-                } else {
-                    unsafe { CStr::from_ptr(values[i]) }
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            });
-            unsafe { &mut *data.cast::<Vec<[String; N]>>() }.push(strings);
-        }
-        0
-    }
-    let ok = unsafe {
-        let mut db = ptr::null_mut();
-        let opened = sqlite3_open_v2(name.as_ptr(), &mut db, 1, ptr::null()) == 0;
-        let ok = opened && sqlite3_exec(
-                db,
-                sql.as_ptr(),
-                Some(row::<N>),
-                (&mut rows as *mut Vec<[String; N]>).cast(),
-                ptr::null_mut(),
-            ) == 0;
-        if !db.is_null() {
-            sqlite3_close(db);
-        }
-        ok
-    };
-    ok.then_some(rows)
+    crate::windows_metadata::rows(path, sql, &[])
 }
+#[cfg(test)]
+use {crate::windows_metadata::{sqlite3_open_v2,sqlite3_close,sqlite3_exec},std::ptr};
 
 fn workspace(cwd: &str) -> String {
     cwd.trim_end_matches(['/', '\\'])

@@ -42,6 +42,7 @@ impl ReadbackRegion {
 /// from where we can pull it back
 /// to the cpu.
 pub struct CaptureState {
+    last_capture: web_time::Instant,
     available_buffer: Arc<Mutex<Option<wgpu::Buffer>>>,
     pub texture: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
@@ -88,6 +89,7 @@ impl CaptureState {
         let (texture, bind_group) = Self::create_texture(device, surface_texture, &bind_group_layout);
 
         Self {
+            last_capture: web_time::Instant::now(),
             available_buffer: Default::default(),
             texture,
             pipeline,
@@ -133,8 +135,32 @@ impl CaptureState {
         self.in_flight.load(Ordering::Acquire) < MAX_READBACKS_IN_FLIGHT
     }
 
+    /// Releases the completed screenshot pipeline and readback buffer after an idle burst.
+    /// GPU frames already submitted and the normal presentation surface have separate owners.
+    pub fn release_after_idle(slot: &mut Option<Self>, now: web_time::Instant) -> bool {
+        let Some(state) = slot.as_mut() else { return false; };
+        const RETENTION: std::time::Duration = std::time::Duration::from_secs(30);
+        const LARGE: u64 = 512 * 1024;
+        if now.saturating_duration_since(state.last_capture) < RETENTION
+            || state.in_flight.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let texture_bytes = u64::from(state.texture.width()) * u64::from(state.texture.height()) * 4;
+        if texture_bytes < LARGE && state.available_buffer.lock().unwrap().as_ref()
+            .is_none_or(|buffer| buffer.size() < LARGE)
+        {
+            // Revisit a small warm cache only at the next idle interval.
+            state.last_capture = now;
+            return false;
+        }
+        *slot = None;
+        true
+    }
+
     /// Updates the [`CaptureState`] if the size of the surface texture has changed
     pub fn update(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
+        self.last_capture = web_time::Instant::now();
         if self.texture.size() != texture.size() {
             let (new_texture, bind_group) =
                 Self::create_texture(device, texture, &self.pipeline.get_bind_group_layout(0));
@@ -279,8 +305,8 @@ impl CaptureState {
         };
         in_flight.fetch_add(1, Ordering::AcqRel);
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
             if let Err(err) = result {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
                 log::error!("Failed to map buffer for reading: {:?}", err);
                 return;
             }
@@ -289,6 +315,7 @@ impl CaptureState {
             let pixels = capture_pixels(&buffer_slice.get_mapped_range(), padding, bgra);
             buffer.unmap();
             *available.lock().unwrap() = Some(buffer);
+            in_flight.fetch_sub(1, Ordering::AcqRel);
 
             if let (Some(region), [request]) = (region, data.as_mut_slice()) {
                 *request = UserData::new(region);

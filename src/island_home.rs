@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::dabai_gestures as gestures;
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 pub(crate) struct Shortcut { pub label:String, pub target:PathBuf }
 
 pub(crate) fn defaults()->Vec<Shortcut>{
@@ -111,7 +111,7 @@ impl App {
         let pose = self.dabai.home.portrait.get_or_insert_with(Default::default)
             .sample(self.t, face, look, held, animate);
         let dark_ink = self.island_palette().is_some_and(|palette| palette.ink[0] < 128);
-        crate::dabai_face::in_rect(c, rect, pose.from, pose.face, pose.mix, self.t, dark_ink, pose.gaze, pose.press);
+        crate::dabai_face::in_rect(c, rect, pose.from, pose.face, pose.mix, self.t, dark_ink, pose.gaze, pose.press, self.pet.music_eyes());
         if pose.moving {
             gestures::repaint_motion(c);
         }
@@ -203,7 +203,7 @@ impl App {
                         let grip = crate::dabai_settings::reorder_grip(ui, hint);
                         grip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(),
                             format!("{} · {hint}", app.label)));
-                        if let Some(to) = shortcut_keyboard_destination(ui, &grip, index, count, refocus) {
+                        if let Some(to) = crate::dabai_settings::reorder_keyboard_destination(ui, &grip, index, count, refocus) {
                             reorder = Some((index, to));
                             self.dabai.home.focus_after_reorder = Some(grip.id);
                             ui.ctx().request_repaint();
@@ -266,26 +266,6 @@ impl App {
             self.dabai.home.feedback = crate::tr!("列表中已有的应用已跳过。", "Apps already in the list were skipped.").into();
         }
     }
-}
-
-fn shortcut_keyboard_destination(
-    ui: &egui::Ui, grip: &egui::Response, index: usize, count: usize, refocus: Option<egui::Id>,
-) -> Option<usize> {
-    if grip.clicked() { grip.request_focus(); }
-    if !grip.has_focus() { return None; }
-    if grip.gained_focus() || refocus == Some(grip.id) { grip.scroll_to_me(None); }
-    let stroke = egui::Stroke::new(1.5, crate::settings_theme::accent(ui.ctx()));
-    ui.painter().rect_stroke(grip.rect.shrink(1.0), 4.0, stroke, egui::StrokeKind::Inside);
-    ui.input_mut(|i| {
-        if i.pointer.primary_down() { return None; }
-        if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp) {
-            Some(index.saturating_sub(1))
-        } else if i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown) {
-            Some((index + 1).min(count - 1))
-        } else {
-            None
-        }
-    })
 }
 
 /// Give a new or unavailable shortcut a recognizable shell glyph while Explorer loads its icon.
