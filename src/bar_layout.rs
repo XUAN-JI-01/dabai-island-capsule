@@ -10,8 +10,8 @@ pub(crate) const WEATHER_WIDTH: f32 = 38.0;
 macro_rules! resident_slots {
     ($($name:ident = $id:literal => $width:expr),+ $(,)?) => {
         $(pub(crate) const $name: usize = $id;)+
-        const WIDTHS: [f32; 14] = {
-            let mut widths = [0.0; 14];
+        const WIDTHS: [f32; 15] = {
+            let mut widths = [0.0; 15];
             $(widths[$id] = $width;)+
             widths
         };
@@ -23,6 +23,7 @@ resident_slots! {
     WEATHER = 5 => WEATHER_WIDTH, MUSIC = 6 => 14.0, FOCUS = 7 => crate::focus_bar::WIDTH,
     BELL = 8 => 20.0, PET = 9 => 34.0, PERFORMANCE = 10 => 0.0,
     BLUETOOTH = 11 => 0.0, AGENT_TITLE = 12 => 0.0, PAYROLL = 13 => 0.0,
+    SECOND_WIRELESS = 14 => 0.0,
 }
 
 pub(crate) fn quota_slot(position: usize) -> usize {
@@ -34,6 +35,16 @@ pub(crate) fn quota_slot(position: usize) -> usize {
     }
 }
 
+pub(crate) fn quota_position(slot: usize) -> Option<usize> {
+    match slot {
+        QUOTA => Some(0),
+        SECOND_QUOTA => Some(1),
+        THIRD_QUOTA => Some(2),
+        i if i >= WIDTHS.len() => Some(i - WIDTHS.len() + 3),
+        _ => None,
+    }
+}
+
 pub(crate) const DEFAULT_ORDER: [usize; 9] = [
     BATTERY, PET, CLOCK, WEATHER, QUOTA, MUSIC, FOCUS, PERFORMANCE, BLUETOOTH,
 ];
@@ -41,18 +52,84 @@ pub(crate) const DEFAULT_ORDER: [usize; 9] = [
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ResidentItem {
     Builtin(usize),
+    Account(String),
+    Jimeng,
+    Wireless(String),
     Plugin(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResidentKey<'a> { Builtin(usize), Account(&'a str), Jimeng, Wireless(&'a str), Plugin(&'a str) }
+
+impl ResidentKey<'_> {
+    pub(crate) fn owned(self) -> ResidentItem { match self {
+        Self::Builtin(s) => ResidentItem::Builtin(s), Self::Jimeng => ResidentItem::Jimeng,
+        Self::Account(k) => ResidentItem::Account(k.into()), Self::Wireless(k) => ResidentItem::Wireless(k.into()),
+        Self::Plugin(k) => ResidentItem::Plugin(k.into()),
+    }}
+    pub(crate) fn rank(self, saved: &[ResidentItem]) -> usize {
+        let legacy = match self {
+            Self::Account(_) | Self::Jimeng => Some(QUOTA),
+            Self::Wireless(_) => Some(BLUETOOTH), _ => None,
+        };
+        let index = saved.iter().position(|item| item.as_key() == self)
+            .or_else(|| legacy.and_then(|group| saved.iter().position(|item| item == &ResidentItem::Builtin(group))));
+        index.map_or_else(|| saved.len().saturating_sub(1) * 2, |i| i * 2 + 1)
+    }
+}
+
 impl ResidentItem {
+    pub(crate) fn as_key(&self) -> ResidentKey<'_> { match self {
+        Self::Builtin(s) => ResidentKey::Builtin(*s), Self::Jimeng => ResidentKey::Jimeng,
+        Self::Account(k) => ResidentKey::Account(k), Self::Wireless(k) => ResidentKey::Wireless(k),
+        Self::Plugin(k) => ResidentKey::Plugin(k),
+    }}
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Builtin(slot) => slot.to_string(),
+            Self::Account(id) => format!("account:{id}"),
+            Self::Jimeng => "jimeng".into(),
+            Self::Wireless(id) => format!("wireless:{id}"),
             Self::Plugin(id) => format!("plugin:{id}"),
         }
     }
 
+    /// A previous release can still use the relative positions of its nine built-in groups.
+    pub(crate) fn legacy_order(entries: &[Self]) -> Vec<String> {
+        let mut keys = Vec::new();
+        for item in entries {
+            let key = match item {
+                Self::Builtin(slot) if DEFAULT_ORDER.contains(slot) => slot.to_string(),
+                Self::Account(_) | Self::Jimeng => QUOTA.to_string(),
+                Self::Wireless(_) => BLUETOOTH.to_string(),
+                Self::Plugin(id) if !id.contains([',', '\r', '\n']) => item.key(),
+                _ => continue,
+            };
+            if !keys.contains(&key) { keys.push(key); }
+        }
+        keys
+    }
+
     pub(crate) fn parse_order(value: &str) -> Vec<Self> {
+        if value.starts_with('[') {
+            let Some(keys) = serde_json::from_str::<Vec<String>>(value).ok() else { return Vec::new() };
+            let mut items = Vec::with_capacity(keys.len());
+            for raw in keys {
+                let parsed = match raw.split_once(':') {
+                    Some(("account", key)) if !key.is_empty() => Self::Account(key.into()),
+                    Some(("wireless", key)) if !key.is_empty() => Self::Wireless(key.into()),
+                    Some(("plugin", key)) if !key.is_empty() => Self::Plugin(key.into()),
+                    None if raw == "jimeng" => Self::Jimeng,
+                    None => match raw.parse::<usize>() {
+                        Ok(i) if DEFAULT_ORDER.contains(&i) || [BELL, AGENT_TITLE, PAYROLL].contains(&i) => Self::Builtin(i),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                if !items.contains(&parsed) { items.push(parsed); }
+            }
+            return items;
+        }
         fn decode(csv: &str) -> Option<Vec<ResidentItem>> {
             let mut result = Vec::with_capacity(DEFAULT_ORDER.len());
             let mut seen = 0u16;
@@ -175,6 +252,7 @@ impl Layout {
     pub fn add_performance(&mut self,width:f32) {
         self.append_slot(PERFORMANCE, width);
     }
+    #[cfg(test)]
     pub fn append_bluetooth(&mut self,width:f32){
         self.append_slot(BLUETOOTH,width);
     }
@@ -182,6 +260,7 @@ impl Layout {
         let extra=width+GROUP_GAP;for x in self.x.iter_mut().flatten(){*x-=extra/2.0;}
         self.width+=extra;self.widths[slot]=width;self.x[slot]=Some(self.width/2.0-16.0-width/2.0);
     }
+    #[cfg(test)]
     pub(crate) fn pinned_slots(&self) -> std::ops::Range<usize> {
         (WIDTHS.len() + self.quotas.saturating_sub(3))..self.x.len()
     }
@@ -220,6 +299,7 @@ impl Layout {
         self.width=(self.width-removed).max(96.0);
         for x in self.x.iter_mut().flatten() {*x+=if *x<center {removed/2.0}else{-removed/2.0};}
     }
+    #[cfg(test)]
     pub fn reorder(&mut self,order:&[usize]) {
         if order.is_empty() { return; }
         let mut left = self.x.iter().zip(&self.widths)
@@ -237,6 +317,17 @@ impl Layout {
         }
         if let Some(index) = tail { self.position_group(order[index], &mut left); }
     }
+    /// The supplied slots are individual visible items, including individual accounts and devices.
+    pub(crate) fn place_individually(&mut self, order: &[usize]) {
+        let mut left = self.x.iter().zip(&self.widths)
+            .filter_map(|(x, w)| x.map(|p| p - *w * 0.5)).fold(f32::INFINITY, f32::min);
+        for &slot in order {
+            let w = self.widths[slot];
+            self.x[slot] = Some(left + w * 0.5);
+            left += w + GROUP_GAP;
+        }
+    }
+    #[cfg(test)]
     fn position_group(&mut self, slot: usize, left: &mut f32) {
         if self.x.get(slot).copied().flatten().is_none() { return; }
         if slot != QUOTA {

@@ -273,9 +273,9 @@ impl AmountRoll {
         }
         if returning || !motion {self.previous.clear();}
         if self.previous.is_empty(){return 1.0;}
-        let progress=((time-self.changed)/0.24).clamp(0.,1.) as f32;
+        let progress=crate::paint::digit_roll_progress(time-self.changed);
         if progress>=1.0{self.previous.clear();}
-        crate::anim::ease_out_cubic(progress)
+        progress
     }
     fn draw(&self,c:&Card,progress:f32) {
         let cy=75.0;
@@ -366,8 +366,13 @@ impl App {
             }
         }
     }
-    fn payroll_pin_text(&self) -> String {
-        self.payroll.value.pin_text(self.settings.dabai.payroll.display,Local::now().timestamp())
+    fn payroll_pin_readout(&self) -> (&'static str, String) {
+        let display = self.settings.dabai.payroll.display;
+        let text = self.payroll.value.pin_text(display, Local::now().timestamp());
+        let key = if display == 3 { "resident-payday" }
+            else if text.starts_with('¥') { "resident-earnings" }
+            else { "resident-shift-countdown" };
+        (key, text)
     }
     pub(crate) fn payroll_pin_width(&self, ctx: &egui::Context) -> f32 {
         self.payroll.value.pin_width(ctx,self.settings.dabai.payroll.display)
@@ -376,10 +381,11 @@ impl App {
         let left = x - width / 2.0;
         // The SVG viewBox includes a one-point transparent inset on the left.
         crate::desk_ui::icon(c, "coins", left-1.0, crate::paint::RESIDENT_CENTER_Y-7.0, 14.0, ACCENT);
-        c.resident_value(
+        let (key, text) = self.payroll_pin_readout();
+        c.rolling(key).resident_value(
             left + width,
             crate::paint::RESIDENT_CENTER_Y,
-            &self.payroll_pin_text(),
+            &text,
             theme::WHITE,
             H::Right,
         );
@@ -392,9 +398,9 @@ impl App {
     }
     pub(crate) fn payroll_side(&mut self, c: &Card, x: f32, y: f32) {
         crate::desk_ui::icon(c, "coins", x - 6.0, y - 14.0, 12.0, ACCENT);
-        let text = self.payroll_pin_text();
+        let (key, text) = self.payroll_pin_readout();
         let size = (10.0 * 32.0 / c.text_w(&text, 10.0, W::Semibold).max(1.0)).min(10.0);
-        c.centered_text(
+        c.rolling(key).centered_text(
             x,
             y + 6.0,
             &text,

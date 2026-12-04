@@ -87,7 +87,7 @@ fn keywords(tab: usize) -> &'static str {
         11 => "ai 额度 ai usage 积分 余额 即梦 jimeng workbuddy claude codex deepseek quota",
         12 => "天气 weather 城市 位置 温度 forecast",
         13 => "外观 appearance 液态玻璃 磨砂 经典 glass 皮肤 表情 形状 宠物 大白",
-        14 => "位置 position 自动避让 浏览器 browser 应用 全屏 显示器 monitor avoidance",
+        14 => "位置 position 自动避让 浏览器 browser 应用 全屏 显示器 monitor avoidance 闲置时折叠 闲置时贴边 轮播 idle fold rotate edge",
         15 => "系统性能 performance cpu gpu 内存 网络 磁盘",
         16 => "无线设备 蓝牙 wireless bluetooth 耳机 电量 鼠标 键盘 接收器",
         19 => "ai agent 会话 审批 工作台 session approval claude codex workbuddy",

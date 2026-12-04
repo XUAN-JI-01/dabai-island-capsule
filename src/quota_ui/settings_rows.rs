@@ -4,13 +4,20 @@ use crate::settings_theme::Brush;
 #[derive(Clone)]
 struct SourceDrag(usize);
 
+#[derive(Clone, Copy)]
+enum RowAction {
+    Official(&'static str),
+    Authorize,
+}
+
 struct RowText<'a> {
     name: &'a str,
     alias: &'a str,
     summary: String,
     status_ink: Color32,
+    error_hint: Option<&'a str>,
     pinned: bool,
-    official_url: Option<&'static str>,
+    action: Option<RowAction>,
 }
 
 pub(super) fn official_action() -> &'static str {
@@ -126,9 +133,13 @@ impl App {
                             let (icon_rect, _) = ui
                                 .allocate_exact_size(egui::vec2(26.0, 28.0), egui::Sense::hover());
                             self.quota_settings_mark(ui, source, icon_rect);
-                            let link = row_text.official_url;
+                            let action = row_text.action;
                             if draw_row_text(ui, row_text, &mut open) {
-                                official = link;
+                                match action {
+                                    Some(RowAction::Official(url)) => official = Some(url),
+                                    Some(RowAction::Authorize) => connect = Some(key.clone()),
+                                    None => {}
+                                }
                             }
                         });
                         if open {
@@ -217,13 +228,21 @@ impl App {
                 alias: "",
                 summary,
                 status_ink: ink,
+                error_hint: None,
                 pinned: self.settings.dabai.jimeng_pinned,
-                official_url: None,
+                action: None,
             };
         };
         let account = &self.quota.config.accounts[i];
         let result = self.quota.rows.get(&account.id);
         let official_url = account.official_usage_page();
+        let login = if account.provider == Provider::WorkBuddy && account.enabled {
+            self.quota.workbuddy_login_action(account)
+        } else {
+            None
+        };
+        let error = self.quota.stale.get(&account.id)
+            .or_else(|| result.and_then(|r| r.as_ref().err()));
         let warning = crate::settings_theme::color(
             ui.ctx(),
             Color32::from_rgb(231, 175, 108),
@@ -241,8 +260,14 @@ impl App {
             )
         } else if !account.enabled {
             (paused.to_owned(), weak)
-        } else if self.quota.stale.contains_key(&account.id) || result.is_some_and(Result::is_err) {
-            (crate::tr!("需要处理", "Needs attention").into(), warning)
+        } else if let Some(action) = login {
+            (action.into(), warning)
+        } else if error.is_some() {
+            let label = match result {
+                Some(Ok(last)) => format!("{} · {}", crate::tr!("上次", "Last"), quota_summary(last)),
+                _ => crate::tr!("查询失败", "Check failed").to_owned(),
+            };
+            (label, warning)
         } else if let Some(Ok(snapshot)) = result {
             (quota_summary(snapshot), normal)
         } else if self.quota.busy.contains(&account.id) {
@@ -259,8 +284,9 @@ impl App {
             alias: &account.alias,
             summary,
             status_ink: ink,
+            error_hint: error.map(String::as_str),
             pinned: account.pinned,
-            official_url,
+            action: official_url.map(RowAction::Official).or(login.map(|_| RowAction::Authorize)),
         }
     }
 
@@ -371,7 +397,7 @@ fn draw_row_text(ui: &mut egui::Ui, row: RowText<'_>, open: &mut bool) -> bool {
                     .color(row.status_ink),
             )
             .truncate();
-            if row.official_url.is_some() {
+            if row.action.is_some() {
                 let action = ui
                     .add(label.sense(egui::Sense::click()))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -385,7 +411,7 @@ fn draw_row_text(ui: &mut egui::Ui, row: RowText<'_>, open: &mut bool) -> bool {
                 });
                 visit = action.clicked();
             } else {
-                ui.add(label).on_hover_text(&row.summary);
+                ui.add(label).on_hover_text(row.error_hint.unwrap_or(&row.summary));
             }
         });
         let title =

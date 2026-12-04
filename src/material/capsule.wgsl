@@ -78,17 +78,13 @@ fn material(input: MaterialIn) -> vec4<f32> {
         rgb.b = mix(rgb.b, sample_backdrop(sample_pos + spectrum).b, 0.62);
     }
 
-    // Preserve uniform desktop colors. Locally moderate patches that would conflict
-    // with the host's current text color, especially on a mixed light/dark wallpaper.
+    // Optical transmission is local. Text chooses its own contrast in the
+    // foreground pass; a white title bar cannot brighten the glass below it.
     let tone = capsule_luma(rgb);
-    let light_surface = clamp(frame.motion.y, 0.0, 1.0);
-    let lower = rgb * min(1.0, 0.69 / max(tone, 0.001));
-    let raised = rgb + (vec3<f32>(1.0) - rgb) * max(0.0, (0.47 - tone) / max(1.0 - tone, 0.001));
-    let mismatch = smoothstep(0.18, 0.56, abs(tone - frame.env.y));
-    rgb = mix(rgb, mix(lower, raised, light_surface), mismatch * (0.72 + 0.20 * opening));
+    let local_light = smoothstep(0.15, 0.85, tone);
     // Shorter paths through the bevel transmit more of the plate than the thick middle.
-    let transmittance = mix(mix(0.80, 0.93, light_surface), 0.95, bevel_position);
-    rgb = rgb * transmittance + vec3<f32>(mix(0.011, 0.052, light_surface) * (1.0 - bevel_position));
+    let transmittance = mix(mix(0.82, 0.93, local_light), 0.95, bevel_position);
+    rgb = rgb * transmittance + vec3<f32>(mix(0.011, 0.038, local_light) * (1.0 - bevel_position));
 
     let lamp = normalize(vec2<f32>(-0.48, -0.88));
     let facing = dot(outward, lamp);

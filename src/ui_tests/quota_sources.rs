@@ -89,9 +89,24 @@ fn settings_grips_align_and_reorder_the_builtin_source_through_all_views() {
 }
 
 #[test]
+fn failed_refresh_keeps_previous_reading_visibly_dated() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = H::new();
+    h.quota_accounts(1);
+    let id = h.app.quota.config.accounts[0].id.clone();
+    h.app.quota.config.accounts[0].provider = Provider::Codex;
+    h.app.quota_event(crate::quota::Event {
+        id: id.clone(), result: Err("fixture offline".into()),
+    });
+    assert!(h.app.quota.rows[&id].is_ok());
+    for _ in 0..3 { settings_frame(&mut h, 750.0, 1.15, vec![], egui::Modifiers::NONE); }
+    assert!(!text_bounds(&h, "上次 · 本周 剩余 100%").is_empty());
+}
+
+#[test]
 fn official_sources_show_only_current_public_actions() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for provider in [Provider::WorkBuddy, Provider::Doubao, Provider::Gemini, Provider::GrokBot, Provider::Kiro, Provider::Claude, Provider::Kimi] {
+    for provider in [Provider::Doubao, Provider::Gemini, Provider::GrokBot, Provider::Kiro, Provider::Claude, Provider::Kimi] {
         let mut h = H::new();
         h.quota_accounts(1);
         let account = &mut h.app.quota.config.accounts[0];

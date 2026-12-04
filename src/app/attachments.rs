@@ -19,6 +19,10 @@ impl App {
         let size=if !self.open && self.dabai.peek.is_some() {current}
             else if !self.open && self.effective_minimal() {current.min(Vec2::new(w,h))}
             else if !self.open && self.notice.is_some() && !self.compact_notices() {Vec2::new(w+8.,h+6.)}
+            else if !self.open && self.hover_since.is_some() && self.w.pos>w {
+                // Keep both growing endcaps interactive until the card actually opens.
+                Vec2::new(current.x, (h+4.).max(current.y))
+            }
             else if self.open || p>0.04 {Vec2::new(PW+8.,self.expanded_height()+2.)}
             else {Vec2::new(w.min(current.x),h+4.)};
         centered_top(cx,top,size)
@@ -63,7 +67,9 @@ impl App {
     pub(crate) fn resident_limit(&self)->f32 {
         let span=match self.dock(){
             model::Dock::Left|model::Dock::Right=>crate::side_dock::SIDE_H-24.,
-            _=>self.screen.map(|monitor|monitor.width()).unwrap_or(self.horizontal_width).min(self.horizontal_width)-32.,
+            // A wider backing is reserved for the animation, not an opportunity
+            // for the status row to grow into that reservation on the next frame.
+            _=>(self.horizontal_body_limit() - 2. * RESIDENT_MARGIN).min(MAX_RESIDENT_ROW),
         };
         (span-self.unread_stack_len(!self.side())).max(1.)
     }
@@ -81,8 +87,12 @@ impl App {
         let delta=if self.side() {
             let pad=FLARE+4.;
             Vec2::Y*align(win.center().y,body.center().y,bounds.top()+pad-body.top(),bounds.bottom()-pad-body.bottom(),bounds.center().y-body.center().y)
-        } else if body!=panel {
-            Vec2::X*align(win.center().x,body.center().x,bounds.left()-body.left(),bounds.right()-body.right(),win.center().x-body.center().x)
+        } else if bounds.is_positive() {
+            // Even without an attached notification the saved docking position can
+            // put an endcap over the monitor edge. Move both paint and hit geometry.
+            let inset = ((bounds.width() - body.width()) * 0.5).clamp(0., 1.);
+            Vec2::X * align(win.center().x, body.center().x, bounds.left() + inset - body.left(),
+                bounds.right() - inset - body.right(), bounds.center().x - body.center().x)
         } else {Vec2::ZERO};
         (delta,badge.map(|r|r.translate(delta)),notice.map(|r|r.translate(delta)))
     }

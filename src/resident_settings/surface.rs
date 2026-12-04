@@ -99,17 +99,3 @@ impl Surface {
         ((p.x - self.body.left()) / self.scale - (left + right) / 2.).clamp(-left, full - right)
     }
 }
-pub(super) fn slot_range(layout: &Layout, slot: usize) -> Option<(f32, f32)> {
-    let extent = |i: usize| {
-        let mid = layout.width * 0.5 + layout.x.get(i).copied().flatten()?;
-        let half = layout.widths[i] * 0.5;
-        Some((mid - half, mid + half))
-    };
-    if slot != QUOTA {
-        return extent(slot);
-    }
-    layout
-        .quota_slots()
-        .filter_map(extent)
-        .reduce(|(left, right), (next, end)| (left.min(next), right.max(end)))
-}

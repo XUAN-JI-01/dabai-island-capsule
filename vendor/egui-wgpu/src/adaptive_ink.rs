@@ -39,7 +39,7 @@ fn bindings(device: &Device, layout: &BindGroupLayout, views: &[&TextureView]) -
 
 impl Ink {
     pub fn new(device: &Device, uniforms: &BindGroupLayout, atlas: &BindGroupLayout, format: TextureFormat) -> Self {
-        let text_layout = textures_layout(device, 1);
+        let text_layout = textures_layout(device, 2);
         let resolver_layout = textures_layout(device, 2);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("liquid lettering"), source: ShaderSource::Wgsl(
@@ -77,7 +77,7 @@ impl Ink {
         }).create_view(&Default::default());
         let background = view(size, format);
         let masks = std::array::from_fn(|_| view(size.map(|n| n.div_ceil(4)), TextureFormat::R8Unorm));
-        let read = std::array::from_fn(|i| bindings(device, &self.text_layout, &[&masks[i]]));
+        let read = std::array::from_fn(|i| bindings(device, &self.text_layout, &[&masks[i], &background]));
         let write = std::array::from_fn(|i| bindings(device, &self.resolver_layout, &[&background, &masks[1-i]]));
         self.images = Some(Images { size, background, masks, read, write });
         self.index = 0;

@@ -6,7 +6,7 @@
 //! 侧边胶囊给吉祥物保留独立位置，悬停可进入主页。
 
 use crate::app::{App, Env, Phase, BAR_H_MIN, BAR_W_MIN, PILL_GAP, PW};
-use crate::bar_layout::{self as bar, ResidentItem};
+use crate::bar_layout::{self as bar, ResidentKey};
 use crate::model::{Dock, IslandShape, ResidentDate};
 use crate::paint::{self, Card, H};
 use crate::resident_date::ResidentDay;
@@ -23,7 +23,7 @@ pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SideItem {
-    Pet, Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, Jimeng, Pay, AgentTitle, Performance(f32),
+    Pet, Clock, Date(f32), Weather, Battery, Music, Focus, Bell, Wireless, SecondWireless, Jimeng, Pay, AgentTitle, Performance(f32),
     /// AI 额度：账号下标（None 为「+N」）与高度。
     Quota(usize, f32),
 }
@@ -32,7 +32,7 @@ impl SideItem {
     pub(crate) fn height(self, clock_seconds: bool) -> f32 {
         match self {
             Self::Pet=>29.0,Self::Pay=>34.0,Self::AgentTitle=>32.0,
-            Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless=>37.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Jimeng=>crate::quota_ui::SIDE_QUOTA_BALANCE_H, Self::Quota(_, h) => h }
+            Self::Performance(h) | Self::Date(h) => h, Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Wireless|Self::SecondWireless=>37.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Jimeng=>crate::quota_ui::SIDE_QUOTA_BALANCE_H, Self::Quota(_, h) => h }
     }
 }
 
@@ -51,7 +51,9 @@ impl App {
             ResidentDate::LunarOnly | ResidentDate::Lunar=>items.push(SideItem::Date(44.0)),
         }
         if self.weather_pill().is_some() {items.push(SideItem::Weather);}
-        if self.has_wireless_resident(){items.push(SideItem::Wireless);}
+        let devices = self.wireless_slots();
+        if devices[0].is_some() { items.push(SideItem::Wireless); }
+        if devices[1].is_some() { items.push(SideItem::SecondWireless); }
         if self.settings.show_battery && self.resident_power.0.is_some() { items.push(SideItem::Battery); }
         if self.performance_on_bar() {items.push(SideItem::Performance(self.settings.performance_bar.side_height(self.settings.performance_visible_metrics(),&self.settings.performance_metric_order)));}
         if self.media.is_music() { items.push(SideItem::Music); }
@@ -64,31 +66,51 @@ impl App {
         if self.payroll_pinned(){items.push(SideItem::Pay);}
         if self.notification_bell().is_some() { items.push(SideItem::Bell); }
         if !self.settings.resident_order.is_empty() {
-            let position = |item: &SideItem| {
-                let slot = match item {
-                    SideItem::Pet => bar::PET,
-                    SideItem::Clock | SideItem::Date(_) => bar::CLOCK,
-                    SideItem::Weather => bar::WEATHER,
-                    SideItem::Battery => bar::BATTERY,
-                    SideItem::Music => bar::MUSIC,
-                    SideItem::Focus => bar::FOCUS,
-                    SideItem::Pay=>bar::PAYROLL,SideItem::AgentTitle => bar::AGENT_TITLE,
-                    SideItem::Wireless => bar::BLUETOOTH,
-                    SideItem::Performance(_) => bar::PERFORMANCE,
-                    SideItem::Quota(..)|SideItem::Jimeng => bar::QUOTA,
-                    SideItem::Bell => bar::BELL,
-                };
-                self.settings.resident_order.iter().position(|entry| *entry == ResidentItem::Builtin(slot))
-            };
-            let tail = items.iter().filter_map(position).max().unwrap_or(0);
-            items.sort_by_key(|item| position(item).map_or(tail * 2, |index| index * 2 + 1));
+            items.sort_by_key(|row| self.side_resident_key(*row).rank(&self.settings.resident_order));
         }
         items
     }
 
+    pub(crate) fn side_resident_key(&self, row: SideItem) -> ResidentKey<'_> {
+        let slot = match row {
+            SideItem::Pet => bar::PET, SideItem::Clock | SideItem::Date(_) => bar::CLOCK,
+            SideItem::Weather => bar::WEATHER, SideItem::Battery => bar::BATTERY,
+            SideItem::Music => bar::MUSIC, SideItem::Focus => bar::FOCUS, SideItem::Bell => bar::BELL,
+            SideItem::Performance(_) => bar::PERFORMANCE, SideItem::Pay => bar::PAYROLL,
+            SideItem::AgentTitle => bar::AGENT_TITLE,
+            SideItem::Quota(index, _) => return ResidentKey::Account(&self.quota.config.accounts[index].id),
+            SideItem::Jimeng => return ResidentKey::Jimeng,
+            SideItem::Wireless | SideItem::SecondWireless => {
+                let index = usize::from(row == SideItem::SecondWireless);
+                if let Some(i) = self.wireless_slots()[index] { return ResidentKey::Wireless(&self.wireless_devices[i].id); }
+                bar::BLUETOOTH
+            }
+        };
+        ResidentKey::Builtin(slot)
+    }
+
+    pub(crate) fn side_resident_slot_at(&self, pos: Pos2, panel: Rect) -> Option<usize> {
+        if !panel.contains(pos) { return None; }
+        let items = self.side_resident_rows(None);
+        let height: f32 = items.iter().map(|(_, extent)| extent).sum();
+        let fit = (self.resident_limit() / (height + 14.)).min(1.);
+        let mut y = (pos.y - panel.center().y) / fit + height * 0.5;
+        if y < 0. { return None; }
+        for (row, extent) in items {
+            y -= extent;
+            if y < 0. {
+                return match row {
+                    SideItem::Wireless => Some(bar::BLUETOOTH), SideItem::SecondWireless => Some(bar::SECOND_WIRELESS),
+                    _ => self.slot_for_resident_item(self.side_resident_key(row)),
+                };
+            }
+        }
+        None
+    }
+
     /// 收起时竖向胶囊的长度。
     pub(crate) fn side_bar_len(&self) -> f32 {
-        14.0 + self.side_items().iter().map(|i| i.height(self.settings.clock_seconds)).sum::<f32>()
+        14.0 + self.side_resident_rows(None).iter().map(|(_, extent)| extent).sum::<f32>()
     }
 
     /// 收起态尺寸（屏幕宽 × 高）。极简模式是贴边的一小段竖线。
@@ -144,7 +166,17 @@ impl App {
         let (span, depth) = if edge.is_side() { (SIDE_H, SIDE_W) } else { (horizontal_width, crate::app::WIN_H) };
         let (near, far) = if edge.is_side() { (170., 60.) } else { (270., 130.) };
         let inside = depth - 6.;
-        [(-near, 6.), (-near, 26.), (near, 6.), (near, 26.), (-far, inside), (0., inside), (far, inside)]
+        let sites = if self.effective_skin() == crate::model::Skin::Liquid {
+            let (width, height) = if edge.is_side() { (self.h.pos, self.w.pos) } else { (self.w.pos, self.h.pos) };
+            let side = width * 0.5 + 24.;
+            let gap = self.side_gap();
+            let at = |fraction| gap + height * fraction;
+            [(-side, at(0.16)), (side, at(0.16)), (-side, at(0.52)), (side, at(0.52)),
+             (-side, at(0.86)), (side, at(0.86)), (0., at(1.) + 24.)]
+        } else {
+            [(-near, 6.), (-near, 26.), (near, 6.), (near, 26.), (-far, inside), (0., inside), (far, inside)]
+        };
+        sites
             .map(|(offset, inset)| {
                 let along = span * 0.5 + offset;
                 match edge {
@@ -158,16 +190,14 @@ impl App {
 
     /// 竖向胶囊的内容。`c` 的原点是胶囊左上角。
     pub(crate) fn side_bar(&mut self, c: &Card, width: f32, height: f32, env: &Env, resident_day: Option<&ResidentDay>) {
-        let show_seconds = self.settings.clock_seconds;
-        let rows = self.side_items();
-        let content_height: f32 = rows.iter().map(|item| item.height(show_seconds)).sum();
+        let rows = self.side_resident_rows(Some(c.ui.ctx()));
+        let content_height: f32 = rows.iter().map(|(_, extent)| extent).sum();
         let cx = width * 0.5;
         let scale = (self.resident_limit() / (content_height + 14.0)).min(1.0);
         let fitted = c.scaled(cx, height * 0.5, scale);
         let c = &fitted;
         let mut bottom = (height - content_height) * 0.5;
-        for item in rows {
-            let h = item.height(show_seconds);
+        for (item, h) in rows {
             bottom += h;
             let mid = bottom - h * 0.5;
             match item {
@@ -187,13 +217,14 @@ impl App {
                     let text=self.settings.clock_text(&env.clock);
                     let [hour, minute, second] = side_clock(&text);
                     let top=mid-if self.settings.clock_seconds {8.0}else{1.0};
-                    c.text(cx, top, hour, 13.5, W::Bold, theme::WHITE, H::Center);
-                    c.text(cx, top + 14.0, minute, 13.5, W::Bold, theme::WHITE, H::Center);
-                    if self.settings.clock_seconds {c.text(cx,top+28.0,second,12.0,W::Bold,theme::GRAY,H::Center);}
+                    c.rolling("side-clock-hour").text(cx, top, hour, 13.5, W::Bold, theme::WHITE, H::Center);
+                    c.rolling("side-clock-minute").text(cx, top + 14.0, minute, 13.5, W::Bold, theme::WHITE, H::Center);
+                    if self.settings.clock_seconds {c.rolling("side-clock-second").text(cx,top+28.0,second,12.0,W::Bold,theme::GRAY,H::Center);}
                 }
                 SideItem::Date(_) => if let Some(day)=resident_day {day.draw_side(c,cx,mid);},
                 SideItem::Weather => self.draw_side_weather(c,cx,mid),
-                SideItem::Wireless=>self.draw_wireless_side(c,cx,mid),
+                SideItem::Wireless=>self.draw_wireless_side(c,cx,mid,0),
+                SideItem::SecondWireless=>self.draw_wireless_side(c,cx,mid,1),
                 SideItem::Battery => paint::battery(c, cx, mid, env.battery, env.charging, 0.72),
                 SideItem::Music => paint::playback_bars(c, cx, mid, self.t, self.media.playing, theme::WHITE),
                 SideItem::Focus => {
@@ -201,7 +232,7 @@ impl App {
                     let ink = if active { theme::RED_TOP } else { theme::GREEN };
                     let minutes = (self.pomo.remaining.max(0.0) / 60.0).ceil() as u32;
                     c.circle(cx, mid - 5.0, 3.0, ink);
-                    c.text(cx, mid + 9.0, &format!("{minutes}′"), size::TINY, W::Semibold, theme::WHITE, H::Center);
+                    c.rolling(("side-focus-minutes", active)).text(cx, mid + 9.0, &format!("{minutes}′"), size::TINY, W::Semibold, theme::WHITE, H::Center);
                 }
                 SideItem::Performance(h) => self.side_performance(c,cx,mid,h),
                 SideItem::Pay => self.payroll_side(c,cx,mid),
@@ -212,7 +243,7 @@ impl App {
                 },
                 SideItem::Jimeng=>{
                     self.draw_jimeng_pin(c,cx,mid-6.0);
-                    c.resident_value(cx,mid+10.0,&self.jimeng_short(),theme::WHITE,H::Center);
+                    c.rolling("resident-jimeng-credits").resident_value(cx,mid+10.0,&self.jimeng_short(),theme::WHITE,H::Center);
                     if c.hit(0.0,mid-h/2.0,width,h,"side-jimeng").clicked(){self.dabai.jimeng.selected=true;self.show_page(6);}
                 },
                 SideItem::Quota(index, h) => self.draw_quota_side(c, cx, mid, h, index),

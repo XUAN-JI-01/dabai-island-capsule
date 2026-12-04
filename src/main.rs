@@ -385,11 +385,11 @@ impl Shell {
     #[cfg(windows)]
     fn next_horizontal_width(&self, scale: f32) -> f32 {
         let available = self.placed_bounds.map_or(app::WIN_W, |bounds| {
-            ((bounds.right - bounds.left) as f32 / scale).floor().max(app::WIN_W)
+            (bounds.right - bounds.left) as f32 / scale
         });
-        let wanted = self.app.requested_horizontal_width().max(self.horizontal_width);
-        // 预留一小段余量，常驻数值更新时不必反复调整原生窗口。
-        ((wanted / 64.0).ceil() * 64.0).min(available)
+        daozai::display_layout::horizontal_canvas_width(
+            self.app.requested_horizontal_width(), self.horizontal_width, available,
+        )
     }
 
 }
@@ -481,7 +481,7 @@ impl eframe::App for Shell {
                 let ppp=ctx.pixels_per_point();
                 if let Some(origin)=self.native.as_ref().and_then(|w|w.logical_origin(ppp)) {
                     let points=self.app.backdrop_points(self.horizontal_width);
-                    sampler.set_points(points.map(|(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)));
+                    sampler.set_material_points(points.map(|(x,y)|(((origin.x+x)*ppp).round() as i32,((origin.y+y)*ppp).round() as i32)), skin==daozai::model::Skin::Liquid);
                 }
             } else {
                 self.backdrop=None;

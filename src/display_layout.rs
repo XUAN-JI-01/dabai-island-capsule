@@ -154,6 +154,13 @@ pub(crate) fn drag_target<'a>(
 }
 
 pub const ISLAND_HALF_EXTENT: f32 = 240.;
+/// Keep the settled allocation while the user changes resident contents. Only grow in
+/// coarse steps so an account value or a lyric cannot move the native window.
+pub fn horizontal_canvas_width(requested: f32, allocated: f32, available: f32) -> f32 {
+    let requested = requested.max(allocated).max(crate::app::WIN_W);
+    ((requested / 64.).ceil() * 64.).min(available.floor().max(crate::app::WIN_W))
+}
+
 pub fn horizontal_half_extent(width: f32) -> f32 {
     if width > crate::app::WIN_W {
         width * 0.5

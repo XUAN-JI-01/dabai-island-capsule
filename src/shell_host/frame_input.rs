@@ -199,7 +199,7 @@ impl Shell {
         use windows::Win32::{
             Foundation::POINT,
             UI::{
-                Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
+                Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_MENU},
                 WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON},
             },
         };
@@ -236,8 +236,10 @@ impl Shell {
             };
             GetAsyncKeyState(i32::from(key.0)) < 0
         });
-        frame.cancel_position_drag =
-            self.app.dragging_position() && unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0;
+        // The floating window does not take keyboard focus from the foreground app.
+        frame.resident_alt_down = (tracking || frame.cursor.is_some_and(|p| ctx.screen_rect().contains(p)))
+            && unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) } < 0;
+        frame.cancel_position_drag = tracking && unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0;
         frame.idle_seconds = Some(daozai::system::idle_seconds());
         frame.screen_locked = daozai::system::screen_locked();
         frame.fullscreen_hidden = self.hidden;

@@ -6,6 +6,7 @@ impl App {
         state.connect_target.take();
         state.api_connecting.take();
         state.deepseek_connecting.take();
+        state.workbuddy_connecting.take();
         state.relay_user_token = false;
         for field in [
             &mut state.api_key,
@@ -29,10 +30,14 @@ impl App {
     }
     pub(crate) fn quota_tick(&mut self) {
         if !self.settings_open || !self.quota.connect_open {
-            if self.quota.api_connecting.is_some() || self.quota.deepseek_connecting.is_some() {
+            if self.quota.request_pending() {
                 self.quota_close_connection();
             }
             return;
+        }
+        if let Some(result) = self.quota.workbuddy_connecting.as_mut().and_then(|c| c.poll()) {
+            self.quota.workbuddy_connecting.take();
+            self.finish_workbuddy_authorization(result);
         }
         if let Some(reply) = self.quota.api_connecting.as_ref().and_then(|q| q.poll()) {
             self.quota.api_connecting.take();
@@ -82,6 +87,41 @@ impl App {
             }
         }
     }
+    pub(crate) fn finish_workbuddy_authorization(&mut self, result: Result<quota::workbuddy::Connected, String>) {
+        let connected = match result {
+            Ok(value) => value,
+            Err(reason) => { self.quota.note = reason; return; }
+        };
+        let mut candidate = self.quota.config.clone();
+        let bound = if let Some(id) = self.quota.connect_target.as_deref() {
+            candidate.bind_workbuddy(id, connected.slot.clone(), connected.label)
+        } else {
+            Ok(candidate.connect_workbuddy(connected.slot.clone(), connected.label))
+        };
+        match bound.and_then(|id| candidate.save_checked().map(|()| id)) {
+            Ok(id) => {
+                self.quota.config = candidate;
+                self.quota.detail_account = Some(id.clone());
+                self.accepted_account(id, connected.snapshot, crate::tr!("WorkBuddy 已连接", "WorkBuddy connected").into());
+                self.quota_close_connection();
+            }
+            Err(reason) => {
+                self.quota.note = reason;
+                // A just-issued credential may precede a failed settings write. Never
+                // remove a slot still used by any saved or paused account.
+                if !workbuddy_slot_in_use(&self.quota.config, &connected.slot) {
+                    let detached = quota::Account {
+                        id: String::new(), alias: String::new(), provider: Provider::WorkBuddy,
+                        source: Default::default(), slot: Some(connected.slot), enabled: false, pinned: false,
+                    };
+                    if let Err(error) = quota::forget_legacy_account(&detached) {
+                        self.quota.note.push_str(" · ");
+                        self.quota.note.push_str(&error);
+                    }
+                }
+            }
+        }
+    }
     pub(super) fn quota_remove_account(&mut self, id: &str) {
         let Some(prior) = self
             .quota
@@ -123,6 +163,13 @@ impl App {
         self.quota.busy.remove(id);
         self.quota.save_snapshots();
         let cleanup = match prior.provider {
+            Provider::WorkBuddy => {
+                if prior.slot.as_deref().is_some_and(|slot| workbuddy_slot_in_use(&self.quota.config, slot)) {
+                    Ok(())
+                } else {
+                    quota::forget_legacy_account(&prior)
+                }
+            }
             Provider::Kimi => {
                 quota::kimi_session::forget(&prior);
                 Ok(())
@@ -136,4 +183,9 @@ impl App {
             .err()
             .unwrap_or_else(|| crate::tr!("账号已移除", "Account removed").into());
     }
+}
+
+fn workbuddy_slot_in_use(config: &quota::Config, slot: &str) -> bool {
+    config.accounts.iter().any(|a| a.provider == Provider::WorkBuddy
+        && a.slot.as_deref().is_some_and(|used| used.eq_ignore_ascii_case(slot)))
 }

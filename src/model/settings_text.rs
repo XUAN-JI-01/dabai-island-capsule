@@ -86,7 +86,8 @@ pub(super) fn encode(s: &Settings) -> io::Result<String> {
     doc.series("hidden_settings_pages", b"", s.hidden_settings_pages.map(u8::from));
     doc.series("page_order", b",", &s.page_order);
     doc.series("performance_metric_order", b",", s.performance_metric_order.iter().map(|metric| metric.bit()));
-    doc.series("resident_order", b",", s.resident_order.iter().map(|entry| entry.key()));
+    doc.series("resident_order", b",", crate::bar_layout::ResidentItem::legacy_order(&s.resident_order));
+    doc.json("resident_order_items", &s.resident_order.iter().map(|entry| entry.key()).collect::<Vec<_>>())?;
     objects!(dabai, avoid_apps, plugin_page_order, bluetooth_pinned, ignored_mail_events, weather_position, weather_saved);
     String::from_utf8(doc.0).map_err(io::Error::other)
 }

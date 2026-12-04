@@ -72,7 +72,7 @@ impl App {
             weather::kind(report.code, report.day),
         );
         paint_temp(
-            c,
+            &c.rolling(("resident-weather", &report.place)),
             cx,
             cy + 14.,
             &temp_text(report.temp),
@@ -102,7 +102,7 @@ impl App {
             weather::kind(report.code, report.day),
         );
         paint_temp(
-            &frame,
+            &frame.rolling(("resident-weather", &report.place)),
             lead + PILL_ICON + PILL_GAP,
             21.,
             &text,

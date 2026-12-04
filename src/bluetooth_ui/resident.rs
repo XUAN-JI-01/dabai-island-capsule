@@ -5,7 +5,7 @@ use super::{
 };
 use crate::bar_layout;
 impl App {
-    pub(super) fn wireless_slots(&self) -> [Option<usize>; 2] {
+    pub(crate) fn wireless_slots(&self) -> [Option<usize>; 2] {
         let mut best = [None, None];
         if !self.settings.show_bluetooth || !self.module_on(BLUETOOTH_PAGE) {
             return best;
@@ -33,9 +33,6 @@ impl App {
         }
         best
     }
-    pub(crate) fn has_wireless_resident(&self) -> bool {
-        self.wireless_slots()[0].is_some()
-    }
     #[cfg(test)]
     pub(crate) fn wireless_resident(&self) -> Vec<Device> {
         self.wireless_slots()
@@ -51,7 +48,7 @@ impl App {
                 || charge(d, fx) == Some(true)
                 || low(d, fx))
     }
-    fn slot_width(&self, ctx: &egui::Context, d: &Device) -> f32 {
+    pub(crate) fn wireless_slot_width(&self, ctx: &egui::Context, d: &Device) -> f32 {
         let size = paint::RESIDENT_RING_SIZE;
         if !self.shows_reading(d) {
             return size;
@@ -68,10 +65,10 @@ impl App {
         };
         size + 3. + plug + paint::resident_width(ctx, sample)
     }
-    fn slot_geometry(&self, ctx: &egui::Context) -> ([Option<(usize, f32)>; 2], f32) {
+    pub(crate) fn wireless_slot_geometry(&self, ctx: &egui::Context) -> ([Option<(usize, f32)>; 2], f32) {
         let widths = self
             .wireless_slots()
-            .map(|idx| idx.map(|i| (i, self.slot_width(ctx, &self.wireless_devices[i]))));
+            .map(|idx| idx.map(|i| (i, self.wireless_slot_width(ctx, &self.wireless_devices[i]))));
         let total = widths.iter().flatten().map(|(_, w)| *w).sum::<f32>()
             + if widths[1].is_some() {
                 bar_layout::GROUP_GAP
@@ -80,8 +77,9 @@ impl App {
             };
         (widths, total)
     }
+    #[cfg(test)]
     pub(crate) fn wireless_bar_width(&self, ctx: &egui::Context) -> f32 {
-        self.slot_geometry(ctx).1
+        self.wireless_slot_geometry(ctx).1
     }
     fn paint_resident_meter(
         &self,
@@ -118,50 +116,42 @@ impl App {
         if bolt > 0. {
             lightning(c, start + size * 0.31, y, size * 0.84, tint);
         }
-        c.resident_value(start + bolt, y, &label, tint, H::Left);
+        c.rolling(("resident-device-battery", &d.id))
+            .resident_value(start + bolt, y, &label, tint, H::Left);
     }
     pub(crate) fn draw_wireless_bar(&mut self, c: &Card, cx: f32, layout: &bar_layout::Layout) {
-        let Some(mid) = layout.x[bar_layout::BLUETOOTH] else {
-            return;
-        };
-        let (slots, requested) = self.slot_geometry(c.ui.ctx());
-        let width = requested.min(layout.widths[bar_layout::BLUETOOTH] + 0.5);
-        let end = cx + mid + width / 2.;
-        let mut start = end - width;
-        let mut clicked = None;
-        for (index, w) in slots.into_iter().flatten() {
-            if start + w > end + 0.5 {
-                break;
+        for (slot, device) in [bar_layout::BLUETOOTH, bar_layout::SECOND_WIRELESS]
+            .into_iter().zip(self.wireless_slots())
+        {
+            if let (Some(mid), Some(index)) = (layout.x[slot], device) {
+                self.draw_resident_device(c, cx + mid, layout.widths[slot], index);
             }
-            let d = &self.wireless_devices[index];
-            let y = paint::RESIDENT_CENTER_Y;
-            self.paint_resident_meter(
-                c,
-                d,
-                (start + paint::RESIDENT_RING_SIZE / 2., y),
-                self.shows_reading(d).then_some((start + w, y, H::Right)),
-            );
-            if c.live {
-                let response = c.hit(start - 2., 2., w + 4., 26., ("wireless-resident", &d.id));
-                if response.clicked() {
-                    clicked = Some(d.id.clone());
-                }
-                if response.hovered() {
-                    crate::quota_ui::bar_tooltip(
-                        response,
-                        format!("{} · {}", d.name, battery_label(d)),
-                    );
-                }
-            }
-            start += w + bar_layout::GROUP_GAP;
-        }
-        if let Some(id) = clicked {
-            self.wireless_focus = Some(id);
-            self.show_page(BLUETOOTH_PAGE);
         }
     }
-    pub(crate) fn draw_wireless_side(&mut self, c: &Card, x: f32, y: f32) {
-        let Some(index) = self.wireless_slots()[0] else {
+    pub(crate) fn draw_resident_device(&mut self, c: &Card, x: f32, w: f32, index: usize) {
+        let start = x - w / 2.;
+        let d = &self.wireless_devices[index];
+        let y = paint::RESIDENT_CENTER_Y;
+        self.paint_resident_meter(
+            c,
+            d,
+            (start + paint::RESIDENT_RING_SIZE / 2., y),
+            self.shows_reading(d).then_some((start + w, y, H::Right)),
+        );
+        if c.live {
+            let response = c.hit(start - 2., 2., w + 4., 26., ("wireless-resident", &d.id));
+            let clicked = response.clicked();
+            if response.hovered() {
+                crate::quota_ui::bar_tooltip(response, format!("{} · {}", d.name, battery_label(d)));
+            }
+            if clicked {
+                self.wireless_focus = Some(d.id.clone());
+                self.show_page(BLUETOOTH_PAGE);
+            }
+        }
+    }
+    pub(crate) fn draw_wireless_side(&mut self, c: &Card, x: f32, y: f32, position:usize) {
+        let Some(index) = self.wireless_slots()[position] else {
             return;
         };
         let d = &self.wireless_devices[index];
@@ -172,7 +162,7 @@ impl App {
             (x, if value { y - 6. } else { y }),
             value.then_some((x, y + 14., H::Center)),
         );
-        let hit = c.hit(x - 17., y - 18., 34., 37., "wireless-side");
+        let hit = c.hit(x - 17., y - 18., 34., 37., if position==0 {"wireless-side"} else {"wireless-second-side"});
         let open = hit.clicked();
         if hit.hovered() {
             let msg = if d

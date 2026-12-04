@@ -10,6 +10,117 @@ use crate::{
 mod windows_gpu;
 
 #[test]
+fn long_capsule_hover_keeps_both_painted_and_clickable_endcaps() {
+    use crate::{
+        app::{GlassShape, CANVAS_W},
+        display_layout::{horizontal_canvas_width, horizontal_origin_for_width, Bounds},
+        model::{Dock, IslandShape, ResidentDate},
+        performance::{BarStyle, Metric},
+    };
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (dock, scale, offset, display_width) in [
+        (Dock::Top, 1.15, 0., 1920),
+        (Dock::Top, 1.4375, -1., 2560),
+        (Dock::Bottom, 1.725, 1., 2560),
+        (Dock::Top, 1.5, 0., 900),
+    ] {
+        let mut h = H::new();
+        h.app.settings.dock = dock;
+        h.app.settings.island_shape = IslandShape::Pill;
+        h.app.settings.dabai.dwell = 2.;
+        h.app.settings.show_battery = true;
+        h.app.settings.resident_date = ResidentDate::Lunar;
+        h.app.set_page_visible(crate::app::PERFORMANCE_PAGE, true);
+        h.app.settings.performance_bar = BarStyle::Custom;
+        h.app.settings.performance_temperature = true;
+        h.app.settings.performance_metrics = Metric::ALL.iter().fold(0, |bits, m| bits | m.bit());
+        h.quota_accounts(5);
+        let monitor = Bounds { left: -display_width, top: -240, right: 0, bottom: 1200 };
+        let mut width = WIN_W;
+        let mut rest = Rect::NOTHING;
+        let mut raster = crate::preview_raster::Raster::new(
+            ((CANVAS_W + 64.) * scale).ceil() as usize, (WIN_H * scale).ceil() as usize,
+        );
+        for frame in 0..100 {
+            width = horizontal_canvas_width(h.app.requested_horizontal_width(), width, display_width as f32 / scale);
+            let origin = horizontal_origin_for_width(monitor, dock, scale, offset, width).unwrap();
+            let local = |x, y| egui::pos2((x - origin.0) as f32 / scale, (y - origin.1) as f32 / scale);
+            let screen = Rect::from_min_max(local(monitor.left, monitor.top), local(monitor.right, monitor.bottom));
+            let backing = Rect::from_min_size(Pos2::ZERO, egui::vec2(width + CANVAS_W - WIN_W, WIN_H));
+            let win = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, WIN_H));
+            let t = frame as f64 / 60.;
+            let env = Env {
+                t,
+                today: "2026-12-02".into(),
+                clock: "09:41:00".into(),
+                battery: Some(63),
+                cursor: (frame >= 50).then(|| rest.center()),
+                screen: Some(screen),
+                opaque_surface: true,
+                ..Default::default()
+            };
+            let mut raw = egui::RawInput { screen_rect: Some(backing), time: Some(t), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut capsule = Rect::NOTHING;
+            let output = h.ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let out = h.app.frame(ui, win, &env);
+                    let GlassShape::Round(cap, _) = out.glass.as_ref().unwrap()[0] else { panic!("round endcaps"); };
+                    capsule = cap;
+                    if frame < 50 { rest = cap; }
+                    if frame >= 50 {
+                        // This is the same local-to-desktop translation as the Win32
+                        // capture, with the input mask and monitor also intersected.
+                        let visible = out.region.intersect(backing).intersect(screen);
+                        for tip in [cap.left_center() + Vec2::X, cap.right_center() - Vec2::X] {
+                            assert!(visible.contains(tip), "{dock:?} @ {scale}: {tip:?} clipped by {visible:?}");
+                            assert!(out.hit.contains(tip), "{dock:?} @ {scale}: {tip:?} outside hit {:?}", out.hit);
+                        }
+                    }
+                });
+            });
+            raster.update_textures(&output.textures_delta);
+            if frame == 99 {
+                assert!(rest.width() >= 565., "fixture must saturate a wide row: {rest:?}");
+                assert!(capsule.width() > rest.width() + 15., "hover must still swell");
+                if display_width > 900 {
+                    assert!(capsule.width() >= 650., "full-width anticipation on a roomy monitor");
+                }
+                raster.draw(&h.ctx.tessellate(output.shapes, scale), scale);
+                let edges_at = |y: f32| {
+                    let y = (y * scale).floor() as usize;
+                    let start = ((capsule.left() * scale).floor() as isize - 2).max(0) as usize;
+                    let end = ((capsule.right() * scale).ceil() as usize + 2).min(raster.w);
+                    let mut filled = (start..end).filter(|x| raster.buf[y * raster.w + x][3] > 0.8);
+                    let first = filled.next().expect("opaque endcap pixels");
+                    (first as i32, filled.last().unwrap_or(first) as i32)
+                };
+                let middle = edges_at(capsule.center().y);
+                let shoulder = edges_at(capsule.top() + 2.);
+                let left = shoulder.0 - middle.0;
+                let right = middle.1 - shoulder.1;
+                assert!(left > 3 && (left - right).abs() <= 2, "unequal circular shoulders at {scale}: {left}/{right}");
+                if let Some(dir) = std::env::var_os("CAPSULE_DESK_SHOTS") {
+                    let dir = std::path::Path::new(&dir);
+                    std::fs::create_dir_all(dir).unwrap();
+                    let mut rgba = Vec::new();
+                    raster.to_rgba8(&mut rgba);
+                    let image = image::RgbaImage::from_raw(raster.w as u32, raster.h as u32, rgba).unwrap();
+                    let crop = capsule.expand(5.).intersect(backing);
+                    let x = (crop.left() * scale).floor() as u32;
+                    let y = (crop.top() * scale).floor() as u32;
+                    let w = (crop.right() * scale).ceil() as u32 - x;
+                    let h = (crop.bottom() * scale).ceil() as u32 - y;
+                    image::imageops::crop_imm(&image, x, y, w, h).to_image()
+                        .save(dir.join(format!("capsule-hover-{dock:?}-{scale}.png"))).unwrap();
+                }
+            }
+            raster.free_textures(&output.textures_delta);
+        }
+    }
+}
+
+#[test]
 fn capsule_desk_resident_visible_edges_at_three_windows_scales() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for scale in [1., 1.25, 1.5] {

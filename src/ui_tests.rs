@@ -59,6 +59,9 @@ fn liquid_card_uses_a_contrasting_plate_and_ink_during_interruption_and_recovers
     }
 }
 mod quota_sources;
+mod resident_alt_drag;
+mod resident_readouts;
+mod idle_fold;
 
 
 #[cfg(all(windows, feature = "sdk-material"))]
@@ -1421,6 +1424,7 @@ mod capsule_workspace;
 
 #[path = "resident_spacing_tests.rs"]
 mod resident_spacing_tests;
+mod resident_sources_order;
 
 struct H {
     ctx: egui::Context,
@@ -1729,6 +1733,7 @@ fn liquid_drag_pet_taps_and_double_taps_yield_to_movement_on_both_orientations()
         h.app.settings.dock=dock;
         h.app.settings.minimal=false;
         h.app.settings.pet=true;
+        h.app.settings.dabai.home_enabled=false;
         h.app.settings.island_shape=IslandShape::Pill;
         let mut screen=Rect::NOTHING;
         for _ in 0..70 {screen=island_drag_frame(&mut h,bounds,1.,None,None);}
@@ -1747,6 +1752,28 @@ fn liquid_drag_pet_taps_and_double_taps_yield_to_movement_on_both_orientations()
         assert!(h.app.dragging_position());
         island_drag_frame(&mut h,bounds,1.,Some(away),Some(false));
         assert_eq!(h.app.face_index(),20,"lifting should preserve the last tap expression");
+    }
+}
+
+#[test]
+fn a_short_resident_dabai_click_opens_home_on_top_and_side_docks() {
+    use crate::{display_layout::Bounds, model::{Dock, IslandShape}};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let screen=Bounds { left:0, top:0, right:1920, bottom:1080 };
+    for (dock, id) in [(Dock::Top,"dabai-pet-touch"), (Dock::Left,"dabai-side-pet")] {
+        let mut h=H::new();
+        h.app.settings.dock=dock;
+        h.app.settings.minimal=false;
+        h.app.settings.pet=true;
+        h.app.settings.dabai.home_enabled=true;
+        h.app.settings.island_shape=IslandShape::Pill;
+        let mut bounds=Rect::NOTHING;
+        for _ in 0..70 { bounds=island_drag_frame(&mut h,screen,1.,None,None); }
+        let center=h.ctx.read_response(egui::Id::new(("card",true,id))).unwrap().rect.center()-bounds.min.to_vec2();
+        island_drag_frame(&mut h,screen,1.,Some(center),None);
+        island_drag_frame(&mut h,screen,1.,Some(center),Some(true));
+        island_drag_frame(&mut h,screen,1.,Some(center),Some(false));
+        assert!(h.app.open && h.app.desk.view==crate::capsule_desk::View::Home && !h.app.dragging_position());
     }
 }
 
@@ -3125,8 +3152,9 @@ fn minimal_hover_requires_continuous_deliberate_contact() {
     assert!(!h.app.open,"移出刘海应重新计算停留时间");
     h.hover(inside,0.7);
     assert!(h.app.open,"在刘海内持续停留仍应展开");
-    h.click(H::local(398.0,68.0));
-    assert_eq!(h.app.page,1,"展开后应能正常操作面板");
+    h.hover(H::local(300., 60.), 0.5);
+    h.click_card_control(("desk-tab", crate::dabai::Tab::Messages));
+    assert_eq!(h.app.desk.view, crate::capsule_desk::View::Messages, "展开后应能操作当前卡片的导航");
 }
 
 #[test]
@@ -3537,9 +3565,34 @@ fn wheel_between_different_heights_keeps_the_unread_bubble_in_place() {
 }
 
 #[test]
+fn liquid_page_changes_never_blank_or_double_draw_the_incoming_text() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = H::new();
+    h.app.settings.pet = false;
+    h.app.settings.skin = crate::model::Skin::Liquid;
+    h.app.show_page(crate::app::MUSIC_PAGE);
+    for _ in 0..60 { h.frame(vec![]); }
+    let labels = ["暂无音乐", "专注时间"];
+    for (direction, page) in [(1., 1usize), (-1., 0), (1., 1), (-1., 0)] {
+        h.app.go(page, direction);
+        assert_eq!(h.app.page(), page);
+        for _ in 0..5 {
+            h.frame(vec![]);
+            let shown = h.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if labels.contains(&text.galley.text()) =>
+                    Some((text.galley.text(), text.fallback_color.a())),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(shown, vec![(labels[page], 255)]);
+        }
+    }
+}
+
+#[test]
 fn page_turn_fades_old_content_in_place_and_slides_new_content_without_rebound() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
+    h.app.settings.skin=crate::model::Skin::Classic;
     h.app.settings.pet=false;
     let labels=["暂无音乐","专注时间"];
     let body_text=|h:&H,page:usize| h.shapes.iter().find_map(|shape|match &shape.shape {
@@ -9748,7 +9801,7 @@ fn workbuddy_and_deepseek_balances_stay_ordered_and_clickable(){
     h.app.quota_event(Event{id:ds.clone(),result:crate::quota::parse(Provider::DeepSeek,&serde_json::json!({"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"4.18","granted_balance":"0","topped_up_balance":"4.18"}]}))});
     for _ in 0..90{h.frame(vec![]);}
     let rect=|label:&str|h.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t)if t.galley.text()==label=>Some(t.visual_bounding_rect()),_=>None}).expect("两个余额应同时显示");
-    let credits=rect("2.85万");let balance=rect("¥4.1");assert!(credits.right()+20.0<balance.left());
+    let credits=rect("28.6k");let balance=rect("¥4.1");assert!(credits.right()+20.0<balance.left());
     assert_eq!(h.app.quota_bar_indices().iter().skip(5).map(|i|h.app.quota.config.accounts[*i].provider).collect::<Vec<_>>(),vec![Provider::WorkBuddy,Provider::DeepSeek]);
     h.click(credits.center());assert_eq!(h.app.quota.config.selected,wb);assert_eq!(h.app.page(),6);
 }
@@ -11520,8 +11573,14 @@ fn long_island_hover_keeps_open_at_the_original_edge() {
         for _ in 0..60 { frame(&mut h,Some(edge)); }
         assert!(!h.app.open,"{dock:?} 切换前台后，光标原地停留不能重新打开岛体");
         if dock == Dock::Top {
-            for _ in 0..45 { frame(&mut h,Some(Pos2::new(center.x,2.0))); }
-            assert!(h.app.open,"切换到浏览器后，从原触发区直接移入极简细条也能重新展开");
+            let strip = h.hit.center();
+            let mut saw_resident = false;
+            for _ in 0..120 {
+                frame(&mut h, Some(strip));
+                if h.app.open { break; }
+                saw_resident |= h.app.current_width() >= closed.width() * 0.95;
+            }
+            assert!(saw_resident && h.app.open, "浏览器避让后，悬停先恢复灵动胶囊，再按停留时间展开卡片");
         }
     }
 }

@@ -191,26 +191,32 @@ impl Geometry {
     }
 
     fn brightness(self, pixels: &[u8]) -> Option<f32> {
-        let [x, y, w, _] = self.body;
-        let span = (520. * self.pixels_per_point).min(self.screen.width as f32);
-        let left = ((x + 0.5 * (w - span)).round() as i32).clamp(0, self.screen.width - 1);
-        let top =
-            ((y - 6. * self.pixels_per_point).round() as i32).clamp(0, self.screen.height - 1);
-        let right = (left + span.ceil() as i32).min(self.screen.width);
-        let bottom = (top + (120. * self.pixels_per_point).ceil() as i32).min(self.screen.height);
-        let mut channels = 0u64;
-        let mut samples = 0u64;
-        for y in (top..bottom).step_by(4) {
-            for x in (left..right).step_by(4) {
-                let i = self.screen.stride() * y as usize + x as usize * 4;
-                if pixels[i + 3] >= 192 {
-                    channels +=
-                        u64::from(pixels[i]) + u64::from(pixels[i + 1]) + u64::from(pixels[i + 2]);
-                    samples += 1;
+        let [x, y, width, height] = self.body;
+        let left = x.floor().max(0.) as usize;
+        let top = y.floor().max(0.) as usize;
+        let right = (x + width).ceil().min(self.screen.width as f32) as usize;
+        let bottom = (y + height).ceil().min(self.screen.height as f32) as usize;
+        if right <= left || bottom <= top || pixels.len() != self.screen.data_size()? {
+            return None;
+        }
+        // Each cell has equal area in the visible body. The capture padding, title
+        // bar of an underlying app and sparse highlights must not set every label.
+        let columns = (right - left).min(23);
+        let rows = (bottom - top).min(19);
+        let mut sum = 0u32;
+        let mut count = 0u32;
+        for row in 0..rows {
+            let y = top + (2 * row + 1) * (bottom - top) / (2 * rows);
+            for col in 0..columns {
+                let x = left + (2 * col + 1) * (right - left) / (2 * columns);
+                let pixel = &pixels[y * self.screen.stride() + 4 * x..][..4];
+                if pixel[3] >= 192 {
+                    sum += 54 * u32::from(pixel[2]) + 183 * u32::from(pixel[1]) + 19 * u32::from(pixel[0]);
+                    count += 1;
                 }
             }
         }
-        (samples != 0).then(|| channels as f32 / (samples as f32 * 765.))
+        (count != 0).then(|| sum as f32 / (count * 256 * 255) as f32)
     }
 }
 
@@ -233,10 +239,17 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
-    pub(super) fn current(&self, g: Geometry) -> Option<&CleanPlate> {
-        self.plate
-            .as_ref()
-            .filter(|p| self.valid && p.geometry.screen == g.screen)
+    pub(super) fn current(&mut self, g: Geometry) -> Option<&CleanPlate> {
+        let plate = self.plate.as_mut().filter(|p| p.geometry.screen == g.screen)?;
+        if plate.geometry.body != g.body {
+            let level = g.brightness(&plate.bgra);
+            self.valid = level.is_some();
+            if let Some(level) = level {
+                plate.brightness = level;
+            }
+            plate.geometry = g;
+        }
+        self.valid.then_some(plate)
     }
 
     pub(super) fn capture(
@@ -340,6 +353,30 @@ mod tests {
             (-1185, 207, 121, 53)
         );
         assert_eq!(data.body, [15., 5., 90., 36.]);
+    }
+
+    #[test]
+    fn card_tone_follows_the_visible_body_instead_of_its_title_bar_or_padding() {
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512., 320.));
+        let card = Rect::from_min_max(egui::pos2(32., 4.), egui::pos2(480., 310.));
+        let geometry = Geometry::from_rects(card, viewport, (-512, 0), 1.).unwrap();
+        let mut bgra = vec![255; 512 * 320 * 4];
+        for y in 92..310 {
+            for x in 32..480 {
+                let i = (y * 512 + x) * 4;
+                bgra[i..i + 4].copy_from_slice(&[32, 32, 32, 255]);
+            }
+        }
+        let tone = geometry.brightness(&bgra).unwrap();
+        assert!(tone < 0.42, "bright header biased card tone to {tone}");
+        let capsule = Rect::from_min_max(egui::pos2(60., 12.), egui::pos2(452., 45.));
+        let small = Geometry::from_rects(capsule, viewport, (-512, 0), 1.).unwrap();
+        let mut backdrop = Backdrop {
+            valid: true, plate: Some(CleanPlate { geometry, brightness: tone, revision: 4, bgra }),
+            ..Default::default()
+        };
+        assert_eq!(backdrop.current(small).unwrap().brightness, 1.);
+        assert_eq!(backdrop.current(geometry).unwrap().brightness, tone);
     }
 
     #[test]

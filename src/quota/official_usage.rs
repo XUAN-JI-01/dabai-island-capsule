@@ -7,7 +7,6 @@ impl Provider {
             Self::Kiro => Some("https://app.kiro.dev/settings/account"),
             Self::Gemini => Some("https://gemini.google.com/usage"),
             Self::Doubao => Some("https://www.doubao.com/member/quota-management"),
-            Self::WorkBuddy => Some("https://www.workbuddy.cn/"),
             // Historical GrokBot accounts in this app used Cursor accounts and billing.
             Self::GrokBot => Some("https://cursor.com/dashboard?tab=usage"),
             _ => None,
@@ -39,7 +38,7 @@ pub(crate) fn forget_legacy_account(account: &Account) -> Result<(), String> {
     let prefix = match account.provider {
         Provider::Gemini => "gemini",
         Provider::Doubao => "doubao",
-        Provider::WorkBuddy => "workbuddy",
+        Provider::WorkBuddy => return super::workbuddy::forget_slot(id),
         Provider::GrokBot => {
             #[cfg(windows)]
             if account.source.as_os_str().is_empty() {
@@ -89,7 +88,7 @@ mod tests {
 
     #[test]
     fn browser_plan_accounts_keep_preferences_without_background_reads() {
-        for provider in [Provider::Gemini, Provider::WorkBuddy, Provider::Doubao, Provider::GrokBot, Provider::Kiro] {
+        for provider in [Provider::Gemini, Provider::Doubao, Provider::GrokBot, Provider::Kiro] {
             let account = Account {
                 id: "previous-account".into(), provider, alias: "个人".into(),
                 source: "example-old-provider-file".into(), slot: None, enabled: true, pinned: true,

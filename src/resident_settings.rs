@@ -8,37 +8,11 @@ use crate::{
 };
 use eframe::egui::{self, Color32, Rect};
 mod components;
+mod idle;
+mod order;
 mod surface;
 use components::Samples;
-use surface::{slot_range, Surface};
-fn builtin_defaults(side: bool, battery: bool) -> Vec<ResidentItem> {
-    let preferred = match (side, battery) {
-        (true, _) => [
-            CLOCK,
-            WEATHER,
-            BLUETOOTH,
-            BATTERY,
-            PERFORMANCE,
-            MUSIC,
-            FOCUS,
-            QUOTA,
-            PET,
-        ],
-        (false, true) => DEFAULT_ORDER,
-        (false, false) => [
-            QUOTA,
-            PET,
-            CLOCK,
-            WEATHER,
-            BATTERY,
-            MUSIC,
-            FOCUS,
-            PERFORMANCE,
-            BLUETOOTH,
-        ],
-    };
-    preferred.map(ResidentItem::Builtin).into()
-}
+use surface::Surface;
 fn crossing(from: usize, to: usize, cursor: egui::Pos2, cell: Rect) -> bool {
     cell.contains(cursor)
         && match from.cmp(&to) {
@@ -49,44 +23,26 @@ fn crossing(from: usize, to: usize, cursor: egui::Pos2, cell: Rect) -> bool {
 }
 impl App {
     pub(crate) fn resident_order_settings(&mut self, ui: &mut egui::Ui) {
-        let defaults = builtin_defaults(self.side(), self.settings.show_battery);
-        let mut order = self.settings.resident_order.clone();
-        for item in &defaults {
-            if !order.contains(item) {
-                order.push(item.clone());
-            }
-        }
         ui.horizontal(|ui| {
             ui.label(crate::tr!("常驻顺序", "Status item order"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button(crate::tr!("恢复默认", "Reset")).clicked() {
                     self.settings.resident_order.clear();
-                    order = defaults;
+                    self.settings.save();
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
             });
         });
         ui.add_space(12.);
-        let (samples, mut layout) = Samples::read(self, ui.ctx());
-        let mut slots = Vec::with_capacity(order.len());
-        let mut indices = Vec::with_capacity(order.len());
-        for (idx, key) in order.iter().enumerate() {
-            let slot = match key {
-                ResidentItem::Builtin(slot) if layout.x.get(*slot).is_some_and(Option::is_some) => {
-                    *slot
-                }
-                _ => continue,
-            };
-            slots.push(slot);
-            indices.push(idx);
-        }
-        layout.reorder(&slots);
+        let mut order = self.editable_resident_order();
+        let samples = Samples::read(self);
+        let (items, width) = samples.items(self, ui.ctx(), &order);
         let list_id = ui.id();
         let available = ui.available_width();
-        let surface_width = (layout.width * 0.75 + 28.).max(available);
+        let surface_width = (width * 0.75 + 28.).max(available);
         let scrolling = surface_width > available + 0.5;
         let mut strip = |ui: &mut egui::Ui| {
-            let surface = Surface::new(self, ui, layout.width, surface_width);
+            let surface = Surface::new(self, ui, width, surface_width);
             let painter_id = ui.layer_id();
             let shapes_start = crate::skin_paint::shape_count(ui.ctx(), painter_id);
             let mut canvas = Card::new(ui, surface.body.min, surface.stage);
@@ -103,13 +59,18 @@ impl App {
                 }
             }
             let mut change = None;
-            for (&idx, &slot) in indices.iter().zip(&slots) {
-                let key = &order[idx];
-                let Some((left, right)) = slot_range(&layout, slot) else {
+            for item in &items {
+                let key = &item.key;
+                let Some(idx) = order.iter().position(|row| row == key) else {
                     continue;
                 };
-                let cell = canvas.rect(left - 5., 1., right - left + 10., 28.);
-                let id = list_id.with(("resident-icon", slot));
+                let left = item.left;
+                let right = left + item.width;
+                let cell = canvas.rect(left - 5., 1., item.width + 10., 28.);
+                let id = match key {
+                    ResidentItem::Builtin(slot) => list_id.with(("resident-icon", slot)),
+                    _ => list_id.with(("resident-source", key)),
+                };
                 let hit = ui
                     .interact(cell, id, egui::Sense::click_and_drag())
                     .on_hover_cursor(egui::CursorIcon::Grab);
@@ -127,25 +88,41 @@ impl App {
                 if is_dragged {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     if let Some(p) = cursor {
-                        shift = surface.slot_offset(p, left, right, layout.width);
+                        shift = surface.slot_offset(p, left, right, width);
                     }
                 } else if hit.hovered() {
                     ui.painter()
                         .rect_filled(cell, 6., Color32::from_white_alpha(18));
                 }
-                let x = layout.width / 2. + layout.x[slot].unwrap();
-                let (active, name) = (samples.active(self, slot), samples.name(slot));
+                let (active, name) = (item.active, &item.name);
                 let visual = canvas
                     .shifted(shift, 0.)
                     .faded(if active || is_dragged { 1. } else { 0.38 })
                     .ghost();
-                samples.draw(self, &visual, &layout, slot, x);
+                samples.draw(self, &visual, item);
                 if is_dragged {
                     let anchor = egui::pos2(cell.center().x, surface.body.bottom() + 6.);
                     ui.painter().line_segment(
                         [anchor, anchor + egui::vec2(0., 6.)],
                         egui::Stroke::new(2., theme::BLUE),
                     );
+                }
+                if hit.has_focus() {
+                    let direction = ui.input(|i| {
+                        if i.key_pressed(egui::Key::ArrowLeft) {
+                            -1
+                        } else if i.key_pressed(egui::Key::ArrowRight) {
+                            1
+                        } else {
+                            0
+                        }
+                    });
+                    if direction != 0 {
+                        let target = idx.saturating_add_signed(direction).min(order.len() - 1);
+                        if target != idx {
+                            change = Some((idx, target));
+                        }
+                    }
                 }
                 hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
                 hit.on_hover_text(name);
@@ -163,12 +140,21 @@ impl App {
                 let item = order.remove(from);
                 order.insert(to, item);
                 self.settings.resident_order.clone_from(&order);
+                if !held {
+                    self.settings.save();
+                }
                 ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+            if dragging.is_some() && ui.input(|i| i.pointer.any_released()) {
+                self.settings.save();
             }
             ui.painter().text(
                 egui::pos2(surface.view.center().x, surface.stage.bottom() - 22.),
                 egui::Align2::CENTER_CENTER,
-                crate::tr!("按住组件左右拖动", "Drag items left or right"),
+                crate::tr!(
+                    "在此拖动组件排序 · 在桌面胶囊上按住 Alt 拖动",
+                    "Drag to reorder here · Alt-drag on the desktop capsule"
+                ),
                 theme::font(11., W::Regular),
                 Color32::from_gray(160),
             );

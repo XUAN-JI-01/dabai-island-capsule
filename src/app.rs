@@ -13,6 +13,7 @@ mod navigation_state;
 mod messages;
 mod edits;
 mod resident_header;
+mod resident_reorder;
 mod card_shell;
 mod surface;
 use surface::{round_rect_points,pill_shadow};
@@ -76,6 +77,8 @@ pub const FLARE: f32 = 17.6; // 顶部外翻肩宽
 pub const FLARE_H: f32 = 16.0; // 外翻收敛高度
 pub const RAD: f32 = 33.0; // 底部圆角
 pub const WIN_W: f32 = 640.0; // 窗口（透明画布）
+const RESIDENT_MARGIN: f32 = 16.0;
+const MAX_RESIDENT_ROW: f32 = WIN_W - 2.0 * RESIDENT_MARGIN;
 pub const CANVAS_W: f32 = WIN_W + 320.0; // 保留右侧通知及阴影的完整空间，原岛仍按 WIN_W 定位。
 pub const WIN_H: f32 = 378.0 + PAGE_SHORTCUT_ROW_H; // 性能页展开 360 高，再留出投影
 /// 胶囊皮肤与屏幕顶边的间隙。
@@ -150,6 +153,7 @@ pub struct Env {
     pub cancel_position_drag: bool,
     /// 窗口移开后也能在原生桌面上识别松手。
     pub primary_down: Option<bool>,
+    pub resident_alt_down: bool,
     pub idle_seconds: Option<f64>,
     /// 当前会话是否处于锁屏（Win + L、自动锁屏、唤醒后的登录界面）。
     pub screen_locked: bool,
@@ -712,6 +716,7 @@ pub struct App {
     pub(crate) reveal: f32,
     position_drag: Option<PositionDrag>,
     resident_press: Option<(Pos2, Rect)>,
+    resident_sort: Option<resident_reorder::Drag>,
     resident_pet_press: Option<Pos2>,
     pull: crate::liquid_drag::Pull,
     /// 拖动中和松手落位期间的窗口位置（未取整），落定后回到 `settings.island_offset`。
@@ -957,6 +962,7 @@ impl App {
             reveal: 0.0,
             position_drag: None,
             resident_press: None,
+            resident_sort: None,
             resident_pet_press: None,
             pull: Default::default(),
             drag_glide: None,
@@ -1346,7 +1352,21 @@ impl App {
     }
 
     pub fn requested_horizontal_width(&self) -> f32 {
-        WIN_W
+        // Size the native backing before the pointer arrives. The extra space to
+        // the right of this anchor belongs to notifications and cannot hold a left endcap.
+        let row = self.resident.target.width.min(MAX_RESIDENT_ROW);
+        let with_hover = row * SWELL.0 + 2.0 * RESIDENT_MARGIN;
+        // At the far end of a saved offset the legacy anchor can overhang the
+        // work area. Grow into its wide placement before a hover at that edge.
+        let clipped_anchor = self.horizontal_width <= WIN_W
+            && self.screen.is_some_and(|screen| screen.width() > WIN_W)
+            && self.horizontal_body_limit() < with_hover;
+        with_hover.max(if clipped_anchor { WIN_W + 1. } else { WIN_W })
+    }
+
+    fn horizontal_body_limit(&self) -> f32 {
+        let span = self.horizontal_width;
+        self.screen.map_or(span, |screen| screen.right().min(span) - screen.left().max(0.)).max(1.)
     }
 
     /// 0 = 药丸，1 = 完整面板（展开时可略超过 1）。
@@ -1400,6 +1420,7 @@ impl App {
         self.tick_desk(&ctx, env);
         self.animate_notice();
         self.update_media(env, &ctx);
+        self.prepare_idle_fold(&ctx, win, env);
         let resident_day = self.plan_resident_row(&ctx, env);
 
         // 胶囊皮肤悬浮在屏幕顶边下方。
@@ -1423,13 +1444,15 @@ impl App {
         let raw_panel=self.island_rect(win,self.w.pos,self.h.pos);
         let (offset,badge,notice)=self.bar_parts(win,raw_panel);
         let cx=win.center().x+offset.x;
-        let hit = if side {self.side_hit_rect(win,p_prev,self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx, top, p_prev))};
+        let hit = self.resident_hit_region(win, offset);
         // Observe the existing resident surface, preserving short taps and the pet's press.
         // An overlay widget would steal the individual buttons' events.
         let primary = egui::PointerButton::Primary;
-        if !self.open && p_prev < 0.08 && !self.effective_minimal() && !env.screen_locked
+        let resident_interactive = !self.open && p_prev < 0.08 && !self.effective_minimal() && !env.screen_locked
             && self.notice.is_none() && self.hud_alpha < 0.01 && self.dabai.peek.is_none()
-            && !env.fullscreen_hidden && !self.drag_hot && self.position_drag.is_none()
+            && !self.dabai.hidden && !env.fullscreen_hidden && !self.drag_hot && self.position_drag.is_none();
+        let sorting = self.handle_resident_sort(&ctx, env, raw_panel.translate(offset), resident_interactive);
+        if !sorting && resident_interactive
             && ctx.input(|i| i.pointer.button_pressed(primary)) {
             self.resident_press = ctx.input(|i|i.pointer.press_origin())
                 .filter(|p|raw_panel.translate(offset).contains(*p)).zip(env.screen);
@@ -1458,7 +1481,7 @@ impl App {
                 if let Some(m)=self.desk.inbox.iter_mut().find(|m|m.id==id){m.unread=false;}
             }
         }
-        let can_keep_hover = !env.fullscreen_hidden && !env.screen_locked && self.position_drag.is_none();
+        let can_keep_hover = !sorting && !env.fullscreen_hidden && !env.screen_locked && self.position_drag.is_none();
         if !can_keep_hover || !self.open && !self.hover_lock {
             self.hover_open_area = None;
         }
@@ -1469,7 +1492,7 @@ impl App {
             && !env.fullscreen_hidden && !env.screen_locked && env.cursor.is_some_and(|c|area.contains(c))
             && !ctx.input(|i|i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape)));
         let pet_id=if side {"dabai-side-pet"} else {"dabai-pet-touch"};
-        let pet_target=(!self.open && !self.effective_minimal() && self.settings.pet && self.notice.is_none() && self.dabai.peek.is_none()
+        let pet_target=(!sorting && !self.open && !self.effective_minimal() && self.settings.pet && self.notice.is_none() && self.dabai.peek.is_none()
             && !env.screen_locked && !env.fullscreen_hidden && self.position_drag.is_none())
             .then(||ctx.read_response(egui::Id::new(("card",true,pet_id)))).flatten().map(|r|r.rect);
         let over_pet=pet_target.zip(env.cursor).is_some_and(|(r,p)|r.contains(p));
@@ -1499,8 +1522,10 @@ impl App {
         if self.resident_pet_press.zip(env.cursor).is_some_and(|(a,b)|a.distance_sq(b)>=36.0)
             || pet_target.is_none() {self.resident_pet_press=None;}
         if self.resident_pet_press.is_some(){ self.dabai.pet_gesture_until=env.t+2.0; }
-        if ctx.input(|i|i.pointer.button_released(primary)) && self.resident_pet_press.take().is_some()
-            && over_pet && ctx.input(|i|i.pointer.button_clicked(primary)) {
+        let pet_tapped=ctx.input(|i|i.pointer.button_released(primary)) && self.resident_pet_press.take().is_some()
+            && over_pet && ctx.input(|i|i.pointer.button_clicked(primary));
+        let open_home=pet_tapped && self.settings.dabai.home_enabled;
+        if pet_tapped {
             self.touch_dabai(crate::dabai_gestures::paired_tap(&ctx,egui::Id::new(("card",true,pet_id))));
         }
         let pet_handling_tap=over_pet && env.t<self.dabai.pet_gesture_until;
@@ -1525,12 +1550,12 @@ impl App {
         let was_open = self.open;
         self.idle_edge(&ctx,inside,env.t,self.drag_hot);
         let grip_press=self.dabai.hidden&&inside&&ctx.input(|i|i.pointer.primary_pressed());
-        let capsule_click=!self.open && inside && !over_pet && self.notice.is_none() && self.dabai.peek.is_none()
+        let capsule_click=!sorting && !self.open && inside && !over_pet && self.notice.is_none() && self.dabai.peek.is_none()
             && self.position_drag.is_none() && ctx.input(|i|i.pointer.button_clicked(egui::PointerButton::Primary));
         let waking = self.wait_for_resident(&ctx, inside && can_keep_hover, grip_press || capsule_click, env.t);
-        let explicit_open = capsule_click && self.strip_wake.is_none();
+        let explicit_open = open_home || capsule_click && self.strip_wake.is_none();
         if explicit_open { self.hover_lock = false; }
-        let want = explicit_open || self.resident_press.is_none() && want && (!waking || self.drag_hot || self.hold_open);
+        let want = !sorting && (explicit_open || self.resident_press.is_none() && want && (!waking || self.drag_hot || self.hold_open));
         let tracking = !self.open && want && hover_wants_open && !explicit_open && !waking && !self.drag_hot;
         if let Some(cursor) = env.cursor.filter(|_| tracking) {
             // Compare with the first sample, so even a slow sweep across the row restarts the dwell.
@@ -1547,6 +1572,9 @@ impl App {
             f64::from(self.settings.dabai.dwell.clamp(0.1, 2.0))
         } else { AUXILIARY_HOVER_DELAY };
         self.morph(want, inside, env.t, dt, intent, explicit_open);
+        if open_home && self.open {
+            self.choose_tab(&crate::dabai::Tab::Home);
+        }
         if self.position_drag.is_some() && (!bar::animations_enabled() || ctx.style().animation_time<=0.0) {
             self.w.snap(self.w.target);
             self.h.snap(self.h.target);
@@ -1688,6 +1716,7 @@ impl App {
         face_pointer.sense_gestures = can_sense && face_surface.is_some();
         face_pointer.face_visible = !env.screen_locked && !env.fullscreen_hidden && (!minimal_pill || self.open);
         let mut base = Card::new(ui, origin, clip);
+        if sorting { base.live = false; }
         base.face_pointer = Some(&face_pointer);
         self.cursor_local = env.cursor.map(|p| base.to_local(p));
 
@@ -1709,7 +1738,8 @@ impl App {
             let face = base.shifted(panel.left()-origin.x, panel.center().y-origin.y-15.5).faded(self.hud_alpha);
             self.pet.dabai_face = self.face_index();
             self.pet.draw(&face, self.pet_space()/2.0, self.t, palette);
-        } else if pet_alpha>0.004 && !minimal_pill && self.dabai.peek.is_none() {
+        } else if pet_alpha>0.004 && !minimal_pill && self.dabai.peek.is_none()
+            && (!self.folding_residents() || self.resident.target.x[bar::PET].is_some()) {
             let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
             let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
@@ -1781,7 +1811,9 @@ impl App {
             crate::skin_paint::recolor_layer(&ctx,layer,&gaps,&colors);
         }
         #[cfg(all(windows, feature = "sdk-material"))]
-        if self.material_appearance.ready && self.effective_skin() == model::Skin::Liquid {
+        if env.material_active && self.glassy() && self.effective_skin() == model::Skin::Liquid {
+            // Resolve foreground ink on the plate actually drawn in this frame.
+            // The previous frame may have used the fallback during a resize.
             crate::skin_paint::mark_liquid_text(&ctx, layer, content_from);
         }
         // 原生裁剪还需包含悬停提示；只扩大绘制区域，保持桌面点击穿透。
@@ -1837,7 +1869,7 @@ impl App {
         let animating = transitioning || ambient || face_pointer.blinking.get();
         let repaint_after = interval.min(face_pointer.next_blink.get());
         cmds.append(&mut self.pending);
-        let next_hit=if side {self.side_hit_rect(win,self.progress(),self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx,top,self.progress()))};
+        let next_hit=self.resident_hit_region(win,offset);
         if page_before!=self.page && self.open {
             let final_hit = if side {
                 self.side_hit_rect(win, self.progress(), self.expanded_height()).translate(offset)
@@ -2121,7 +2153,7 @@ impl App {
 
     pub fn dragging_position(&self)->bool {self.position_drag.is_some()}
 
-    pub fn tracking_position_pointer(&self)->bool { self.dragging_position() || self.resident_press.is_some() }
+    pub fn tracking_position_pointer(&self)->bool { self.dragging_position() || self.resident_press.is_some() || self.resident_sort.is_some() }
 
     fn floating_lens(&self)->bool { self.effective_skin()==model::Skin::Liquid && self.pull.rounded() }
 
@@ -2191,7 +2223,8 @@ impl App {
         let home_visible = self.open && self.desk.view == crate::capsule_desk::View::Home;
         let resident_enabled = self.settings.pet && !self.effective_minimal();
         if !resident_enabled && !home_visible { self.pet.reaction = None; self.pet.waking_until = 0.0; self.pet.expressions.clear(); }
-        let available = self.pet_enabled() && !self.open && !self.drag_hot;
+        let available = self.pet_enabled() && !self.open && !self.drag_hot
+            && (!self.folding_residents() || self.resident.target.x[bar::PET].is_some());
         let shown = available;
         self.pet_a = anim::approach(self.pet_a, if shown {1.0}else{0.0}, 9.0, self.dt);
         let visible = available && self.pet_a > 0.7 && self.progress() < 0.1;

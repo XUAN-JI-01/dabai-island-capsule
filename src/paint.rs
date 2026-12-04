@@ -6,6 +6,8 @@
 use crate::theme::{self, font, W};
 use eframe::egui::{self, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, Vec2};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+mod rolling;
+pub(crate) use rolling::progress as digit_roll_progress;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum H {
@@ -21,6 +23,7 @@ pub struct Card<'a> {
     pub origin: Pos2,
     pub s: f32,
     pub live: bool,
+    pub(crate) readout: Option<Id>,
     pub(crate) face_pointer: Option<&'a crate::dabai_gestures::FramePointer>,
 }
 
@@ -31,6 +34,7 @@ impl<'a> Card<'a> {
             origin,
             s: 1.,
             live: true,
+            readout: None,
             face_pointer: None,
             painter: ui.painter().with_clip_rect(clip),
         }
@@ -128,7 +132,7 @@ impl<'a> Card<'a> {
             H::Right => 1.,
         };
         let anchored = self.pos(x, y) - egui::vec2(width * fraction, offset);
-        self.painter.galley(anchored, galley, ink);
+        self.paint_readout(anchored, galley, ink);
         width / self.s
     }
     pub fn centered_text(
@@ -282,7 +286,7 @@ impl<'a> Card<'a> {
             .mesh_bounds
             .center()
             .y;
-        self.painter.galley(origin, galley, color);
+        self.paint_readout(origin, galley, color);
     }
     /// Find the largest prefix that fits without allocating a character array or splitting UTF-8.
     fn prefix_end(text: &str, mut fits: impl FnMut(&str) -> bool) -> usize {

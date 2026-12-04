@@ -98,8 +98,10 @@ impl State {
         }
         snap.relay.as_ref().map(|q| q.compact())
     }
-    pub(super) fn balance_loading(&self, id: &str) -> bool {
-        !self.rows.contains_key(id) || self.busy.contains(id) && self.balance_text(id).is_none()
+    pub(super) fn balance_loading(&self, account: &Account) -> bool {
+        let waiting = !self.rows.contains_key(&account.id)
+            || self.busy.contains(&account.id) && self.balance_text(&account.id).is_none();
+        waiting && (account.provider != Provider::WorkBuddy || self.workbuddy_login_action(account).is_none())
     }
     pub(super) fn resident_balance(&self, id: &str) -> Option<String> {
         let s = self.latest(id)?;

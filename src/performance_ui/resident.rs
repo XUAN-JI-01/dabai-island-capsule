@@ -65,7 +65,12 @@ fn ring_reading(c: &Card, r: &Reading, i: usize, origin: Pos2, rail: Rail) {
         Rail::Across => (11., 0., H::Left),
         Rail::Down => (0., 14., H::Center),
     };
-    c.resident_value(
+    let metric = [Metric::Cpu, Metric::Gpu, Metric::Ram][i];
+    let group = match rail {
+        Rail::Across => "resident-performance",
+        Rail::Down => "side-performance",
+    };
+    c.rolling((group, metric.bit())).resident_value(
         origin.x + dx,
         origin.y + dy,
         &percent(level),
@@ -97,7 +102,8 @@ fn rate_pair(c: &Card, r: &Reading, pair: [Metric; 2], bounds: [f32; 2], y: f32,
             metric_color(m),
             H::Left,
         );
-        c.centered_text(bounds[1], line, &text, size, W::Bold, INK, H::Right);
+        c.rolling(("resident-performance-rate", m.bit(), matches!(rail, Rail::Down)))
+            .centered_text(bounds[1], line, &text, size, W::Bold, INK, H::Right);
     }
 }
 
@@ -112,7 +118,7 @@ impl App {
                 let text = value(m, r, Rail::Across);
                 let room = width - 9. - c.text_w(caption, 8., W::Semibold);
                 c.centered_text(left + 2., y, caption, 8., W::Semibold, metric_color(m), H::Left);
-                c.centered_text(
+                c.rolling(("resident-performance", m.bit())).centered_text(
                     left + width - 4.,
                     y,
                     &text,
@@ -134,7 +140,7 @@ impl App {
                 metric_color(first),
                 H::Center,
             );
-            c.centered_text(
+            c.rolling(("resident-performance", first.bit())).centered_text(
                 x,
                 20.5,
                 &number,
@@ -192,7 +198,7 @@ impl App {
                     (left + 2., [left + 40., 6., 64., 18.])
                 };
                 c.centered_text(tx, 8.5, "CPU", 8., W::Semibold, CPU_COLOR, H::Left);
-                c.centered_text(tx, 20.5, &percent(r.cpu), 12., W::Bold, INK, H::Left);
+                c.rolling(("resident-performance", Metric::Cpu.bit())).centered_text(tx, 20.5, &percent(r.cpu), 12., W::Bold, INK, H::Left);
                 if style == BarStyle::Cores {
                     self.core_bars(c, graph, 16, None);
                 } else {
@@ -277,7 +283,7 @@ impl App {
                             metric_color(first),
                             H::Center,
                         );
-                        c.centered_text(
+                        c.rolling(("side-performance", first.bit())).centered_text(
                             x,
                             ty + 10.,
                             &text,
@@ -319,7 +325,7 @@ impl App {
             }
             BarStyle::Pulse | BarStyle::Cores => {
                 c.centered_text(x, top + 6., "CPU", 7.5, W::Semibold, CPU_COLOR, H::Center);
-                c.centered_text(x, top + 17., &percent(r.cpu), 10., W::Bold, INK, H::Center);
+                c.rolling(("side-performance", Metric::Cpu.bit())).centered_text(x, top + 17., &percent(r.cpu), 10., W::Bold, INK, H::Center);
                 if style == BarStyle::Pulse {
                     self.cpu_trace_with_tip(c, [x - 14., top + 27., 28., 15.]);
                 } else {

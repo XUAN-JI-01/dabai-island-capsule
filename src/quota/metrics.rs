@@ -353,6 +353,7 @@ pub fn parse(provider: Provider, doc: &Value) -> Result<Snapshot, String> {
         }
         Provider::Kimi => return super::kimi_session::snapshot(doc),
         Provider::DeepSeek => return deepseek::parse(doc),
+        Provider::WorkBuddy => return workbuddy::parse(doc),
         other if other.api_key() => return Err("请使用对应服务的地区及协议解析额度".into()),
         _ => return Err(super::official_usage::official_only_message()),
     }

@@ -263,6 +263,7 @@ impl Settings {
     fn from_records(records:impl IntoIterator<Item=(String,String)>)->Self {
         let mut s = Self::default();
         let mut resident_custom_seen=false;let mut has_dabai_preferences=false;
+        let mut individual_order_seen = false;
         let mut meters=metric_settings::MeterChoices::default();
         for (k, v) in records {
             if settings_text::apply_switch(&mut s, &k, &v) || meters.apply(&mut s,&k,&v) { continue; }
@@ -283,7 +284,11 @@ impl Settings {
                 "pet" => s.pet = v == "1" || v.eq_ignore_ascii_case("true"),
                 "minimal" => s.minimal = v == "1" || v.eq_ignore_ascii_case("true"),
                 "avoid_apps" => s.avoid_apps = serde_json::from_str(&v).unwrap_or_default(),
-                "resident_order" => s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v),
+                "resident_order" if !individual_order_seen => s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v),
+                "resident_order_items" if v.starts_with('[') && serde_json::from_str::<Vec<String>>(&v).is_ok() => {
+                    s.resident_order = crate::bar_layout::ResidentItem::parse_order(&v);
+                    individual_order_seen = true;
+                }
                 "page_order" => {
                     if let Ok(order)=v.split(',').map(str::parse::<usize>).collect::<Result<Vec<_>,_>>() {
                         if (8..=s.page_order.len()).contains(&order.len()) && order.iter().all(|&p|p<s.page_order.len()) {

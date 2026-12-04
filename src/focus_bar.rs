@@ -185,7 +185,7 @@ pub(crate) fn draw(c: &Card, cx: f32, cy: f32, t: f64, pomo: &Pomo, total: f32, 
     let remaining = pomo.remaining.max(0.).ceil() as u32;
     let time = format!("{:02}:{:02}", remaining / 60, remaining % 60);
     let font = if compact { 10. } else { 11. };
-    c.text(
+    c.rolling(("resident-focus-countdown", pomo.phase == Phase::Focus)).text(
         cx + slot * 0.5 - 20.,
         cy + 4.8,
         &time,

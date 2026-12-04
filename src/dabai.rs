@@ -20,6 +20,7 @@ pub(crate) struct Preferences {
     pub workbuddy:bool,pub kimi:bool,pub doubao:bool,pub jimeng_enabled:bool,pub jimeng_cli:String,
     pub agent:bool, pub claude:bool, pub codex:bool, pub quota:bool, pub status_first:bool,
     pub auto_edge:bool, pub edge_delay:u32, pub dwell:f32, pub click_only:bool,
+    pub idle_fold:crate::idle_resident::Preferences,
     pub keep_agent:bool, pub keep_music:bool, pub keep_timer:bool, pub privacy_lights:bool,
     pub toolbar:Vec<String>,
     pub camera_light:bool, pub mic_light:bool, pub location_light:bool, pub unread_light:bool,
@@ -31,7 +32,7 @@ pub(crate) struct Preferences {
 }
 impl Default for Preferences {
     fn default()->Self {Self{home_apps:crate::island_home::defaults(),home_enabled:true,controls_enabled:true,payroll:Default::default(),check_releases:false,message_sources:Vec::new(),inbox_qq:None,inbox_mail:true,workbuddy:true,kimi:true,doubao:true,jimeng_enabled:false,jimeng_cli:String::new(),agent:true,claude:true,codex:true,quota:true,status_first:true,
-        brightness_target:None,auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,
+        brightness_target:None,auto_edge:false,edge_delay:30,dwell:0.65,click_only:false,idle_fold:Default::default(),
         keep_agent:true,keep_music:true,keep_timer:true,privacy_lights:true,toolbar:Vec::new(),camera_light:true,mic_light:true,location_light:true,unread_light:true,indicator_colors:IndicatorColors::default(),hidden_agent_quotas:Vec::new(),
         jimeng_pinned:false,local_activity:true,show_session_title:false,first_seen_sort:false,group_sessions:0,
         popup_wait:true,popup_done:false,reply_popup:true,agent_sound:false,island_approval:true}}
@@ -47,6 +48,7 @@ impl Preferences {
 }
 #[derive(Default)]
 pub(crate) struct Runtime {
+    pub idle_fold:crate::idle_resident::State,
     pub home:crate::island_home::State,
     pub controls:crate::control_page::State,
     pub privacy:crate::privacy_activity::Watch,
@@ -166,21 +168,20 @@ impl App {
         let account=|i:usize|self.quota.config.accounts.get(i).map(|a|quota(a.id.clone()));
         let plain=|tab|Some((tab,None));
         let target=if self.side(){
-            let items=self.side_items();let total:f32=items.iter().map(|i|i.height(self.settings.clock_seconds)).sum();
+            let items=self.side_resident_rows(None);let total:f32=items.iter().map(|(_,extent)|extent).sum();
             let scale=(self.resident_limit()/(total+14.0)).min(1.0);
             let mut y=(pos.y-panel.center().y)/scale+total/2.0;
             if y<0.0{return None;}
-            let item=items.into_iter().find(|i|{let h=i.height(self.settings.clock_seconds);if y<h{true}else{y-=h;false}})?;
+            let (item,_)=items.into_iter().find(|(_,extent)|{if y<*extent{true}else{y-=extent;false}})?;
             match item{SideItem::Pet if self.settings.dabai.home_enabled=>plain(Tab::Home),SideItem::Clock|SideItem::Focus=>plain(Tab::Page(1)),SideItem::Date(_)=>plain(Tab::Page(7)),
-                SideItem::Weather=>plain(Tab::Page(8)),SideItem::Wireless=>plain(Tab::Page(10)),SideItem::Music=>plain(Tab::Page(0)),
+                SideItem::Weather=>plain(Tab::Page(8)),SideItem::Wireless|SideItem::SecondWireless=>plain(Tab::Page(10)),SideItem::Music=>plain(Tab::Page(0)),
                 SideItem::Performance(_)|SideItem::Battery=>plain(Tab::Page(9)),SideItem::Bell=>plain(Tab::Messages),
                 SideItem::Pay=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),SideItem::Quota(i,_)=>account(i),SideItem::Jimeng=>Some(quota("@jimeng".into())),SideItem::AgentTitle=>plain(Tab::Agent),#[allow(unreachable_patterns)] _=>None}
         }else{
-            let layout=self.resident.current();let x=(pos.x-panel.center().x)/self.resident_fit().max(0.01);
-            let slot=layout.x.iter().enumerate().filter_map(|(i,v)|v.map(|cx|(i,(x-cx).abs())))
-                .filter(|(i,dx)|*dx<=layout.widths[*i]/2.0+2.0).min_by(|a,b|a.1.total_cmp(&b.1))?.0;
+            let layout=self.resident.current();
+            let slot=self.horizontal_resident_slot_at(&layout,pos,panel)?;
             match slot{bar::CLOCK|bar::FOCUS=>plain(Tab::Page(1)),bar::MUSIC=>plain(Tab::Page(0)),bar::WEATHER=>plain(Tab::Page(8)),
-                bar::PAYROLL=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),bar::PET if self.settings.dabai.home_enabled=>plain(Tab::Home),bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
+                bar::PAYROLL=>plain(Tab::Page(crate::app::PAYROLL_PAGE)),bar::PET if self.settings.dabai.home_enabled=>plain(Tab::Home),bar::AGENT_TITLE=>plain(Tab::Agent),bar::BATTERY|bar::PERFORMANCE=>plain(Tab::Page(9)),bar::BLUETOOTH|bar::SECOND_WIRELESS=>plain(Tab::Page(10)),bar::BELL=>plain(Tab::Messages),
                 _ => {
                     let position = layout.quota_slots().position(|item| item == slot)?;
                     match *self.quota_bar_sources().get(position)? {
@@ -215,10 +216,14 @@ impl App {
         let p=&self.settings.dabai;
         let active=self.desk.sessions.iter().any(|s|p.enabled(s.event.agent)&&matches!(s.event.stage,Stage::Running|Stage::Approval|Stage::Waiting));
         let hold=self.open||self.settings_open||drag||self.dragging_position()||self.dabai.peek.is_some()||self.notice.is_some()
+            ||(p.idle_fold.enabled && self.dabai.idle_fold.began.is_none())
             ||(p.keep_agent&&active)||(p.keep_timer&&self.pomo.running)||(p.keep_music&&self.media.playing);
         if !p.auto_edge||hold {self.dabai.hidden=false;self.dabai.last_touch=Some(t);return;}
         if inside && !self.dabai.hidden { self.dabai.last_touch = Some(t); return; }
-        let last=*self.dabai.last_touch.get_or_insert(t);
+        let mut last=*self.dabai.last_touch.get_or_insert(t);
+        if p.idle_fold.enabled {
+            if let Some(folded_at)=self.dabai.idle_fold.began {last=last.max(folded_at);}
+        }
         let delay=f64::from(p.edge_delay.clamp(5,600));
         let remaining=last+delay-t;
         if remaining<=0.0 {self.dabai.hidden=true;}else{ctx.request_repaint_after(Duration::from_secs_f64(remaining));}

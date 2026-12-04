@@ -96,9 +96,10 @@ mod tests {
         assert!(side_amount(f64::NAN,"¥").contains("--"));
     }
     #[test] fn deepseek_missing_balance_distinguishes_loading_and_failure(){
-        let mut state=State::default();assert!(state.balance_loading("test"));assert!(state.balance_text("test").is_none());
-        state.rows.insert("test".into(),Err("无法连接".into()));assert!(!state.balance_loading("test"));assert!(state.balance_text("test").is_none());
-        state.busy.insert("test".into());assert!(state.balance_loading("test"));
+        let account=Account{id:"test".into(),alias:"DeepSeek".into(),provider:Provider::DeepSeek,source:Default::default(),slot:None,enabled:true,pinned:true};
+        let mut state=State::default();assert!(state.balance_loading(&account));assert!(state.balance_text("test").is_none());
+        state.rows.insert("test".into(),Err("无法连接".into()));assert!(!state.balance_loading(&account));assert!(state.balance_text("test").is_none());
+        state.busy.insert("test".into());assert!(state.balance_loading(&account));
     }
     #[test] fn zcode_badge_has_clear_corners_and_a_visible_edge(){
         let icon=egui_extras::image::load_svg_bytes_with_size(include_bytes!("../../assets/ai-icons/zcode.svg"),Some(egui::load::SizeHint::Size(26,26))).unwrap();

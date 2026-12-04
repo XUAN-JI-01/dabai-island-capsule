@@ -6,8 +6,8 @@ use eframe::egui::{self, Ui};
 use std::time::Duration;
 
 impl State {
-    fn request_pending(&self) -> bool {
-        self.api_connecting.is_some() || self.deepseek_connecting.is_some()
+    pub(super) fn request_pending(&self) -> bool {
+        self.api_connecting.is_some() || self.deepseek_connecting.is_some() || self.workbuddy_connecting.is_some()
     }
     fn switch_service(&mut self, next: Provider) {
         let same_relay = self.provider.relay() && next.relay();
@@ -165,15 +165,17 @@ impl App {
                     .show(ui, |ui| {
                         service_picker(ui, &mut self.quota);
                         settings_control_row(ui, crate::tr!("备注", "Label"), 56., |ui| {
-                            ui.add_sized(
-                                [ui.available_width(), 27.],
-                                egui::TextEdit::singleline(&mut self.quota.alias)
-                                    .vertical_align(egui::Align::Center)
-                                    .hint_text(crate::tr!(
-                                        "例如：个人、工作、备用",
-                                        "e.g. Personal, Work, Backup"
-                                    )),
-                            )
+                            ui.add_enabled_ui(self.quota.workbuddy_connecting.is_none(), |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), 27.],
+                                    egui::TextEdit::singleline(&mut self.quota.alias)
+                                        .vertical_align(egui::Align::Center)
+                                        .hint_text(crate::tr!(
+                                            "例如：个人、工作、备用",
+                                            "e.g. Personal, Work, Backup"
+                                        )),
+                                )
+                            }).inner
                         });
                         closed = self.connection_options(ui);
                         if !self.quota.note.is_empty() {
@@ -213,6 +215,7 @@ impl App {
             return self.shortcut_actions(ui, url);
         }
         match source {
+            Provider::WorkBuddy => self.workbuddy_authorization_form(ui),
             Provider::DeepSeek => self.deepseek_options(ui),
             Provider::Kimi => return self.kimi_options(ui),
             Provider::Claude => return self.claude_options(ui),

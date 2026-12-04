@@ -6,6 +6,12 @@ use super::*;
 enum Aim { Keep, Resident, Anticipate, Card }
 
 impl App {
+    fn hover_width(&self, resting: f32) -> f32 {
+        if self.side() { return resting * SWELL.1; }
+        let drawable = (self.horizontal_body_limit() - 2.).max(resting);
+        (resting * SWELL.0).min(drawable)
+    }
+
     pub(super) fn tune_morph(&mut self, opening: bool) {
         let soft_lens = bar::animations_enabled() && self.effective_skin() == model::Skin::Liquid;
         let axes = match (opening, soft_lens) {
@@ -69,7 +75,7 @@ impl App {
             // When the resident row is longer than the card, both dimensions
             // share one phase. This prevents a tall, oversized intermediate frame.
             let phase = ((self.h.pos - start_y) / (full - start_y).max(1.)).clamp(0., 1.);
-            let narrow = if self.open { bw * SWELL.0 } else { bw };
+            let narrow = if self.open { self.hover_width(bw) } else { bw };
             self.w.pos = lerp(narrow, PW, 1. - (1. - phase).powi(2));
             self.w.vel = 0.;
             self.w.target = if self.open { PW } else { bw };
@@ -98,10 +104,10 @@ impl App {
                 (self.w.target, self.h.target) = resident;
             }
             Aim::Anticipate => {
-                let scale = if self.side() { (SWELL.1, SWELL.0) } else { SWELL };
+                let height_scale = if self.side() { SWELL.0 } else { SWELL.1 };
                 self.w.tune(SWELL_K.0, SWELL_K.1);
                 self.h.tune(SWELL_K.0, SWELL_K.1);
-                (self.w.target, self.h.target) = (resident.0 * scale.0, resident.1 * scale.1);
+                (self.w.target, self.h.target) = (self.hover_width(resident.0), resident.1 * height_scale);
             }
         }
         self.animate_axes(dt, resident, full);

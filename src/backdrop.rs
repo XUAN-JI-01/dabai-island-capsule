@@ -10,6 +10,7 @@ const INTERVAL: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 struct Selection {
     points: Vec<Point>,
+    liquid: bool,
     last_color: Option<Color>,
 }
 
@@ -30,10 +31,19 @@ impl Sampler {
     }
 
     pub fn set_points(&self, points: impl AsRef<[Point]>) {
+        self.set_material_points(points, false);
+    }
+
+    pub fn set_material_points(&self, points: impl AsRef<[Point]>, liquid: bool) {
         let points = points.as_ref();
         let mut selection = self.selection.lock().unwrap_or_else(|e| e.into_inner());
-        let wake = selection.points.is_empty() != points.is_empty();
-        if selection.points.as_slice() != points {
+        let mode_changed = selection.liquid != liquid;
+        let wake = mode_changed || selection.points.is_empty() != points.is_empty();
+        if mode_changed || selection.points.as_slice() != points {
+            if mode_changed {
+                selection.last_color = None;
+            }
+            selection.liquid = liquid;
             selection.points.clear();
             selection.points.extend_from_slice(points);
             if wake {
@@ -54,19 +64,23 @@ fn observe(
     selection: Arc<Mutex<Selection>>,
     changes: mpsc::Receiver<()>,
     period: Duration,
-    mut read: impl FnMut(&[Point]) -> Option<Color>,
+    mut read: impl FnMut(&[Point], bool) -> Option<Color>,
 ) {
     // Closing the only sender releases either wait immediately when the theme changes.
     let mut points = Vec::new();
     while changes.recv().is_ok() {
         loop {
-            points.clone_from(&selection.lock().unwrap_or_else(|e| e.into_inner()).points);
+            let liquid = {
+                let current = selection.lock().unwrap_or_else(|e| e.into_inner());
+                points.clone_from(&current.points);
+                current.liquid
+            };
             if points.is_empty() {
                 break;
             }
-            if let Some(color) = read(&points) {
+            if let Some(color) = read(&points, liquid) {
                 let mut current = selection.lock().unwrap_or_else(|e| e.into_inner());
-                if current.points == points {
+                if current.points == points && current.liquid == liquid {
                     current.last_color = Some(color);
                 }
             }
@@ -88,15 +102,30 @@ fn colorref(pixel: u32) -> Option<Color> {
     Some([r, g, b].map(|channel| f32::from(channel) / 255.0))
 }
 
-fn desktop_color(points: &[Point]) -> Option<Color> {
+fn middle_sample(colors: impl Iterator<Item = Color>) -> Option<Color> {
+    let mut known = [[0.; 3]; 7];
+    let mut count = 0;
+    for color in colors.take(known.len()) {
+        known[count] = color;
+        count += 1;
+    }
+    if count == 0 { return None; }
+    known[..count].sort_unstable_by(|a, b| crate::glass::rel_luminance(*a).total_cmp(&crate::glass::rel_luminance(*b)));
+    let near = known[(count - 1) / 2];
+    let far = known[count / 2];
+    Some(std::array::from_fn(|i| (near[i] + far[i]) * 0.5))
+}
+
+fn desktop_color(points: &[Point], liquid: bool) -> Option<Color> {
     // One desktop DC for a whole sample. Always release it on the acquiring thread.
     let dc = unsafe { GetDC(None) };
     if dc.0.is_null() {
         return None;
     }
-    let sampled = crate::glass::estimate_pixels(points.iter().filter_map(|&(x, y)| {
+    let colors = points.iter().filter_map(|&(x, y)| {
         colorref(unsafe { GetPixel(dc, x, y) }.0)
-    }));
+    });
+    let sampled = if liquid { middle_sample(colors) } else { crate::glass::estimate_pixels(colors) };
     unsafe {
         let _ = ReleaseDC(None, dc);
     }
@@ -124,7 +153,7 @@ mod tests {
         let (complete, next_color) = mpsc::channel();
         let reader = Arc::clone(&sampler.selection);
         let worker = std::thread::spawn(move || {
-            observe(reader, changes, Duration::from_secs(60), |points| {
+            observe(reader, changes, Duration::from_secs(60), |points, _| {
                 started.send(points.to_vec()).unwrap();
                 next_color.recv().unwrap()
             })
@@ -149,5 +178,14 @@ mod tests {
         complete.send(Some([0., 1., 0.])).unwrap();
         worker.join().unwrap();
         assert_eq!(selection.lock().unwrap().last_color, Some([0., 1., 0.]));
+    }
+
+    #[test]
+    fn native_liquid_fallback_ignores_a_white_titlebar_on_a_dark_app() {
+        let dark = [0.08, 0.12, 0.17];
+        let light = [0.97; 3];
+        assert_eq!(middle_sample([light, light, dark, dark, dark, dark, dark].into_iter()), Some(dark));
+        assert_eq!(middle_sample([light; 7].into_iter()), Some(light));
+        assert_eq!(middle_sample(std::iter::empty()), None);
     }
 }

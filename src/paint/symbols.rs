@@ -62,7 +62,7 @@ pub fn battery(c: &Card, x: f32, y: f32, pct: Option<u8>, charging: bool, k: f32
     }
     let icon = Symbol::at(c, x, y, k);
     match pct.filter(|_| !charging) {
-        Some(n) => c.text(
+        Some(n) => c.rolling("resident-computer-battery").text(
             x,
             y + k * 2.4,
             &n.to_string(),

@@ -69,7 +69,11 @@ impl App {
             c.circle(394.,18.,13.,Color32::from_white_alpha((24.*hover) as u8));
             (1.-0.08*push,paint::mix(theme::GRAY,theme::WHITE,hover))
         };
-        paint::gear(&c.scaled(394.,18.,0.8*scale),394.,18.,ink);
+        if glass && self.effective_skin()==crate::model::Skin::Liquid {
+            crate::desk_ui::toolbar_glyph(&c.scaled(394.,18.,scale),"settings",386.5,10.5,15.,ink,true);
+        }else{
+            paint::gear(&c.scaled(394.,18.,0.8*scale),394.,18.,ink);
+        }
         if button.clicked(){self.open_page_settings(self.page);}
     }
 
@@ -91,6 +95,15 @@ impl App {
             self.page_title(self.page,c);
             self.render_page(self.page,c,c,env,cmds);
             return false;
+        }
+        if self.effective_skin() == crate::model::Skin::Liquid {
+            // A glass card is a single live surface. Keep the header anchored
+            // and draw only the incoming page, at full ink opacity, while it slides.
+            let incoming = if age < 0.12 { c.ghost() } else { c.clone() };
+            let body = incoming.shifted(self.page_slide_offset(age).round(), 0.);
+            self.page_title(self.page, &incoming);
+            self.render_page(self.page, &body, &incoming, env, cmds);
+            return true;
         }
         let old_body=Self::page_slide_alpha(self.page_from_elapsed)*(1.-smoothstep(0.,0.16,age));
         if self.module_on(self.page_from)&&old_body>0. {

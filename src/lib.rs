@@ -91,6 +91,7 @@ mod liquid_drag;
 pub mod performance;
 mod performance_ui;
 mod resident_settings;
+mod idle_resident;
 mod resident_date;
 mod resident_lyric;
 mod avoidance;

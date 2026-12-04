@@ -134,6 +134,7 @@ impl App {
             });
             settings_hint(ui,crate::tr!("鼠标停稳后展开灵动卡片。按住灵动胶囊即可拖动。","Hold the capsule to drag. Keep the pointer still to open the card."));
         });
+        self.idle_fold_settings(ui);
         settings_label(ui,"贴边隐藏");
         settings_card(ui,|ui|{
             setting_row(ui,crate::tr!("闲置时贴边","Dock when idle"),crate::tr!("闲置后收至屏幕边缘，显示灵动条。","Show the strip at the screen edge when idle."),&mut self.settings.dabai.auto_edge);

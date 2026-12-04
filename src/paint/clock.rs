@@ -66,7 +66,7 @@ pub(crate) fn resident_clock(c: &Card, x: f32, y: f32, value: &str) {
             H::Left,
         );
     }
-    c.tabular_text(
+    c.rolling("resident-clock").tabular_text(
         x + number,
         y,
         reading.digits,

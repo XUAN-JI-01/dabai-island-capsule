@@ -5,7 +5,7 @@ use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::{
     core::{factory, Interface, PCWSTR},
     Graphics::{
-        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+        Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         SizeInt32,
     },
@@ -336,7 +336,60 @@ struct WindowFrames {
     natural: (i32, i32),
     capacity: SizeInt32,
     patch: Option<ScreenRect>,
+    source_bounds: Option<ScreenRect>,
+    image: Option<FrameImage>,
+    reopen_attempts: u8,
     pixels: Vec<u8>,
+}
+
+struct FrameLease(Direct3D11CaptureFrame);
+impl Drop for FrameLease {
+    fn drop(&mut self) { let _ = self.0.Close(); }
+}
+struct FrameImage {
+    _lease: FrameLease,
+    texture: ID3D11Texture2D,
+    size: (u32, u32),
+}
+impl FrameImage {
+    fn new(frame: FrameLease) -> windows::core::Result<Self> {
+        let access: IDirect3DDxgiInterfaceAccess = frame.0.Surface()?.cast()?;
+        let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc); }
+        Ok(Self { _lease: frame, texture, size: (desc.Width, desc.Height) })
+    }
+}
+
+fn retains_surface(size: (u32, u32)) -> bool {
+    // The lease is one of the pool's two existing surfaces. Never pin a large
+    // desktop-sized surface just to recrop a small card at the bottom/right edge.
+    u64::from(size.0) * u64::from(size.1) <= 2 * 1024 * 1024
+}
+
+fn grow_pool(needed: SizeInt32, previous: SizeInt32, natural: SizeInt32) -> SizeInt32 {
+    let grow = |new: i32, old: i32, max: i32| {
+        if new > old { new.saturating_add(128).min(max) } else { old.min(max) }
+    };
+    let padded = SizeInt32 {
+        Width: grow(needed.Width, previous.Width, natural.Width),
+        Height: grow(needed.Height, previous.Height, natural.Height),
+    };
+    if i64::from(padded.Width) * i64::from(padded.Height) <= MAX_POOL_PIXELS { padded } else { needed }
+}
+
+/// Cache coordinates belong to one window. Return its real desktop rectangle
+/// so tile copying clips the overlap without stretching or changing its stride.
+fn cached_area(bounds: ScreenRect, requested: ScreenRect, patch: ScreenRect, bytes: usize) -> Option<ScreenRect> {
+    if patch.data_size()? != bytes {
+        return None;
+    }
+    let desktop = ScreenRect {
+        x: bounds.x.checked_add(patch.x)?,
+        y: bounds.y.checked_add(patch.y)?,
+        ..patch
+    };
+    desktop.intersect(requested).map(|_| desktop)
 }
 
 fn extent(source: ScreenRect, desktop: ScreenRect, natural: SizeInt32) -> Option<SizeInt32> {
@@ -361,6 +414,11 @@ impl WindowFrames {
         area: &Area,
         desktop: ScreenRect,
     ) -> windows::core::Result<Self> {
+        Self::start(device, area, desktop, None)
+    }
+    fn start(
+        device: &CaptureDevice, area: &Area, desktop: ScreenRect, previous: Option<SizeInt32>,
+    ) -> windows::core::Result<Self> {
         let item: GraphicsCaptureItem = unsafe { device.interop.CreateForWindow(area.hwnd)? };
         let natural = item.Size()?;
         let original = if (area.system_bounds.width, area.system_bounds.height)
@@ -370,7 +428,8 @@ impl WindowFrames {
         } else {
             area.bounds
         };
-        let capacity = extent(original, desktop, natural).ok_or(E_FAIL)?;
+        let needed = extent(original, desktop, natural).ok_or(E_FAIL)?;
+        let capacity = previous.map_or(needed, |old| grow_pool(needed, old, natural));
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device.winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -386,6 +445,9 @@ impl WindowFrames {
             natural: (natural.Width, natural.Height),
             capacity,
             patch: None,
+            source_bounds: None,
+            image: None,
+            reopen_attempts: 0,
             pixels: Vec::new(),
         };
         let _ = frames.session.SetIsCursorCaptureEnabled(false);
@@ -409,6 +471,11 @@ impl WindowFrames {
         let Some(crop) = canvas.intersect(bounds) else {
             return Ok(None);
         };
+        if self.source_bounds.replace(bounds).is_some_and(|previous| previous != bounds) {
+            self.patch = None;
+            self.pixels.clear();
+            self.image = None;
+        }
         let source_rect = ScreenRect {
             x: crop.x - bounds.x,
             y: crop.y - bounds.y,
@@ -419,66 +486,62 @@ impl WindowFrames {
             Height: self.natural.1,
         };
         let needed = extent(bounds, canvas, natural).ok_or(E_FAIL)?;
-        if needed.Width > self.capacity.Width || needed.Height > self.capacity.Height {
-            self.pool.Recreate(
-                &device.winrt,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                needed,
-            )?;
-            self.capacity = needed;
-            self.patch = None;
-        }
         let mut fresh = false;
         for _ in 0..2 {
             let frame = match self.pool.TryGetNextFrame() {
-                Ok(f) => f,
+                Ok(f) => FrameLease(f),
                 Err(e) if e.code() == S_OK => break,
                 Err(e) => return Err(e),
             };
-            let size = frame.ContentSize()?;
+            let size = frame.0.ContentSize()?;
             if (size.Width, size.Height) != self.natural {
-                let _ = frame.Close();
                 return Err(E_FAIL.into());
             }
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe {
-                texture.GetDesc(&mut desc);
-            }
-            // Copy the tiny CPU patch before returning the capture buffer to its pool.
-            // Reusing a WGC texture after closing its frame can yield torn pixels.
-            if source_rect.end_x() <= desc.Width as i32 && source_rect.end_y() <= desc.Height as i32
+            self.image = Some(FrameImage::new(frame)?);
+            self.watch.fresh = Some(Instant::now());
+            fresh = true;
+        }
+        let covers = |patch: ScreenRect| patch.intersect(source_rect) == Some(source_rect);
+        if fresh || !self.patch.is_some_and(covers) {
+            if let Some(image) = self.image.as_ref().filter(|i|
+                source_rect.end_x() <= i.size.0 as i32 && source_rect.end_y() <= i.size.1 as i32)
             {
-                device.copy_patch(&texture, source_rect, &mut self.pixels)?;
+                device.copy_patch(&image.texture, source_rect, &mut self.pixels)?;
                 self.patch = Some(source_rect);
-                fresh = true;
-                self.watch.fresh = Some(Instant::now());
+                self.reopen_attempts = 0;
             }
-            frame.Close()?;
         }
-        if !fresh && self.patch != Some(source_rect) {
-            // The next frame must have the new origin even on a perfectly still window.
-            if self.patch.is_some() {
-                self.pool.Recreate(
-                    &device.winrt,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
-                    self.capacity,
-                )?;
+        if self.image.as_ref().is_some_and(|i| !retains_surface(i.size)) { self.image = None; }
+        let available = self.patch.and_then(|patch| cached_area(bounds, crop, patch, self.pixels.len()));
+        let outside_pool = needed.Width > self.capacity.Width || needed.Height > self.capacity.Height;
+        let has_partial = available.and_then(|r| r.intersect(crop)) != Some(crop);
+        let retry = Duration::from_millis(140u64 << self.reopen_attempts.min(4));
+        let source_clock = self.watch.opened.elapsed();
+        if has_partial && (outside_pool || self.watch.fresh.is_some() || self.patch.is_some())
+            && (source_clock >= retry || outside_pool && self.reopen_attempts == 0)
+        {
+            // Recreate on a live frame pool does not require Windows to emit an
+            // initial frame for a still window. A new session does. Release the
+            // old lease and pool before allocating their replacements.
+            self.image = None;
+            let _ = self.session.Close();
+            let _ = self.pool.Close();
+            let mut next = Self::start(device, area, canvas, Some(self.capacity))?;
+            next.reopen_attempts = self.reopen_attempts.saturating_add(1);
+            if next.natural == self.natural {
+                next.source_bounds = self.source_bounds;
+                next.patch = self.patch.take();
+                next.pixels = std::mem::take(&mut self.pixels);
             }
-            self.patch = Some(source_rect);
-            self.pixels.clear();
+            *self = next;
+            return Ok(self.patch.and_then(|r| cached_area(bounds,crop,r,self.pixels.len())));
         }
-        Ok(
-            (self.patch == Some(source_rect) && self.pixels.len() == crop.data_size().unwrap_or(0))
-                .then_some(crop),
-        )
+        Ok(available)
     }
 }
 impl Drop for WindowFrames {
     fn drop(&mut self) {
+        self.image = None;
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -737,6 +800,72 @@ mod tests {
         watch.fresh = Some(now + Duration::from_secs(3));
         assert!(!watch.overdue(now + Duration::from_secs(40)));
         assert!(watch.overdue(now + Duration::from_secs(48)));
+    }
+    #[test]
+    fn expanding_pool_reserves_a_single_bucket_and_obeys_the_retained_surface_limit() {
+        let size = |w,h| SizeInt32 { Width:w,Height:h };
+        let old = size(1792,128);
+        let grown = grow_pool(size(1810,256),old,size(3840,2160));
+        assert_eq!((grown.Width,grown.Height),(1938,384));
+        assert!(retains_surface((grown.Width as u32,grown.Height as u32)));
+        assert!(!retains_surface((3840,2160)));
+        let huge = grow_pool(size(3660,3200),size(3520,3072),size(4096,4096));
+        assert!(i64::from(huge.Width)*i64::from(huge.Height) <= MAX_POOL_PIXELS);
+    }
+
+    #[test]
+    #[ignore = "Requires an offline D3D11 device; never reads the desktop"]
+    fn static_gpu_surface_reveals_every_column_while_the_card_expands() {
+        let mut device = CaptureDevice::new().unwrap();
+        let (width,height) = (640u32,288u32);
+        let mut source = Vec::with_capacity((width*height*4) as usize);
+        for y in 0..height { for x in 0..width {
+            let value = if y < 72 { 235 } else { 28 };
+            source.extend_from_slice(&[(x%239) as u8,value,(y%241) as u8,255]);
+        }}
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width:width,Height:height,MipLevels:1,ArraySize:1,Format:DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Usage:D3D11_USAGE_DEFAULT,..Default::default()
+        };
+        let pixels = D3D11_SUBRESOURCE_DATA{pSysMem:source.as_ptr().cast(),SysMemPitch:width*4,SysMemSlicePitch:0};
+        let mut texture = None;
+        unsafe { device.d3d.CreateTexture2D(&desc,Some(&pixels),Some(&mut texture)).unwrap(); }
+        let texture = texture.unwrap();
+        let mut crop = Vec::new();
+        for (span,depth) in [(256,36),(284,45),(340,76),(382,118),(432,155),(466,190),(486,225)] {
+            let left = (width as i32-span)/2;
+            let rect = ScreenRect::edges(left,0,left+span,depth).unwrap();
+            device.copy_patch(&texture,rect,&mut crop).unwrap();
+            for y in 0..depth as usize {
+                let from=(y*width as usize+left as usize)*4;
+                let start=y*rect.stride();
+                assert_eq!(&crop[start..start+rect.stride()],&source[from..from+rect.stride()]);
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_a_static_capture_preserves_exactly_its_eligible_overlap() {
+        let bounds = ScreenRect::edges(-100, 43, 900, 643).unwrap();
+        let patch = ScreenRect::edges(30, 7, 42, 10).unwrap();
+        let desktop = ScreenRect::edges(-70, 50, -58, 53).unwrap();
+        let larger = ScreenRect::edges(-74, 49, -50, 57).unwrap();
+        let smaller = ScreenRect::edges(-66, 50, -61, 52).unwrap();
+        let off = ScreenRect::edges(-58, 50, -54, 53).unwrap();
+        let src = (0..36u8).flat_map(|i| [i, i, i, 255]).collect::<Vec<_>>();
+        assert_eq!(cached_area(bounds, larger, patch, src.len()), Some(desktop));
+        assert_eq!(cached_area(bounds, smaller, patch, src.len()), Some(desktop));
+        assert_eq!(cached_area(bounds, off, patch, src.len()), None);
+        assert_eq!(cached_area(bounds, larger, patch, 8), None);
+        let mut output = vec![0; larger.data_size().unwrap()];
+        copy_tiles(desktop, &src, larger, &mut output, &[smaller]);
+        for y in larger.y..larger.end_y() { for x in larger.x..larger.end_x() {
+            let n = larger.pixel_offset(x, y);
+            if (smaller.x..smaller.end_x()).contains(&x) && (smaller.y..smaller.end_y()).contains(&y) {
+                let index = desktop.pixel_offset(x, y);
+                assert_eq!(&output[n..n + 4], &src[index..index + 4]);
+            } else { assert_eq!(&output[n..n + 4], &[0; 4]); }
+        }}
     }
     #[test]
     fn permission_revocation_purges_visible_cached_pixels_before_restarting() {

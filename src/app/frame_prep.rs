@@ -105,6 +105,42 @@ impl App {
         if self.page != PERFORMANCE_PAGE { self.performance.view = None; }
     }
 
+    pub(super) fn resident_hit_region(&self, win: Rect, offset: egui::Vec2) -> Rect {
+        if self.side() {
+            self.side_hit_rect(win, self.progress(), self.page_height.pos).translate(offset)
+        } else {
+            let pill_gap = if self.settings.island_shape == model::IslandShape::Pill && !self.dabai.hidden { PILL_GAP } else { 0. };
+            let area = self.hit_rect(win.center().x + offset.x, win.top() + pill_gap, self.progress());
+            if self.dock() == model::Dock::Bottom {
+                let axis = win.top() + win.bottom();
+                Rect::from_min_max(egui::pos2(area.left(), axis - area.bottom()), egui::pos2(area.right(), axis - area.top()))
+            } else { area }
+        }
+    }
+
+    pub(super) fn prepare_idle_fold(&mut self, ctx: &egui::Context, win: Rect, env: &Env) {
+        let prefs = &self.settings.dabai.idle_fold;
+        if !prefs.enabled {
+            self.dabai.idle_fold = Default::default();
+            return;
+        }
+        let hovered = !self.dabai.hidden && env.cursor.is_some_and(|cursor| {
+            let win = win.translate(self.pull.local_offset(self.dock()));
+            let panel = self.island_rect(win, self.w.pos, self.h.pos);
+            let (offset, badge, notice) = self.bar_parts(win, panel);
+            let hit = self.resident_hit_region(win, offset);
+            hit.contains(cursor) || self.over_attached_item(Some(cursor), hit, badge, notice)
+        });
+        let busy = hovered || self.open || self.settings_open || env.screen_locked || env.fullscreen_hidden
+            || self.dabai.peek.is_some() || self.desk.pending.is_some() || self.t < self.notification_bell_until
+            || self.notice.is_some() || self.hud_notice.is_some()
+            || self.tracking_position_pointer() || self.drag_hot
+            || ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if let Some(delay) = self.dabai.idle_fold.observe(prefs, self.t, busy) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
+        }
+    }
+
     pub(super) fn plan_resident_row(&mut self, ctx: &egui::Context, env: &Env) -> Option<ResidentDay> {
         self.resident_power = (env.battery, env.charging);
         let bell = !self.compact_notices() && self.notification_bell().is_some();
@@ -122,8 +158,12 @@ impl App {
         let day = self.fit_calendar_info(&mut row, ctx, env);
         if let Some(extra) = self.weather_pill_extra(ctx) { row.widen(bar::WEATHER, extra); }
         let allowance = self.resident_limit() - 12.;
-        let wireless = self.wireless_bar_width(ctx);
-        if (0. < wireless) && row.width + wireless <= allowance { row.append_bluetooth(wireless); }
+        let (devices, wireless) = self.wireless_slot_geometry(ctx);
+        if wireless > 0. && row.width + wireless <= allowance {
+            for (slot, entry) in [bar::BLUETOOTH, bar::SECOND_WIRELESS].into_iter().zip(devices) {
+                if let Some((_, width)) = entry { row.append_slot(slot, width); }
+            }
+        }
         if let Some(title) = self.resident_session_title().filter(|_| !self.settings.minimal && self.notice.is_none()) {
             let width = ctx.fonts(|f| f.layout_no_wrap(title.into(), theme::font(11., W::Semibold), theme::WHITE).size().x.min(112.) + 22.);
             if row.width + width <= allowance { row.append_slot(bar::AGENT_TITLE, width); }
@@ -136,17 +176,15 @@ impl App {
             let text = (self.resident_limit() - rest - reserved).clamp(54., crate::resident_lyric::TEXT_WIDTH);
             row.widen(bar::MUSIC, reserved + text - row.widths[bar::MUSIC]);
         }
-        if !self.settings.resident_order.is_empty() {
-            // The normal configuration has nine groups and fits in the inline buffer.
-            let groups: smallvec::SmallVec<[usize; 16]> = self.settings.resident_order.iter().filter_map(|item| {
-                if let bar::ResidentItem::Builtin(slot) = *item { Some(slot) } else { None }
-            }).collect();
-            row.reorder(&groups);
-        }
+        self.order_resident_layout(&mut row);
+        self.fold_horizontal(ctx, &mut row);
         if !self.open && !self.compact_notices() && self.pet_enabled() {
             if let Some(alert) = &self.notice { row.x[bar::PET] = Some(22. - 0.5 * (self.notice_size(alert).0 + self.pet_space())); }
         }
-        self.resident.step(row, self.dt, bar::animations_enabled() && ctx.style().animation_time > 0., self.open || self.notice.is_none());
+        // The rotating lane already accounts for its widest occupant. Centering again
+        // on the currently painted glyphs would shift fixed items on every turn.
+        let center_visible_bounds = (self.open || self.notice.is_none()) && !self.folding_residents();
+        self.resident.step(row, self.dt, bar::animations_enabled() && ctx.style().animation_time > 0., center_visible_bounds);
         day
     }
 

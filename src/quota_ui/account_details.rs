@@ -36,7 +36,7 @@ fn reading_stats(ui: &mut Ui, account: &Account, usage: &Snapshot, accent: Color
         let details = points
             .packages
             .iter()
-            .map(|(name, n)| format!("{name} {n}"))
+            .map(|(name, n)| format!("{name} {}", crate::jimeng::amount(*n)))
             .collect::<Vec<_>>()
             .join(" · ");
         balance_line(
@@ -109,6 +109,7 @@ fn usage_or_install(
     err: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
     match provider {
+        Provider::WorkBuddy => Some((crate::tr!("官方用量页", "Official usage"), super::workbuddy::USAGE_SITE)),
         Provider::Claude => Some((official_action(), quota::claude::SITE)),
         Provider::Kimi => Some((official_action(), quota::kimi_session::SITE)),
         Provider::Antigravity => {
@@ -149,8 +150,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::tr!("名称", "Name")).size(12.));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let unlocked =
-                    state.api_connecting.is_none() && state.deepseek_connecting.is_none();
+                let unlocked = !state.request_pending();
                 if ui
                     .add_enabled(unlocked, egui::Button::new(crate::tr!("移除", "Remove")))
                     .clicked()
@@ -220,10 +220,19 @@ impl App {
             .or_else(|| outcome.and_then(|v| v.as_ref().err()))
             .map(String::as_str);
         let pending = state.busy.contains(&account.id);
+        let login = if account.provider == Provider::WorkBuddy {
+            state.workbuddy_login_action(account)
+        } else {
+            None
+        };
         if let Some(v) = usage {
             reading_stats(ui, account, v, accent_colors(&state.config, account)[0]);
         }
-        update_hint(ui, account, usage, error, pending);
+        if account.enabled && login.is_some() && error.is_none() {
+            caption(ui, crate::tr!("授权后，岛上会显示此账号的积分", "Authorize this account to show its credits on the island"), 11.);
+        } else {
+            update_hint(ui, account, usage, error, pending);
+        }
         setting_row(ui, crate::tr!("监控", "Monitor"), "", &mut account.enabled);
         setting_row(
             ui,
@@ -239,12 +248,17 @@ impl App {
             };
             if account.provider != Provider::ZCode
                 && ui
-                    .add_enabled(!pending, egui::Button::new(refresh))
+                    .add_enabled(!pending && login.is_none(), egui::Button::new(refresh))
                     .clicked()
             {
                 self.pending.push(Cmd::QuotaRefresh);
             }
-            if ui.button(crate::tr!("重新连接", "Reconnect")).clicked() {
+            let action = if account.provider == Provider::WorkBuddy {
+                login.unwrap_or(crate::tr!("重新授权", "Authorize again"))
+            } else {
+                crate::tr!("重新连接", "Reconnect")
+            };
+            if ui.button(action).clicked() {
                 *reconnect = Some(account.id.clone());
             }
             if let Some((name, link)) = usage_or_install(account.provider, usage, error) {

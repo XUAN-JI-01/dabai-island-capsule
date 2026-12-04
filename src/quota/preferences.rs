@@ -471,7 +471,27 @@ impl Config {
         id
     }
 
-    #[cfg(test)]
+    pub(crate) fn bind_workbuddy(&mut self, id: &str, slot: String, alias: String) -> Result<String, String> {
+        if !super::workbuddy::valid_slot(&slot) {
+            return Err("WorkBuddy 授权账号标识无效".into());
+        }
+        let provider = Provider::WorkBuddy;
+        if self.id_for_slot(provider, &slot).is_some_and(|i| self.accounts[i].id != id) {
+            return Err("这个 WorkBuddy 账号已在列表中".into());
+        }
+        let row = self.accounts.iter_mut().find(|row| row.provider == provider && row.id == id)
+            .ok_or("原账号已移除，请重新添加")?;
+        if row.slot.as_deref().is_some_and(|old| super::workbuddy::valid_slot(old) && old != slot) {
+            return Err("请使用原先绑定的 WorkBuddy 账号".into());
+        }
+        row.slot = Some(slot);
+        if !alias.is_empty() {
+            row.alias = alias;
+        }
+        self.selected = id.to_owned();
+        Ok(id.to_owned())
+    }
+
     pub(crate) fn connect_workbuddy(&mut self, slot: String, alias: String) -> String {
         let provider = Provider::WorkBuddy;
         let id = if let Some(i) = self.id_for_slot(provider, &slot) {

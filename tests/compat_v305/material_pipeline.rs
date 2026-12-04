@@ -209,6 +209,114 @@ mod tests {
 
     #[test]
     #[ignore = "Requires a Direct3D 12 device"]
+    fn white_titlebar_preserves_dark_card_pixels_across_page_palette_changes() {
+        let state = dx12_state();
+        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
+        let (width, height) = (512u32, 264u32);
+        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        let geometry = super::super::Geometry::from_rects(capture.shrink(4.), capture, (0, 0), 1.).unwrap();
+        let mut bgra = Vec::new();
+        for y in 0..height { for _ in 0..width {
+            bgra.extend_from_slice(if y < 82 { &[244, 244, 244, 255] } else { &[48, 35, 25, 255] });
+        }}
+        let plate = CleanPlate { geometry, bgra, brightness: 0.39, revision: 1 };
+        let mut baseline = None;
+        for light in [1., 0., 1., 0.] {
+            let frame = Frame { capture: [0., 0., width as f32, height as f32], body: geometry.body,
+                shape: [16., 1., -1., -1.], env: [0., light, 1., 1.], motion: [0., light, 0., 0.],
+                ..Default::default() };
+            let drawn = render_pixels(&state, capture, glass.callback(capture, frame, &plate, Dock::Top).unwrap());
+            let pixel = |y: usize| &drawn[(y * width as usize + 240) * 4..][..4];
+            assert!(pixel(38)[1] > 211, "lost title bar: {:?}", pixel(38));
+            assert!(pixel(180)[1] < 54, "dark body washed out: {:?}", pixel(180));
+            if let Some(first) = &baseline {
+                assert!(first == &drawn, "a page-level palette change altered a stationary optical surface");
+            } else {
+                eprintln!("sampled title {:?}, body {:?}", pixel(38), pixel(180));
+                baseline = Some(drawn);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a Direct3D 12 device"]
+    fn toolbar_and_gear_reverse_contrast_locally_and_keep_the_selected_hue() {
+        use egui::{Color32, pos2, vec2};
+        let state = dx12_state();
+        let mut glass = Pipeline::new(&state, LIQUID_GLASS_SHADER).unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let (width, height) = (512u32, 84u32);
+        let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width as f32, height as f32));
+        let geometry = super::super::Geometry::from_rects(capture.shrink(2.), capture, (0,0), 1.).unwrap();
+        let chosen = Color32::from_rgb(64, 209, 152);
+        for reverse in [false, true] {
+            let mut bgra = Vec::new();
+            for _ in 0..height { for x in 0..width {
+                let level = if (x < width / 2) != reverse { 244 } else { 28 };
+                bgra.extend_from_slice(&[level,level,level,255]);
+            }}
+            let plate = CleanPlate { geometry, bgra, brightness: 0.5, revision: 1 + u64::from(reverse) };
+            let frame = Frame { capture: [0.,0.,width as f32,height as f32], body: geometry.body,
+                shape: [10.,1.,-1.,-1.], env: [0.,0.5,1.,1.], ..Default::default() };
+            let icons = [(30, "house"), (101, "settings"), (171, "messages-square"),
+                         (286, "house"), (357, "settings"), (427, "messages-square")];
+            let mut draw = |visible| {
+                let material = glass.callback(capture, frame, &plate, Dock::Top).unwrap();
+                let output = ctx.run(egui::RawInput { screen_rect: Some(capture), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+                        let card = crate::paint::Card::new(ui, egui::Pos2::ZERO, capture);
+                        card.painter.add(material.clone());
+                        let layer = card.painter.layer_id();
+                        let start = crate::skin_paint::shape_count(ctx, layer);
+                        if visible {
+                            for (x, key) in icons {
+                                let tint = if key == "messages-square" { chosen } else { Color32::WHITE };
+                                crate::desk_ui::toolbar_glyph(&card,key,x as f32,24.,28.,tint,true);
+                            }
+                            let end = crate::skin_paint::shape_count(ctx, layer);
+                            crate::skin_paint::recolor_layer(ctx,layer,&[(start,end)],&crate::skin_paint::GLASS_LIGHT_READABLE);
+                            // No labels in this frame: the icons themselves must request an ink map.
+                            crate::skin_paint::mark_liquid_text(ctx, layer, start);
+                        }
+                    });
+                });
+                for (id, delta) in &output.textures_delta.set {
+                    state.renderer.write().update_texture(&state.device,&state.queue,*id,delta);
+                }
+                render_scene(&state,capture,&ctx.tessellate(output.shapes,1.0))
+            };
+            let base = draw(false);
+            let shown = draw(true);
+            for (x, key) in icons {
+                let light = (x < width / 2) != reverse;
+                let mut legible = 0;
+                let mut accent = 0;
+                let mut reversed = 0;
+                for y in 24..52 { for xx in x..x+28 {
+                    let n = ((y*width+xx)*4) as usize;
+                    let delta = i32::from(shown[n+1]) - i32::from(base[n+1]);
+                    let correct = if light { -delta } else { delta };
+                    if correct > 92 {
+                        legible += 1;
+                        accent += usize::from(i32::from(shown[n+1]) - i32::from(shown[n]) > 32
+                            && i32::from(shown[n+1]) - i32::from(shown[n+2]) > 13);
+                    }
+                    reversed += usize::from(correct < -12);
+                }}
+                assert!(legible > 29 && reversed == 0, "{key} light={light}: correct {legible}, reversed {reversed}");
+                if key == "messages-square" { assert!(accent * 10 >= 9 * legible, "lost accent on light={light}: {accent}/{legible}"); }
+                eprintln!("toolbar {key}, light={light}: high contrast pixels {legible}, preserved accent {accent}");
+            }
+            if let Some(dir) = std::env::var_os("DABAI_INK_SHOTS") {
+                let name = if reverse { "toolbar-dark-left.png" } else { "toolbar-light-left.png" };
+                image::save_buffer(std::path::PathBuf::from(dir).join(name),&shown,width,height,image::ColorType::Rgba8).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a Direct3D 12 device"]
     fn liquid_ink_resolves_split_desktop_and_translucent_rows_on_the_same_frame() {
         use egui::{Color32, pos2, vec2};
         let state = dx12_state();
