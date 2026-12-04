@@ -3,7 +3,7 @@ use super::{quota, resident_points, Account, Config, Provider, Snapshot, State};
 use serde::{
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
     ser::SerializeMap,
-    Serialize, Serializer,
+    Deserialize, Serialize, Serializer,
 };
 use std::{
     collections::HashMap,
@@ -13,6 +13,35 @@ use std::{
     path::{Path, PathBuf},
 };
 type History = HashMap<String, Result<Snapshot, String>>;
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct WalletRecord {
+    source: PathBuf,
+    slot: Option<String>,
+    snapshot: Snapshot,
+}
+impl WalletRecord {
+    fn valid_for(&self, row: &Account) -> bool {
+        self.slot == row.slot && self.snapshot.at > 0 && self.snapshot.credits.is_some()
+            && (self.source.as_os_str().is_empty() || self.source == Path::new(quota::workbuddy::DISPLAY_SOURCE))
+    }
+}
+#[derive(Default)]
+struct Restored {
+    rows: History,
+    other: HashMap<String, WalletRecord>,
+}
+impl Restored {
+    fn read_wallet(&mut self, account: &Account, value: &serde_json::Value) {
+        let Ok(record) = WalletRecord::deserialize(value) else { return };
+        if !record.valid_for(account) { return; }
+        if record.source == account.source {
+            self.rows.insert(account.id.clone(), Ok(record.snapshot));
+        } else {
+            self.other.insert(account.id.clone(), record);
+        }
+    }
+}
 fn can_store(a: &Account) -> bool {
     a.official_usage_page().is_none()
         && !matches!(
@@ -22,11 +51,11 @@ fn can_store(a: &Account) -> bool {
 }
 struct Previous<'a>(&'a Config);
 impl<'de> Visitor<'de> for Previous<'_> {
-    type Value = History;
+    type Value = Restored;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("readings keyed by saved account id")
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<History, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Restored, A::Error> {
         let accounts: HashMap<_, _> = self
             .0
             .accounts
@@ -34,12 +63,17 @@ impl<'de> Visitor<'de> for Previous<'_> {
             .filter(|a| can_store(a))
             .map(|a| (a.id.as_str(), a))
             .collect();
-        let mut accepted = History::new();
+        let mut accepted = Restored::default();
         while let Some(id) = input.next_key::<String>()? {
             if let Some(row) = accounts.get(id.as_str()) {
                 let raw = input.next_value::<serde_json::Value>()?;
-                if let Some(snapshot) = row.cached_entry(&raw) {
-                    accepted.insert(id, Ok(snapshot));
+                if row.provider == Provider::WorkBuddy {
+                    if raw.get("provider").and_then(|v| v.as_str()) == Some(row.provider.name()) {
+                        accepted.read_wallet(row, &raw);
+                        if let Some(other) = raw.get("other_workbuddy_source") { accepted.read_wallet(row, other); }
+                    }
+                } else if let Some(snapshot) = row.cached_entry(&raw) {
+                    accepted.rows.insert(id, Ok(snapshot));
                 }
             } else {
                 input.next_value::<IgnoredAny>()?;
@@ -49,7 +83,7 @@ impl<'de> Visitor<'de> for Previous<'_> {
     }
 }
 impl<'de> DeserializeSeed<'de> for Previous<'_> {
-    type Value = History;
+    type Value = Restored;
     fn deserialize<D: de::Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
         input.deserialize_map(self)
     }
@@ -59,7 +93,10 @@ struct Record<'a> {
     provider: &'static str,
     source: &'a Path,
     slot: Option<&'a str>,
-    snapshot: &'a Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<&'a Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_workbuddy_source: Option<&'a WalletRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_identity_checked: Option<&'static str>,
 }
@@ -69,12 +106,16 @@ impl Serialize for Confirmed<'_> {
         let state = self.0;
         let mut rows = writer.serialize_map(None)?;
         for account in state.config.accounts.iter().filter(|a| can_store(a)) {
-            if let Some(Ok(snapshot)) = state.rows.get(&account.id) {
+            let snapshot = state.latest(&account.id);
+            let other = state.workbuddy_other.get(&account.id).filter(|r|
+                account.provider == Provider::WorkBuddy && r.valid_for(account) && r.source != account.source);
+            if snapshot.is_some() || other.is_some() {
                 let entry = Record {
                     provider: account.provider.name(),
                     source: &account.source,
                     slot: account.slot.as_deref(),
                     snapshot,
+                    other_workbuddy_source: other,
                     local_identity_checked: (account.provider == Provider::Claude)
                         .then_some("statusline-v2"),
                 };
@@ -85,6 +126,32 @@ impl Serialize for Confirmed<'_> {
     }
 }
 impl State {
+    pub(super) fn change_workbuddy_readings(&mut self, next: &Config) -> Vec<String> {
+        let mut changed = Vec::new();
+        for row in next.accounts.iter().filter(|a| a.provider == Provider::WorkBuddy) {
+            let Some(old) = self.config.accounts.iter().find(|a| a.id == row.id) else { continue };
+            if old.source == row.source && old.slot == row.slot { continue; }
+            let id = &row.id;
+            changed.push(id.clone());
+            self.busy.remove(id);
+            self.stale.remove(id);
+            if self.workbuddy_image.as_ref().is_some_and(|import| &import.id == id) {
+                self.workbuddy_image = None;
+            }
+            let saved = self.workbuddy_other.remove(id).filter(|v| v.valid_for(row) && v.source == row.source);
+            if let Some(Ok(snapshot)) = self.rows.remove(id) {
+                let old = WalletRecord { source: old.source.clone(), slot: old.slot.clone(), snapshot };
+                if old.valid_for(row) && old.source != row.source {
+                    self.workbuddy_other.insert(id.clone(), old);
+                }
+            }
+            if let Some(saved) = saved {
+                self.rows.insert(id.clone(), Ok(saved.snapshot));
+                self.stale.insert(id.clone(), crate::tr!("上次记录，等待刷新", "Last record · waiting to refresh").into());
+            }
+        }
+        changed
+    }
     fn latest(&self, id: &str) -> Option<&Snapshot> {
         self.rows.get(id)?.as_ref().ok()
     }
@@ -140,7 +207,7 @@ impl State {
         }
     }
     pub(super) fn restore(config: Config, path: PathBuf) -> Self {
-        let mut rows = File::open(&path)
+        let Restored { mut rows, other } = File::open(&path)
             .ok()
             .and_then(|f| {
                 let mut stream = serde_json::Deserializer::from_reader(BufReader::new(f));
@@ -168,6 +235,7 @@ impl State {
         Self {
             rows,
             stale,
+            workbuddy_other: other,
             config,
             cache_path: Some(path),
             ..Default::default()

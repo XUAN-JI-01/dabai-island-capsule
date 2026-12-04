@@ -95,6 +95,10 @@ impl Shell {
             Cmd::QuotaConnected => {
                 self.accounts.quota_settings.take();
             }
+            Cmd::WorkBuddyBindingChanged(id) => {
+                self.accounts.quota.workbuddy_binding_changed(id, self.app.quota_config());
+                self.accounts.quota_settings.take();
+            }
             Cmd::DragFile(file) => {
                 #[cfg(windows)]
                 if let Err(err) = daozai::system::drag_file(&file) {

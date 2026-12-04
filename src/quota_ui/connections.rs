@@ -19,16 +19,17 @@ impl App {
             field.clear();
         }
     }
-    fn accepted_account(&mut self, id: String, snapshot: Snapshot, note: String) {
+    fn accepted_account(&mut self, id: String, snapshot: Snapshot, note: String, change: Cmd) {
         self.quota.busy.remove(&id);
         self.quota.stale.remove(&id);
         self.quota.rows.insert(id, Ok(snapshot));
         self.quota.save_snapshots();
         self.quota.connect_target = None;
         self.quota.note = note;
-        self.pending.push(Cmd::QuotaConnected);
+        self.pending.push(change);
     }
     pub(crate) fn quota_tick(&mut self) {
+        self.quota.poll_wallet_image();
         if !self.settings_open || !self.quota.connect_open {
             if self.quota.request_pending() {
                 self.quota_close_connection();
@@ -57,6 +58,7 @@ impl App {
                         "Connected. Values come from the server."
                     )
                     .into(),
+                    Cmd::QuotaConnected,
                 ),
                 Err(error) => self.quota.note = error,
             }
@@ -81,7 +83,7 @@ impl App {
                         note.push_str("；");
                         note.push_str(&reason);
                     }
-                    self.accepted_account(done.id, done.snapshot, note);
+                    self.accepted_account(done.id, done.snapshot, note, Cmd::QuotaConnected);
                 }
                 Err(reason) => self.quota.note = reason,
             }
@@ -100,9 +102,34 @@ impl App {
         };
         match bound.and_then(|id| candidate.save_checked().map(|()| id)) {
             Ok(id) => {
+                let same_account = self.quota.config.accounts.iter().any(|old|
+                    old.provider == Provider::WorkBuddy && old.id == id
+                    && old.slot.as_deref().is_some_and(|slot| slot.eq_ignore_ascii_case(&connected.slot)));
+                self.quota.change_workbuddy_readings(&candidate);
                 self.quota.config = candidate;
                 self.quota.detail_account = Some(id.clone());
-                self.accepted_account(id, connected.snapshot, crate::tr!("WorkBuddy 已连接", "WorkBuddy connected").into());
+                let change = Cmd::WorkBuddyBindingChanged(id.clone());
+                match connected.snapshot {
+                    Ok(reading) => self.accepted_account(id, reading, crate::tr!("WorkBuddy 已连接", "WorkBuddy connected").into(), change),
+                    Err(reason) => {
+                        // The provider already confirmed the user. A failure of its
+                        // separate credits endpoint cannot undo that authorization.
+                        let reason = if reason == quota::workbuddy::LOGIN_REQUIRED {
+                            crate::tr!("积分服务暂未接受请求，请刷新积分", "The credits service did not accept this request. Try refreshing.").into()
+                        } else { reason };
+                        self.quota.note = crate::tr!("WorkBuddy 已授权 · {reason}", "WorkBuddy authorized · {reason}";);
+                        self.quota.busy.remove(&id);
+                        let previous = self.quota.rows.get(&id).and_then(|r| r.as_ref().ok());
+                        if same_account && previous.is_some_and(|s| s.at > 0 && s.credits.is_some()) {
+                            self.quota.stale.insert(id, reason);
+                        } else {
+                            self.quota.stale.remove(&id);
+                            self.quota.rows.insert(id, Err(reason));
+                        }
+                        self.quota.save_snapshots();
+                        self.pending.push(change);
+                    }
+                }
                 self.quota_close_connection();
             }
             Err(reason) => {
@@ -158,6 +185,10 @@ impl App {
             return;
         }
         self.quota.config = next;
+        self.quota.workbuddy_other.remove(id);
+        if self.quota.workbuddy_image.as_ref().is_some_and(|task| task.id == id) {
+            self.quota.workbuddy_image.take();
+        }
         self.quota.rows.remove(id);
         self.quota.stale.remove(id);
         self.quota.busy.remove(id);

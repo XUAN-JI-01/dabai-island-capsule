@@ -16,6 +16,7 @@ mod meters;
 mod labels;
 mod account_details;
 mod workbuddy;
+mod workbuddy_image;
 mod dialog;
 pub(crate) use labels::side_amount;
 use labels::{antigravity_status,quota_summary,reset_text,snapshot_details};
@@ -41,7 +42,9 @@ pub(crate) struct State {
     pub relay_user_token:bool,pub relay_user_id:String,
     pub relay_script:String,pub relay_access_token:String,
     pub connect_open:bool,pub connect_target:Option<String>,
-    workbuddy_connecting:Option<quota::workbuddy::Connect>,
+    pub(crate) workbuddy_connecting:Option<quota::workbuddy::Connect>,
+    workbuddy_other:HashMap<String,readings::WalletRecord>,
+    workbuddy_image:Option<workbuddy_image::ImageImport>,
     pub deepseek_connecting:Option<quota::deepseek::Connect>,pub deepseek_key:String,
     pub api_connecting:Option<quota::api::Connect>,pub api_key:String,
     pub detail_account:Option<String>,
@@ -291,6 +294,9 @@ impl App {
             if r.on_hover_text(tip).clicked(){picked=Some(start+column);}
         }
         if let Some(index)=picked{
+            if self.quota.workbuddy_image.as_ref().is_some_and(|job| match sources[index] {
+                QuotaSource::Jimeng=>true, QuotaSource::Account(i)=>job.id!=self.quota.config.accounts[i].id,
+            }) { self.quota.workbuddy_image.take(); }
             self.dabai.jimeng.selected=matches!(sources[index],QuotaSource::Jimeng);
             if let QuotaSource::Account(i)=sources[index]{
                 self.quota.config.selected=self.quota.config.accounts[i].id.clone();self.quota.config.save();
@@ -313,7 +319,9 @@ impl App {
             if let Some(at)=chrono::DateTime::from_timestamp(s.at,0){
                 let at=at.with_timezone(&chrono::Local);let time=at.format(if at.date_naive()==chrono::Local::now().date_naive(){"%H:%M"}else{"%m/%d %H:%M"}).to_string();
                 let busy=self.quota.busy.contains(&a.id);let stale=self.quota.stale.get(&a.id);
-                let status=if busy{format!("{} · {time}",if a.provider==Provider::Claude{crate::tr!("读取中…", "Reading…")}else{crate::tr!("正在更新…", "Updating…")})}
+                let status=if quota::workbuddy::uses_display(a) && workbuddy_image::is_image(s){crate::tr!("截图读数 · {time}", "From image · {time}";)}
+                    else if quota::workbuddy::uses_display(a){crate::tr!("上次读取 · {time}", "Last read · {time}";)}
+                    else if busy{format!("{} · {time}",if a.provider==Provider::Claude{crate::tr!("读取中…", "Reading…")}else{crate::tr!("正在更新…", "Updating…")})}
                     else if stale.is_some(){crate::tr!("上次记录 · {time}", "Last record · {time}";)}
                     else if a.provider==Provider::Claude{crate::tr!("本地记录 · {time}", "Local record · {time}";)}
                     else if let Some(wallet)=&s.wallet{let b=wallet.primary();if wallet.balances.len()>1{let other=wallet.balances.iter().find(|other|other.currency!=b.currency).unwrap();crate::tr!("另有 {} {} · {time}", "Plus {} {} · {time}";other.currency,other.full(other.total))}else{crate::tr!("{} · {time} 更新", "{} · updated {time}";b.currency)}}
@@ -457,6 +465,12 @@ impl App {
         }else{let message=if self.quota.busy.contains(&a.id){crate::tr!("正在更新额度…", "Updating quota…")}else{result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("等待更新额度", "Waiting for quota"))};for(i,line)in c.wrap(message,11.0,W::Regular,197.0,2).iter().enumerate(){c.text(44.0,103.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
     }
     fn quota_open_connection(&mut self,id:Option<String>){
+        if let Some(row) = id.as_ref().and_then(|key| self.quota.config.accounts.iter().find(|a| a.id == *key))
+            .filter(|a| quota::workbuddy::uses_display(a)) {
+            self.quota.detail_account = Some(row.id.clone());
+            self.open_feature_settings(6);
+            return;
+        }
         if let Some(url) = id.as_deref().and_then(|id| self.quota.config.accounts.iter().find(|a| a.id == id)).and_then(|a| a.official_usage_page()) {
             self.pending.push(Cmd::OpenUrl(url.into()));
             return;

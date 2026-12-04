@@ -17,6 +17,10 @@ const CLIENT: &str = "daozai"; // Existing installations use this application id
 const NETWORK_LIMIT: usize = 2 * 1024 * 1024;
 const STORE_LIMIT: usize = 128 * 1024;
 const CANCELLED: &str = "已取消 WorkBuddy 授权";
+const WAITING: i64 = 11217;
+const TOKEN_STEP: &str = "胶囊未能接收官网授权";
+const ACCOUNT_STEP: &str = "官网授权已返回，个人账号确认失败";
+const CREDIT_STEP: &str = "个人账号已确认，积分读取失败";
 pub const LOGIN_REQUIRED: &str = "需要重新授权 WorkBuddy，请在账号详情中连接";
 static STORE_WRITE: Mutex<()> = Mutex::new(());
 
@@ -48,13 +52,31 @@ fn header_text(s: &str, limit: usize) -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Grant {
+    #[serde(alias = "access_token", deserialize_with = "access_value")]
     access_token: String,
-    #[serde(default)]
+    #[serde(default, alias = "refresh_token", deserialize_with = "nullable_text")]
     refresh_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable_text")]
     uid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable_text")]
     domain: String,
+}
+fn nullable_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Option::<String>::deserialize(input).map(Option::unwrap_or_default)
+}
+fn access_value<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let mut token = String::deserialize(input)?;
+    // Some responses provide the full Authorization value. The HTTP request
+    // adds its own scheme, so store exactly the opaque credential.
+    if token
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("bearer "))
+    {
+        token.drain(..7);
+        let spaces = token.bytes().take_while(|&c| c == b' ').count();
+        token.drain(..spaces);
+    }
+    Ok(token)
 }
 impl Grant {
     fn valid(&self) -> bool {
@@ -109,26 +131,38 @@ impl Session {
 #[derive(Debug, PartialEq, Eq)]
 enum Problem {
     Authorization,
+    WrongAccount,
+    Denied(u16),
     Network,
     Rate(u64),
     Other(&'static str),
-    Balance(String),
+    Details(String),
 }
 impl Problem {
     fn report(self) -> (String, u64) {
         match self {
-            Self::Authorization => (LOGIN_REQUIRED.into(), 60),
+            Self::Authorization | Self::WrongAccount | Self::Denied(_) => {
+                (LOGIN_REQUIRED.into(), 60)
+            }
             Self::Network => ("暂时无法连接 WorkBuddy 官网，请稍后重试".into(), 30),
             Self::Rate(seconds) => (
                 format!("WorkBuddy 暂时限流，约 {seconds} 秒后可重试"),
                 seconds,
             ),
             Self::Other(message) => (message.into(), 60),
-            Self::Balance(message) => (message, 60),
+            Self::Details(message) => (message, 60),
         }
     }
     fn text(self) -> String {
         self.report().0
+    }
+    fn at(self, step: &str) -> Self {
+        let reason = match self {
+            Self::Denied(status) => format!("腾讯拒绝了这次请求（HTTP {status}）"),
+            Self::Authorization => "腾讯未接受此次授权，请重新连接".into(),
+            error => error.text(),
+        };
+        Self::Details(format!("{step}。{reason}"))
     }
 }
 fn limited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
@@ -265,48 +299,99 @@ impl Endpoint for ureq::Agent {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
             Err(ureq::Error::Transport(_)) => return Err(Problem::Network),
         };
-        let status = response.status();
-        match status {
-            200..=299 => {}
-            400 if matches!(op, Operation::Poll(_)) => {}
-            401 | 403 => return Err(Problem::Authorization),
-            429 => {
-                return Err(Problem::Rate(
-                    response
-                        .header("Retry-After")
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(90)
-                        .clamp(1, 3600),
-                ))
-            }
-            _ => return Err(Problem::Other("WorkBuddy 官网暂时无法完成请求，请稍后重试")),
-        }
-        let raw = limited(response.into_reader(), NETWORK_LIMIT)
-            .map_err(|_| Problem::Other("WorkBuddy 响应过大或不完整"))?;
-        let value: Value = serde_json::from_slice(&raw)
-            .map_err(|_| Problem::Other("WorkBuddy 官网返回的数据无效"))?;
-        if matches!(op, Operation::Poll(_)) && value["code"].as_i64() == Some(11217) {
-            return Ok(value);
-        }
-        if status == 400 || value["code"].as_i64() != Some(0) {
-            return Err(Problem::Other("WorkBuddy 官网暂未提供此项数据"));
-        }
-        Ok(value)
+        decode_response(response, matches!(op, Operation::Poll(_)))
     }
 }
 
+fn service_code(value: &Value) -> Option<i64> {
+    let code = value.get("code")?;
+    code.as_i64().or_else(|| code.as_str()?.parse().ok())
+}
+fn decode_response(response: ureq::Response, poll: bool) -> Result<Value, Problem> {
+    let status = response.status();
+    match status {
+        200..=299 => {}
+        400 if poll => {}
+        401 | 403 => return Err(Problem::Denied(status)),
+        429 => {
+            return Err(Problem::Rate(
+                response
+                    .header("Retry-After")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(90)
+                    .clamp(1, 3600),
+            ))
+        }
+        _ => {
+            return Err(Problem::Details(format!(
+                "WorkBuddy 官网暂时无法完成请求（HTTP {status}）"
+            )))
+        }
+    }
+    let raw = limited(response.into_reader(), NETWORK_LIMIT)
+        .map_err(|_| Problem::Other("WorkBuddy 响应过大或不完整"))?;
+    let mut value: Value =
+        serde_json::from_slice(&raw).map_err(|_| Problem::Other("WorkBuddy 官网返回的数据无效"))?;
+    let code = service_code(&value);
+    if poll && code == Some(WAITING) {
+        return Ok(value);
+    }
+    if status == 400 || code != Some(0) {
+        let label = code.map_or_else(|| "未返回服务码".into(), |n| format!("服务码 {n}"));
+        return Err(Problem::Details(format!(
+            "WorkBuddy 官网未完成请求（HTTP {status}，{label}）"
+        )));
+    }
+    value["code"] = Value::from(0);
+    Ok(value)
+}
+
 fn grant(value: &Value) -> Result<Grant, Problem> {
-    let body = value.get("data").ok_or(Problem::Authorization)?;
-    let grant = Grant::deserialize(body).map_err(|_| Problem::Authorization)?;
+    let body = &value["data"];
+    if !body.is_object() {
+        return Err(Problem::Other("官网回复中没有授权数据"));
+    }
+    let access = body.get("accessToken").or_else(|| body.get("access_token"));
+    if access.is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
+        return Err(Problem::Other("官网回复缺少访问凭据（accessToken）"));
+    }
+    let grant =
+        Grant::deserialize(body).map_err(|_| Problem::Other("官网回复中的授权字段格式无效"))?;
     if grant.valid() {
         Ok(grant)
     } else {
-        Err(Problem::Authorization)
+        Err(Problem::Other("官网返回的授权字段为空或含有无效字符"))
     }
 }
 fn read_balance(service: &impl Endpoint, session: &Session) -> Result<Snapshot, Problem> {
     let body = service.exchange(&session.origin, Operation::Credits(&session.auth))?;
-    super::parse(&body).map_err(Problem::Balance)
+    super::parse(&body).map_err(Problem::Details)
+}
+fn verified_balance(
+    service: &impl Endpoint,
+    session: &Session,
+    id: &str,
+) -> Result<Snapshot, Problem> {
+    let denied = match read_balance(service, session) {
+        Err(error @ (Problem::Authorization | Problem::Denied(_))) => error,
+        result => return result,
+    };
+    // A billing refusal alone says nothing about the saved authorization.
+    // Only the issuing host is asked whether the original personal account is still authorized.
+    match service.exchange(&session.origin, Operation::Accounts(&session.auth)) {
+        Ok(list) if !list.pointer("/data/accounts").is_some_and(Value::is_array) => Err(
+            Problem::Other("暂时无法核实已保存的授权，官网回复缺少个人账号列表"),
+        ),
+        Ok(list) => {
+            if personal_account(&list, Some(id), &session.auth.uid).is_ok() {
+                Err(denied.at(CREDIT_STEP))
+            } else {
+                Err(Problem::WrongAccount)
+            }
+        }
+        Err(Problem::Authorization | Problem::Denied(_)) => Err(Problem::Authorization),
+        Err(other) => Err(other.at("积分读取失败，暂时无法核实已保存的个人账号")),
+    }
 }
 fn latest_balance(
     service: &impl Endpoint,
@@ -318,11 +403,12 @@ fn latest_balance(
     if !session.matches(id) {
         return Err(Problem::Authorization);
     }
-    match read_balance(service, &session) {
+    match verified_balance(service, &session, id) {
         Err(Problem::Authorization) if !session.auth.refresh_token.is_empty() => {}
         result => return result,
     }
-    let mut next = grant(&service.exchange(&session.origin, Operation::Renew(&session.auth))?)?;
+    let mut next = grant(&service.exchange(&session.origin, Operation::Renew(&session.auth))?)
+        .map_err(|_| Problem::Authorization)?;
     if !next.uid.is_empty() && next.uid != session.auth.uid {
         return Err(Problem::Authorization);
     }
@@ -340,7 +426,7 @@ fn latest_balance(
     if !session.matches(id) {
         return Err(Problem::Authorization);
     }
-    read_balance(service, &session)
+    verified_balance(service, &session, id)
 }
 pub(super) fn fetch(agent: &ureq::Agent, account: &Account) -> Result<Snapshot, (String, u64)> {
     let result = (|| {
@@ -476,7 +562,7 @@ fn show_login(_: &url::Url) -> Result<(), Problem> {
 pub struct Connected {
     pub slot: String,
     pub label: String,
-    pub snapshot: Snapshot,
+    pub snapshot: Result<Snapshot, String>,
 }
 struct Approved {
     result: Connected,
@@ -510,23 +596,27 @@ fn authorize(
                 delay = Duration::from_secs(5);
                 continue;
             }
-            result => result?,
+            result => result.map_err(|e| e.at(TOKEN_STEP))?,
         };
         delay = normal;
-        if answer["code"].as_i64() == Some(11217) {
+        if service_code(&answer) == Some(WAITING) {
             continue;
         }
         wait(Duration::ZERO)?;
-        let mut auth = grant(&answer)?;
-        let list = service.exchange(CODEBUDDY, Operation::Accounts(&auth))?;
-        auth.uid = personal_account(&list, expected, &auth.uid)?;
+        let mut auth = grant(&answer).map_err(|e| e.at(TOKEN_STEP))?;
+        let list = service
+            .exchange(CODEBUDDY, Operation::Accounts(&auth))
+            .map_err(|e| e.at(ACCOUNT_STEP))?;
+        auth.uid = personal_account(&list, expected, &auth.uid).map_err(|e| e.at(ACCOUNT_STEP))?;
         let slot = account_slot(&auth.uid);
         let session = Session {
             origin: CODEBUDDY.into(),
             auth,
         };
         wait(Duration::ZERO)?;
-        let snapshot = read_balance(service, &session)?;
+        // This grant already proved the bound account. A billing outage should
+        // leave the user able to retry the balance without repeating the login.
+        let snapshot = read_balance(service, &session).map_err(|e| e.at(CREDIT_STEP).text());
         wait(Duration::ZERO)?;
         let label = if alias.trim().is_empty() {
             "WorkBuddy".into()
@@ -542,7 +632,7 @@ fn authorize(
             session,
         });
     }
-    Err(Problem::Other("WorkBuddy 授权等待超时，请重新连接"))
+    Err(Problem::Other("胶囊等待腾讯回传授权已超时，请重新连接"))
 }
 
 pub struct Connect {

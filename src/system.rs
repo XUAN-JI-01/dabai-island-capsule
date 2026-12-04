@@ -17,7 +17,7 @@ pub use {
         idle_seconds, observe, screen_locked, set_volume, toggle_mute, NetworkKind, Observation,
         Snapshot,
     },
-    files::{drag_file, pick_files, pick_files_for, pick_folder_for},
+    files::{drag_file, pick_files, pick_files_for, pick_folder_for, pick_png_for},
     toasts::{connect, connect_with_settings, Incoming, Notifications},
     window_state::fullscreen,
 };

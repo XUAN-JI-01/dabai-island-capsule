@@ -31,16 +31,28 @@ pub fn pick_files_for(title: &str, multiple: bool) -> Result<Vec<PathBuf>> {
     } else {
         FOS_FILEMUSTEXIST
     };
-    choose(title, flags)
+    choose(title, flags, false)
 }
 pub fn pick_folder_for(title: &str) -> Result<Option<PathBuf>> {
-    choose(title, FOS_PICKFOLDERS | FOS_PATHMUSTEXIST).map(|files| files.into_iter().next())
+    choose(title, FOS_PICKFOLDERS | FOS_PATHMUSTEXIST, false).map(|files| files.into_iter().next())
 }
-fn choose(title: &str, flags: FILEOPENDIALOGOPTIONS) -> Result<Vec<PathBuf>> {
+pub fn pick_png_for(title: &str) -> Result<Option<PathBuf>> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let selected = choose(title, FOS_FILEMUSTEXIST | windows::Win32::UI::Shell::FOS_DONTADDTORECENT, true)
+        .map(|files| files.into_iter().next());
+    unsafe { CoUninitialize() };
+    selected
+}
+fn choose(title: &str, flags: FILEOPENDIALOGOPTIONS, png: bool) -> Result<Vec<PathBuf>> {
     unsafe {
         let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
         picker.SetOptions(flags | FOS_FORCEFILESYSTEM)?;
         picker.SetTitle(&HSTRING::from(title))?;
+        if png {
+            use windows::{core::w, Win32::UI::Shell::Common::COMDLG_FILTERSPEC};
+            picker.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("PNG (*.png)"), pszSpec: w!("*.png") }])?;
+        }
         match picker.Show(None) {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(Vec::new()),

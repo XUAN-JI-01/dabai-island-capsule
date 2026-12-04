@@ -471,6 +471,40 @@ impl Config {
         id
     }
 
+    pub(crate) fn set_workbuddy_source(&mut self, target: Option<&str>, display: bool, label: &str) -> Result<String, String> {
+        let workbuddy = Provider::WorkBuddy;
+        let id = if let Some(target) = target {
+            self.accounts.iter().find(|a| a.id == target && a.provider == workbuddy)
+                .ok_or_else(|| crate::tr!("找不到这个 WorkBuddy 账号", "This WorkBuddy account was removed").to_owned())?.id.clone()
+        } else {
+            let selected = self.accounts.iter().find(|a| a.provider == workbuddy && a.id == self.selected);
+            let mut matching = self.accounts.iter().filter(|a| a.provider == workbuddy);
+            let first = matching.next();
+            let only = first.filter(|_| matching.next().is_none());
+            let known = self.accounts.iter().find(|a| super::workbuddy::uses_display(a)).or(selected).or(only);
+            if let Some(row) = known {
+                row.id.clone()
+            } else {
+                let alias = label.trim();
+                self.add_bound_row(Account {
+                    id: "WorkBuddy-local".into(), provider: workbuddy,
+                    alias: if alias.is_empty() { crate::tr!("本机 WorkBuddy", "Local WorkBuddy") } else { alias }.into(),
+                    source: PathBuf::new(), slot: None, enabled: true, pinned: true,
+                })
+            }
+        };
+        for row in &mut self.accounts {
+            if row.id == id && row.provider == workbuddy {
+                row.source = if display { super::workbuddy::DISPLAY_SOURCE.into() } else { PathBuf::new() };
+            } else if display && super::workbuddy::uses_display(row) {
+                // There is only one current wallet window, regardless of how many
+                // separately authorized WorkBuddy accounts the user has saved.
+                row.source.clear();
+            }
+        }
+        Ok(id)
+    }
+
     pub(crate) fn bind_workbuddy(&mut self, id: &str, slot: String, alias: String) -> Result<String, String> {
         if !super::workbuddy::valid_slot(&slot) {
             return Err("WorkBuddy 授权账号标识无效".into());
@@ -485,6 +519,7 @@ impl Config {
             return Err("请使用原先绑定的 WorkBuddy 账号".into());
         }
         row.slot = Some(slot);
+        if super::workbuddy::uses_display(row) { row.source.clear(); }
         if !alias.is_empty() {
             row.alias = alias;
         }
@@ -497,6 +532,7 @@ impl Config {
         let id = if let Some(i) = self.id_for_slot(provider, &slot) {
             let row = &mut self.accounts[i];
             row.enabled = true;
+            if super::workbuddy::uses_display(row) { row.source.clear(); }
             if !alias.is_empty() {
                 row.alias = alias;
             }
@@ -520,6 +556,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workbuddy_only_one_row_follows_the_wallet_and_transferring_it_keeps_both_accounts() {
+        let row = |id: &str, ch: &str| Account { id:id.into(), provider:Provider::WorkBuddy,
+            alias:format!("我的{id}"), source:PathBuf::new(), slot:Some(ch.repeat(64)), enabled:id!="A", pinned:id=="A" };
+        let a = row("A","a");
+        let b = row("B","b");
+        let mut cfg = Config { accounts: vec![a.clone(),b.clone()], selected:b.id.clone(), ..Config::default() };
+        assert_eq!(cfg.set_workbuddy_source(None,true,"").unwrap(),b.id);
+        assert!(super::super::workbuddy::uses_display(&cfg.accounts[1]));
+        assert_eq!(cfg.set_workbuddy_source(Some(&a.id),true,"").unwrap(),a.id);
+        assert!(super::super::workbuddy::uses_display(&cfg.accounts[0]));
+        assert_eq!(cfg.accounts[1],b);
+        assert!(!cfg.accounts[0].enabled && cfg.accounts[0].pinned);
+        assert_eq!(cfg.set_workbuddy_source(None,true,"").unwrap(),a.id);
+        assert_eq!(cfg.accounts.len(),2);
+        cfg.set_workbuddy_source(Some(&a.id),false,"").unwrap();
+        assert_eq!(cfg.accounts,[a,b]);
+    }
     #[test]
     fn changing_local_profile_preserves_row_and_rejects_another_existing_account() {
         let unique = std::time::SystemTime::now()

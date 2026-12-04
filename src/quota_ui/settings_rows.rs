@@ -76,6 +76,7 @@ impl App {
         let count = sources.len();
         let mut remove = None;
         let mut connect = None;
+        let mut switch_wallet = None;
         let mut reorder = None;
         let mut official = None;
         let mut changed = false;
@@ -97,6 +98,7 @@ impl App {
             let open_id = egui::Id::new(("quota-account-open", &key));
             let jump = self.quota.detail_account.as_deref() == Some(key.as_str());
             let mut open = jump || ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            let was_open = open;
             let frame = egui::Frame::new()
                 .fill(Brush::Card.get(ui.ctx()))
                 .stroke(egui::Stroke::new(1.0, Brush::CardBorder.get(ui.ctx())))
@@ -156,6 +158,7 @@ impl App {
                                         &mut account,
                                         &mut remove,
                                         &mut connect,
+                                        &mut switch_wallet,
                                     );
                                     changed |= old_color
                                         != self.quota.config.colors.get(&account.id).copied()
@@ -171,6 +174,9 @@ impl App {
                 })
                 .response;
             ui.data_mut(|d| d.insert_temp(open_id, open));
+            if open && (!was_open || jump) && self.quota.workbuddy_image.as_ref().is_some_and(|job| job.id != key) {
+                self.quota.workbuddy_image.take();
+            }
             if jump {
                 row.scroll_to_me(Some(egui::Align::Min));
                 self.quota.detail_account = None;
@@ -202,6 +208,9 @@ impl App {
         }
         if let Some(url) = official {
             self.pending.push(Cmd::OpenUrl(url.into()));
+        }
+        if let Some((id, display)) = switch_wallet {
+            self.set_workbuddy_source(Some(&id), display, "");
         }
         (remove, connect, changed)
     }
@@ -262,9 +271,14 @@ impl App {
             (paused.to_owned(), weak)
         } else if let Some(action) = login {
             (action.into(), warning)
+        } else if let Some(snapshot) = result.and_then(|r| r.as_ref().ok())
+            .filter(|s| quota::workbuddy::uses_display(account) && workbuddy_image::is_image(s)) {
+            (format!("{} · {}", crate::tr!("截图读数", "From image"), quota_summary(snapshot)), weak)
         } else if error.is_some() {
             let label = match result {
                 Some(Ok(last)) => format!("{} · {}", crate::tr!("上次", "Last"), quota_summary(last)),
+                _ if quota::workbuddy::uses_display(account) => crate::tr!("打开积分钱包", "Open the wallet").to_owned(),
+                _ if account.provider == Provider::WorkBuddy => crate::tr!("已授权 · 待刷新", "Authorized · Retry").to_owned(),
                 _ => crate::tr!("查询失败", "Check failed").to_owned(),
             };
             (label, warning)

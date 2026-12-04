@@ -180,7 +180,7 @@ impl Account {
         {
             return None;
         }
-        if (self.provider.api_key() || matches!(self.provider, Provider::Codex | Provider::Claude))
+        if (self.provider.api_key() || matches!(self.provider, Provider::Codex | Provider::Claude | Provider::WorkBuddy))
             && !same_source
         {
             return None;

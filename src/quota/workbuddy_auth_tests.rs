@@ -5,15 +5,34 @@ use std::{
     collections::VecDeque,
 };
 
+impl Connect {
+    /// A manually completed grant for UI lifetime tests. No worker or browser is started.
+    pub(crate) fn pending_for_ui_test() -> (Self, impl FnOnce(), mpsc::Receiver<()>) {
+        let (send, events) = mpsc::channel();
+        let (alive, stop) = mpsc::channel();
+        let pending = Self {
+            events,
+            _alive: alive,
+            done: false,
+        };
+        let finish = move || {
+            let _ = send.send(Err(Problem::Authorization));
+        };
+        (pending, finish, stop)
+    }
+}
+
 // All account IDs, grants and responses are inert fixture values. No transport,
 // browser, desktop client, DPAPI store or user profile is touched in this suite.
 struct Fake {
+    origin: &'static str,
     steps: RefCell<VecDeque<(&'static str, Result<Value, Problem>)>>,
     operations: RefCell<Vec<&'static str>>,
 }
 impl Fake {
     fn new(steps: impl IntoIterator<Item = (&'static str, Result<Value, Problem>)>) -> Self {
         Self {
+            origin: CODEBUDDY,
             steps: RefCell::new(steps.into_iter().collect()),
             operations: RefCell::default(),
         }
@@ -24,7 +43,7 @@ impl Fake {
 }
 impl Endpoint for Fake {
     fn exchange(&self, origin: &str, op: Operation<'_>) -> Result<Value, Problem> {
-        assert_eq!(origin, CODEBUDDY);
+        assert_eq!(origin, self.origin);
         let action = match op {
             Operation::Begin => "begin",
             Operation::Poll(state) => {
@@ -142,6 +161,7 @@ fn renewal_saves_the_rotated_grant_before_retry_and_preserves_unreturned_fields(
     let fresh = json!({"code":0,"data":{"accessToken":"new-sample"}});
     let service = Fake::new([
         ("credits", Err(Problem::Authorization)),
+        ("accounts", Err(Problem::Denied(401))),
         ("renew", Ok(fresh)),
         ("credits", Err(Problem::Network)),
     ]);
@@ -160,7 +180,10 @@ fn renewal_saves_the_rotated_grant_before_retry_and_preserves_unreturned_fields(
                 ),
                 ("alice", "new-sample", "sample-refresh", "fixture")
             );
-            assert_eq!(&*service.operations.borrow(), &["credits", "renew"]);
+            assert_eq!(
+                &*service.operations.borrow(),
+                &["credits", "accounts", "renew"]
+            );
             committed.set(true);
             Ok(true)
         },
@@ -176,6 +199,7 @@ fn renewal_never_switches_accounts_or_recreates_a_removed_connection() {
     let switched = json!({"code":0,"data":{"uid":"bob","accessToken":"new-sample"}});
     let service = Fake::new([
         ("credits", Err(Problem::Authorization)),
+        ("accounts", Err(Problem::Denied(401))),
         ("renew", Ok(switched)),
     ]);
     assert!(matches!(
@@ -185,6 +209,7 @@ fn renewal_never_switches_accounts_or_recreates_a_removed_connection() {
     service.done();
     let service = Fake::new([
         ("credits", Err(Problem::Authorization)),
+        ("accounts", Err(Problem::Denied(401))),
         ("renew", Ok(accepted())),
     ]);
     assert!(matches!(
@@ -237,7 +262,15 @@ fn pending_browser_authorization_binds_a_personal_account_after_the_user_accepts
     assert_eq!(approved.result.slot, id);
     assert_eq!(approved.result.label, "历史账号");
     assert_eq!(
-        approved.result.snapshot.credits.as_ref().unwrap().remaining,
+        approved
+            .result
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .credits
+            .as_ref()
+            .unwrap()
+            .remaining,
         37.5
     );
     service.done();
@@ -305,4 +338,212 @@ fn cancel_while_waiting_or_choose_another_personal_account_never_reaches_the_bal
         "bob"
     );
     assert!(personal_account(&accounts(), Some(&account_slot("corp")), "").is_err());
+}
+
+#[test]
+fn real_pending_envelope_allows_confirmation_with_nullable_optional_fields_and_bearer_scheme() {
+    let pending = ureq::Response::new(200, "OK", r#"{"code":11217,"data":null}"#).unwrap();
+    let parsed = decode_response(pending, true).unwrap();
+    assert_eq!(service_code(&parsed), Some(WAITING));
+    let response = json!({"code":0,"data":{"accessToken":"Bearer sample-placeholder","uid":null,"domain":null,"refreshToken":null}});
+    let token = grant(&response).unwrap();
+    assert_eq!(token.access_token, "sample-placeholder");
+    assert!(token.refresh_token.is_empty() && token.uid.is_empty() && token.domain.is_empty());
+    let service = Fake::new([
+        ("begin", Ok(start_ticket())),
+        ("poll", Ok(parsed)),
+        ("poll", Ok(response)),
+        ("accounts", Ok(accounts())),
+        ("credits", Ok(points())),
+    ]);
+    let approved = authorize(&service, String::new(), None, |_| Ok(()), |_| Ok(())).unwrap();
+    assert_eq!(approved.result.slot, account_slot("alice"));
+    assert_eq!(
+        approved
+            .result
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .credits
+            .as_ref()
+            .unwrap()
+            .remaining,
+        37.5
+    );
+    assert_eq!(approved.session.auth.access_token, "sample-placeholder");
+    service.done();
+    let old = json!({"origin":CODEBUDDY,"auth":{"uid":"alice","domain":null,"refreshToken":null,"accessToken":"bEaReR  sample-placeholder"}});
+    let loaded =
+        Session::decode(&serde_json::to_vec(&old).unwrap(), &account_slot("alice")).unwrap();
+    assert_eq!(loaded.auth.access_token, "sample-placeholder");
+    for token in [
+        "Bearer ",
+        "Bearer test\r\nAnother-Header: x",
+        "Bearer Bearer duplicated",
+    ] {
+        assert!(grant(&json!({"data":{"accessToken":token}})).is_err());
+    }
+}
+
+#[test]
+fn login_failure_explains_its_actual_step_and_never_echoes_the_response() {
+    let failure = |service: &Fake| {
+        let message = authorize(service, String::new(), None, |_| Ok(()), |_| Ok(()))
+            .err()
+            .unwrap()
+            .text();
+        assert_ne!(message, LOGIN_REQUIRED);
+        assert!(!message.contains("never-show"));
+        service.done();
+        message
+    };
+    for missing in [
+        json!({"code":0,"data":{"serverNote":"never-show"}}),
+        json!({"code":0,"data":{"accessToken":null,"serverNote":"never-show"}}),
+    ] {
+        let service = Fake::new([("begin", Ok(start_ticket())), ("poll", Ok(missing))]);
+        let why = failure(&service);
+        assert!(why.contains(TOKEN_STEP) && why.contains("accessToken"));
+    }
+    let service = Fake::new([
+        ("begin", Ok(start_ticket())),
+        ("poll", Ok(accepted())),
+        ("accounts", Err(Problem::Denied(403))),
+    ]);
+    let why = failure(&service);
+    assert!(why.contains(ACCOUNT_STEP) && why.contains("403"));
+    let service = Fake::new([
+        ("begin", Ok(start_ticket())),
+        ("poll", Ok(accepted())),
+        ("accounts", Ok(accounts())),
+        ("credits", Err(Problem::Denied(401))),
+    ]);
+    let approved = authorize(&service, String::new(), None, |_| Ok(()), |_| Ok(())).unwrap();
+    assert!(approved.session.matches(&account_slot("alice")));
+    let why = approved.result.snapshot.err().unwrap();
+    assert!(why.contains(CREDIT_STEP) && why.contains("401"));
+    assert_ne!(why, LOGIN_REQUIRED);
+    service.done();
+    let fail = decode_response(
+        ureq::Response::new(200, "OK", r#"{"code":14042,"message":"never-show"}"#).unwrap(),
+        false,
+    )
+    .err()
+    .unwrap()
+    .text();
+    assert!(fail.contains("14042") && !fail.contains("never-show"));
+}
+
+#[test]
+fn old_stored_grants_still_prompt_reauthorization_after_an_unsuccessful_renewal() {
+    let id = account_slot("alice");
+    let service = Fake::new([
+        ("credits", Err(Problem::Denied(401))),
+        ("accounts", Err(Problem::Denied(401))),
+        ("renew", Ok(json!({"code":0,"data":{"refreshToken":null}}))),
+    ]);
+    let failure = latest_balance(&service, &id, sample("alice"), |_| panic!(), || panic!())
+        .err()
+        .unwrap();
+    assert_eq!(failure.text(), LOGIN_REQUIRED);
+    service.done();
+    let signal = decode_response(ureq::Response::new(403, "Forbidden", "").unwrap(), false)
+        .err()
+        .unwrap();
+    assert_eq!(signal, Problem::Denied(403));
+    assert_eq!(signal.text(), LOGIN_REQUIRED);
+}
+
+#[test]
+fn retained_authorization_can_fetch_later_if_billing_is_unavailable_after_account_confirmation() {
+    let service = Fake::new([
+        ("begin", Ok(start_ticket())),
+        ("poll", Ok(accepted())),
+        ("accounts", Ok(accounts())),
+        ("credits", Err(Problem::Network)),
+        ("credits", Ok(points())),
+    ]);
+    let approved = authorize(&service, "个人".into(), None, |_| Ok(()), |_| Ok(())).unwrap();
+    let (send, events) = mpsc::channel();
+    let (alive, _stop) = mpsc::channel();
+    let mut ui = Connect {
+        events,
+        _alive: alive,
+        done: false,
+    };
+    send.send(Ok(approved)).unwrap();
+    let mut stored = None;
+    let ready = ui
+        .poll_with(|id, s| {
+            stored = Some(Session::decode(&s.encode()?, id)?);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(ready.snapshot.err().unwrap().contains(CREDIT_STEP));
+    let balance = latest_balance(
+        &service,
+        &ready.slot,
+        stored.unwrap(),
+        |_| panic!(),
+        || panic!(),
+    )
+    .unwrap();
+    assert_eq!(balance.credits.unwrap().remaining, 37.5);
+    service.done();
+}
+
+#[test]
+fn billing_denial_only_requests_new_consent_when_the_personal_account_is_also_unavailable() {
+    let id = account_slot("alice");
+    let test = |account, expected_consent: bool| {
+        let service = Fake::new([
+            ("credits", Err(Problem::Denied(403))),
+            ("accounts", account),
+        ]);
+        let mut stored = sample("alice");
+        stored.auth.refresh_token.clear();
+        let failure = latest_balance(&service, &id, stored, |_| panic!(), || panic!())
+            .err()
+            .unwrap()
+            .text();
+        assert_eq!(failure == LOGIN_REQUIRED, expected_consent);
+        service.done();
+        failure
+    };
+    let why = test(Ok(accounts()), false);
+    assert!(why.contains(CREDIT_STEP) && why.contains("403"));
+    test(Err(Problem::Network), false);
+    test(Ok(json!({"data":null})), false);
+    test(Ok(json!({"data":{"accounts":[{"uid":"other"}]}})), true);
+    test(Err(Problem::Denied(401)), true);
+}
+
+#[test]
+fn credits_account_check_and_rotation_only_use_the_grants_saved_origin() {
+    for (issuer, other) in [(WORKBUDDY, CODEBUDDY), (CODEBUDDY, WORKBUDDY)] {
+        let mut service = Fake::new([
+            ("credits", Err(Problem::Denied(401))),
+            ("accounts", Err(Problem::Denied(401))),
+            ("renew", Ok(accepted())),
+            ("credits", Ok(points())),
+        ]);
+        service.origin = issuer;
+        let mut session = sample("alice");
+        session.origin = issuer.into();
+        session.auth.domain = other.into();
+        let snapshot = latest_balance(
+            &service,
+            &account_slot("alice"),
+            session,
+            |next| {
+                assert_eq!(next.origin, issuer);
+                Ok(true)
+            },
+            || panic!(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.credits.unwrap().remaining, 37.5);
+        service.done();
+    }
 }

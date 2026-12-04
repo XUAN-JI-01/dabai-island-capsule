@@ -13,19 +13,37 @@ pub struct Event {
     pub result: Result<Snapshot, String>,
 }
 type Response = Result<Snapshot, String>;
-type Reply = mpsc::Sender<(Account, Response)>;
+type Reply = mpsc::Sender<(Request, Response)>;
 type Failure = (String, u64);
 type Shared = Arc<Mutex<Mailbox>>;
-type Binding = (Provider, String, PathBuf, Option<String>);
+type Binding = (Provider, String, PathBuf, Option<String>, u64);
+
+#[derive(Clone)]
+struct Request {
+    account: Account,
+    // A new WorkBuddy grant can authenticate the very same account and slot.
+    grant_revision: u64,
+}
+
+impl Request {
+    fn same_binding(&self, other: &Self) -> bool {
+        self.grant_revision == other.grant_revision && self.account.same_binding(&other.account)
+    }
+    fn binding(&self) -> Binding {
+        let row = &self.account;
+        (row.provider, row.id.clone(), row.source.clone(), row.slot.clone(), self.grant_revision)
+    }
+}
+
 #[derive(Default)]
 struct Mailbox {
     running: bool,
-    current: Option<Account>,
-    queue: VecDeque<Account>,
+    current: Option<Request>,
+    queue: VecDeque<Request>,
     retry: HashMap<Binding, (Instant, String)>,
 }
 impl Mailbox {
-    fn replace(&mut self, rows: Vec<Account>) {
+    fn replace(&mut self, rows: Vec<Request>) {
         self.queue = rows
             .into_iter()
             .filter(|row| {
@@ -49,30 +67,38 @@ fn route(provider: Provider) -> Provider {
         other => other,
     }
 }
-fn binding(row: &Account) -> Binding {
-    (
-        row.provider,
-        row.id.clone(),
-        row.source.clone(),
-        row.slot.clone(),
-    )
-}
 fn lock(boxed: &Shared) -> std::sync::MutexGuard<'_, Mailbox> {
     boxed.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Service {
     groups: HashMap<Provider, Shared>,
+    workbuddy_revisions: HashMap<String, u64>,
+    grant_sequence: u64,
     reply: Reply,
-    inbox: mpsc::Receiver<(Account, Response)>,
+    inbox: mpsc::Receiver<(Request, Response)>,
 }
 impl Service {
     pub fn start() -> Self {
         let (reply, inbox) = mpsc::channel();
         Self {
             groups: HashMap::new(),
+            workbuddy_revisions: HashMap::new(),
+            grant_sequence: 0,
             reply,
             inbox,
+        }
+    }
+    pub fn workbuddy_binding_changed(&mut self, id: String, config: &Config) {
+        self.workbuddy_revisions.retain(|known, _| config.accounts.iter()
+            .any(|a| a.provider == Provider::WorkBuddy && &a.id == known));
+        self.grant_sequence += 1;
+        self.workbuddy_revisions.insert(id, self.grant_sequence);
+    }
+    fn grant_revision(&self, row: &Account) -> u64 {
+        match row.provider {
+            Provider::WorkBuddy => self.workbuddy_revisions.get(&row.id).copied().unwrap_or(0),
+            _ => 0,
         }
     }
     pub fn refresh(&mut self, accounts: Vec<Account>) -> bool {
@@ -85,7 +111,8 @@ impl Service {
     ) -> bool {
         let mut batches: HashMap<_, Vec<_>> = HashMap::new();
         for row in accounts.into_iter().filter(Account::can_refresh) {
-            batches.entry(route(row.provider)).or_default().push(row);
+            let grant_revision = self.grant_revision(&row);
+            batches.entry(route(row.provider)).or_default().push(Request { account: row, grant_revision });
         }
         self.groups.retain(|group, mailbox| {
             let mut state = lock(mailbox);
@@ -125,14 +152,16 @@ impl Service {
     }
     pub fn try_recv(&self, config: &Config) -> Option<Event> {
         for (finished, result) in self.inbox.try_iter() {
+            let row = &finished.account;
             if config.enabled
+                && finished.grant_revision == self.grant_revision(row)
                 && config
                     .accounts
                     .iter()
-                    .any(|row| row.can_refresh() && row.same_binding(&finished))
+                    .any(|active| active.can_refresh() && active.same_binding(row))
             {
                 return Some(Event {
-                    id: finished.id,
+                    id: finished.account.id,
                     result,
                 });
             }
@@ -171,7 +200,7 @@ fn drain(
             } else {
                 state
                     .retry
-                    .get(&binding(&row))
+                    .get(&row.binding())
                     .filter(|(until, _)| *until > Instant::now())
                     .map(|(_, text)| text.clone())
             };
@@ -181,13 +210,13 @@ fn drain(
             Some(why) => Err(why),
             None => {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(agent.get_or_insert_with(http_agent), &row)
+                    run(agent.get_or_insert_with(http_agent), &row.account)
                 }))
                 .unwrap_or_else(|_| Err(("额度来源暂时不可用".into(), 0)));
                 outcome.map_err(|(why, seconds)| {
                     if seconds > 0 {
                         lock(&boxed).retry.insert(
-                            binding(&row),
+                            row.binding(),
                             (
                                 Instant::now() + Duration::from_secs(seconds.min(3600)),
                                 why.clone(),
@@ -211,7 +240,7 @@ fn drain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     fn row(id: &str, provider: Provider) -> Account {
         Account {
             id: id.into(),
@@ -311,10 +340,10 @@ mod tests {
         let old = row("same", Provider::Glm);
         let mut new = old.clone();
         new.slot = Some("new".into());
-        service.reply.send((old, Err("stale".into()))).unwrap();
+        service.reply.send((Request { account: old, grant_revision: 0 }, Err("stale".into()))).unwrap();
         service
             .reply
-            .send((new.clone(), Err("current".into())))
+            .send((Request { account: new.clone(), grant_revision: 0 }, Err("current".into())))
             .unwrap();
         let config = Config {
             accounts: vec![new],
@@ -325,5 +354,69 @@ mod tests {
             "current"
         );
         assert!(service.try_recv(&config).is_none());
+    }
+
+    #[test]
+    fn workbuddy_reauthorization_discards_an_inflight_old_grant_and_queues_the_new_one() {
+        let mut service = Service::start();
+        let mut account = row("work", Provider::WorkBuddy);
+        account.slot = Some("a".repeat(64));
+        let config = Config { accounts: vec![account.clone()], ..Config::default() };
+        let (started, waiting) = mpsc::channel();
+        let (release, blocker) = mpsc::channel();
+        let blocker = Arc::new(Mutex::new(blocker));
+        let count = Arc::new(AtomicUsize::new(0));
+        let attempts = count.clone();
+        let query = move |_: &ureq::Agent, _: &Account| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                blocker.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                Err((crate::quota::workbuddy::LOGIN_REQUIRED.into(), 60))
+            } else {
+                Ok(Snapshot { plan: "fresh".into(), ..Default::default() })
+            }
+        };
+        assert!(service.refresh_with(config.accounts.clone(), query.clone()));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.workbuddy_binding_changed(account.id.clone(), &config);
+        assert!(service.refresh_with(config.accounts.clone(), query));
+        release.send(()).unwrap();
+        assert_eq!(take(&service, &config).result.unwrap().plan, "fresh");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(service.try_recv(&config).is_none());
+    }
+
+    #[test]
+    fn workbuddy_reauthorization_invalidates_only_the_reauthorized_accounts_backoff() {
+        let mut service = Service::start();
+        let mut personal = row("personal", Provider::WorkBuddy);
+        let mut team = row("team", Provider::WorkBuddy);
+        personal.slot = Some("a".repeat(64));
+        team.slot = Some("b".repeat(64));
+        let config = Config { accounts: vec![personal.clone(), team], ..Config::default() };
+        let authorized = Arc::new(AtomicBool::new(false));
+        let active = authorized.clone();
+        let query = move |_: &ureq::Agent, row: &Account| {
+            if active.load(Ordering::SeqCst) {
+                assert_eq!(row.id, "personal", "the unmodified account must keep its retry delay");
+                Ok(Snapshot { plan: "restored".into(), ..Default::default() })
+            } else {
+                Err((crate::quota::workbuddy::LOGIN_REQUIRED.into(), 60))
+            }
+        };
+        assert!(service.refresh_with(config.accounts.clone(), query.clone()));
+        for _ in &config.accounts {
+            assert_eq!(take(&service, &config).result.unwrap_err(), crate::quota::workbuddy::LOGIN_REQUIRED);
+        }
+        authorized.store(true, Ordering::SeqCst);
+        service.workbuddy_binding_changed(personal.id.clone(), &config);
+        assert!(service.refresh_with(config.accounts.clone(), query));
+        let mut replies = HashMap::new();
+        for _ in &config.accounts {
+            let event = take(&service, &config);
+            replies.insert(event.id, event.result);
+        }
+        assert_eq!(replies.remove("personal").unwrap().unwrap().plan, "restored");
+        assert_eq!(replies.remove("team").unwrap().unwrap_err(), crate::quota::workbuddy::LOGIN_REQUIRED);
     }
 }

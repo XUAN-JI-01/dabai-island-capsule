@@ -145,6 +145,7 @@ impl App {
         account: &mut Account,
         remove: &mut Option<String>,
         reconnect: &mut Option<String>,
+        switch_wallet: &mut Option<(String, bool)>,
     ) {
         let state = &mut self.quota;
         ui.horizontal(|ui| {
@@ -212,6 +213,32 @@ impl App {
                 state.config.set_relay_icon(account, edited);
             }
         }
+        let display = quota::workbuddy::uses_display(account);
+        if account.provider == Provider::WorkBuddy {
+            ui.horizontal_wrapped(|ui| {
+                let caption_text = if display {
+                    crate::tr!("积分来源 · 当前客户端账号", "Credits source · Current WorkBuddy account")
+                } else {
+                    crate::tr!("积分来源 · 授权账号", "Credits source · Authorized account")
+                };
+                caption(ui, caption_text, 12.);
+                if ui.add_enabled(!state.request_pending(), egui::Button::new(super::workbuddy::source_action(display))).clicked() {
+                    *switch_wallet = Some((account.id.clone(), !display));
+                }
+            });
+            if display {
+                caption(ui, crate::tr!("在本机 WorkBuddy 中打开积分钱包即可读取。关闭钱包后保留上次读数和时间。",
+                    "Open the credits wallet in WorkBuddy on this PC. Closing it keeps the last reading and time."), 11.);
+                let importing = state.workbuddy_image.is_some();
+                let caption = if state.workbuddy_image.as_ref().is_some_and(|job| job.id == account.id) {
+                    crate::tr!("正在读取截图…", "Reading image…")
+                } else { crate::tr!("导入钱包截图", "Import wallet image") };
+                if ui.add_enabled(!importing, egui::Button::new(caption))
+                    .on_hover_text(crate::tr!("选择一张本地 PNG 图片，读数时间取自图片修改时间。", "Choose a local PNG. Its modification time dates the reading.")).clicked() {
+                    state.choose_wallet_image(account, ui.ctx());
+                }
+            }
+        }
         let outcome = state.rows.get(&account.id);
         let usage = outcome.and_then(|result| result.as_ref().ok());
         let error = state
@@ -258,16 +285,19 @@ impl App {
             } else {
                 crate::tr!("重新连接", "Reconnect")
             };
-            if ui.button(action).clicked() {
+            if !display && ui.button(action).clicked() {
                 *reconnect = Some(account.id.clone());
             }
-            if let Some((name, link)) = usage_or_install(account.provider, usage, error) {
+            if let Some((name, link)) = usage_or_install(account.provider, usage, error).filter(|_| !display) {
                 if ui.button(name).clicked() {
                     self.pending.push(Cmd::OpenUrl(link.into()));
                 }
             }
             if let Some(m) = usage.and_then(|s| DateTime::from_timestamp(s.at, 0)) {
                 let format = match account.provider {
+                    Provider::WorkBuddy if display && usage.is_some_and(super::workbuddy_image::is_image) =>
+                        crate::tr!("截图读数 %m-%d %H:%M", "From image %m-%d %H:%M"),
+                    Provider::WorkBuddy if display => crate::tr!("上次读取 %m-%d %H:%M", "Last read %m-%d %H:%M"),
                     Provider::Claude => {
                         crate::tr!("%m-%d %H:%M 本地记录", "Local record %m-%d %H:%M")
                     }

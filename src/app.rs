@@ -230,6 +230,7 @@ pub enum Cmd {
     DragFile(PathBuf),
     QuotaRefresh,
     QuotaConnected,
+    WorkBuddyBindingChanged(String),
     QuotaChooseFile,
     QuotaChooseProfile,
     /// 把系统主音量设为 0..100（v0.5.4 音量条）。
