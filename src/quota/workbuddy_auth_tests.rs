@@ -160,8 +160,7 @@ fn renewal_saves_the_rotated_grant_before_retry_and_preserves_unreturned_fields(
     let id = account_slot("alice");
     let fresh = json!({"code":0,"data":{"accessToken":"new-sample"}});
     let service = Fake::new([
-        ("credits", Err(Problem::Authorization)),
-        ("accounts", Err(Problem::Denied(401))),
+        ("credits", Err(Problem::Denied(401))),
         ("renew", Ok(fresh)),
         ("credits", Err(Problem::Network)),
     ]);
@@ -182,7 +181,7 @@ fn renewal_saves_the_rotated_grant_before_retry_and_preserves_unreturned_fields(
             );
             assert_eq!(
                 &*service.operations.borrow(),
-                &["credits", "accounts", "renew"]
+                &["credits", "renew"]
             );
             committed.set(true);
             Ok(true)
@@ -198,8 +197,7 @@ fn renewal_never_switches_accounts_or_recreates_a_removed_connection() {
     let id = account_slot("alice");
     let switched = json!({"code":0,"data":{"uid":"bob","accessToken":"new-sample"}});
     let service = Fake::new([
-        ("credits", Err(Problem::Authorization)),
-        ("accounts", Err(Problem::Denied(401))),
+        ("credits", Err(Problem::Denied(401))),
         ("renew", Ok(switched)),
     ]);
     assert!(matches!(
@@ -208,8 +206,7 @@ fn renewal_never_switches_accounts_or_recreates_a_removed_connection() {
     ));
     service.done();
     let service = Fake::new([
-        ("credits", Err(Problem::Authorization)),
-        ("accounts", Err(Problem::Denied(401))),
+        ("credits", Err(Problem::Denied(401))),
         ("renew", Ok(accepted())),
     ]);
     assert!(matches!(
@@ -439,7 +436,6 @@ fn old_stored_grants_still_prompt_reauthorization_after_an_unsuccessful_renewal(
     let id = account_slot("alice");
     let service = Fake::new([
         ("credits", Err(Problem::Denied(401))),
-        ("accounts", Err(Problem::Denied(401))),
         ("renew", Ok(json!({"code":0,"data":{"refreshToken":null}}))),
     ]);
     let failure = latest_balance(&service, &id, sample("alice"), |_| panic!(), || panic!())
@@ -494,37 +490,26 @@ fn retained_authorization_can_fetch_later_if_billing_is_unavailable_after_accoun
 }
 
 #[test]
-fn billing_denial_only_requests_new_consent_when_the_personal_account_is_also_unavailable() {
-    let id = account_slot("alice");
-    let test = |account, expected_consent: bool| {
-        let service = Fake::new([
-            ("credits", Err(Problem::Denied(403))),
-            ("accounts", account),
-        ]);
-        let mut stored = sample("alice");
-        stored.auth.refresh_token.clear();
-        let failure = latest_balance(&service, &id, stored, |_| panic!(), || panic!())
-            .err()
-            .unwrap()
-            .text();
-        assert_eq!(failure == LOGIN_REQUIRED, expected_consent);
-        service.done();
-        failure
-    };
-    let why = test(Ok(accounts()), false);
-    assert!(why.contains(CREDIT_STEP) && why.contains("403"));
-    test(Err(Problem::Network), false);
-    test(Ok(json!({"data":null})), false);
-    test(Ok(json!({"data":{"accounts":[{"uid":"other"}]}})), true);
-    test(Err(Problem::Denied(401)), true);
+fn billing_403_keeps_the_bound_account_and_returns_the_status_without_retry() {
+    let service = Fake::new([("credits", Err(Problem::Denied(403)))]);
+    let why = latest_balance(
+        &service,
+        &account_slot("alice"),
+        sample("alice"),
+        |_| panic!("a refused balance must not replace the grant"),
+        || panic!(),
+    )
+    .unwrap_err()
+    .text();
+    assert!(why.contains("403") && why != LOGIN_REQUIRED);
+    service.done();
 }
 
 #[test]
-fn credits_account_check_and_rotation_only_use_the_grants_saved_origin() {
+fn credits_and_rotation_only_use_the_grants_saved_origin() {
     for (issuer, other) in [(WORKBUDDY, CODEBUDDY), (CODEBUDDY, WORKBUDDY)] {
         let mut service = Fake::new([
             ("credits", Err(Problem::Denied(401))),
-            ("accounts", Err(Problem::Denied(401))),
             ("renew", Ok(accepted())),
             ("credits", Ok(points())),
         ]);

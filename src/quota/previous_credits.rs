@@ -75,15 +75,14 @@ pub fn parse(value: &serde_json::Value) -> Result<super::Snapshot, String> {
             .or_else(|| v.as_str()?.parse::<f64>().ok())
             .filter(|n| n.is_finite() && *n >= 0.0)
     };
-    let remaining = if let Some(total) = data.get("TotalCredits") {
-        amount(total).ok_or("WorkBuddy 返回的总积分无效")?
-    } else {
-        data["Packages"].as_array().ok_or("WorkBuddy 返回的数据缺少积分余额")?
-            .iter().try_fold(0.0, |sum, row| {
-                let next = sum + amount(&row["CycleRemainCapacity"]).ok_or("WorkBuddy 资源包余额无效")?;
-                next.is_finite().then_some(next).ok_or("WorkBuddy 资源包余额超出范围")
-            })?
-    };
+    let resources = data["Packages"].as_array().ok_or("积分接口缺少资源包数据")?;
+    let mut remaining = 0.0;
+    for package in resources {
+        remaining += amount(&package["CycleRemainCapacity"]).ok_or("积分余额字段无效")?;
+    }
+    if !remaining.is_finite() {
+        return Err("积分余额超出范围".into());
+    }
     let packages = data["CreditGroups"]
         .as_array()
         .into_iter()
@@ -96,7 +95,8 @@ pub fn parse(value: &serde_json::Value) -> Result<super::Snapshot, String> {
                 "benefit" => "赠送",
                 _ => return None,
             };
-            Some((name.into(), amount(&row["CycleRemainCapacity"])?))
+            let points = amount(&row["CycleRemainCapacity"])?;
+            (points > 0.0).then(|| (name.into(), points))
         })
         .collect();
     Ok(super::Snapshot {
@@ -131,19 +131,23 @@ mod tests {
     }
 
     #[test]
-    fn balance_accepts_total_and_older_packages_without_double_counting() {
+    fn balance_uses_v300_resource_packages_and_positive_groups() {
         for (data, expected) in [
-            (json!({"TotalCredits":"3521.60","Packages":[{"CycleRemainCapacity":"3500"}]}), 3521.6),
+            (json!({"TotalCredits":"3521.60","Packages":[{"CycleRemainCapacity":"3500"}]}), 3500.0),
             (json!({"Packages":[{"CycleRemainCapacity":"30.5"},{"CycleRemainCapacity":5}]}), 35.5),
-            (json!({"TotalCredits":"0"}), 0.0),
+            (json!({"Packages":[]}), 0.0),
         ] {
             let points = parse(&json!({"code":0,"data":data})).unwrap().credits.unwrap();
             assert_eq!(points.remaining, expected);
         }
+        let snapshot = parse(&json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":8}],
+            "CreditGroups":[{"Kind":"benefit","CycleRemainCapacity":0},{"Kind":"addon","CycleRemainCapacity":"8"}]}})).unwrap();
+        assert_eq!(snapshot.credits.unwrap().packages, vec![("加量包".to_owned(),8.0)]);
         for response in [
             json!({"code":401,"data":{"TotalCredits":0}}),
             json!({"code":0,"data":{}}),
-            json!({"code":0,"data":{"TotalCredits":"NaN"}}),
+            json!({"code":0,"data":{"TotalCredits":20}}),
+            json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":"NaN"}]}}),
             json!({"code":0,"data":{"Packages":[{"CycleRemainCapacity":-1}]}}),
         ] {
             assert!(parse(&response).is_err());

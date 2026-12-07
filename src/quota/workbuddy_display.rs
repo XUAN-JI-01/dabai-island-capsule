@@ -149,11 +149,15 @@ fn visible_windows() -> Vec<Window> {
         webviews: Vec::new(),
         windows: Vec::new(),
     };
-    for (pid, name) in player_process::matching_pids(["WorkBuddy.exe", "msedgewebview2.exe"]) {
-        if name == "WorkBuddy.exe" {
-            state.clients.push(pid);
-        } else {
+    for (pid, name) in player_process::matching_pids([
+        "WorkBuddy.exe",
+        "WorkBuddy-app.exe",
+        "msedgewebview2.exe",
+    ]) {
+        if name == "msedgewebview2.exe" {
             state.webviews.push(pid);
+        } else {
+            state.clients.push(pid);
         }
     }
     if !state.clients.is_empty() {

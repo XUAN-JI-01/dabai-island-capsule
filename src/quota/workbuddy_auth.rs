@@ -131,7 +131,6 @@ impl Session {
 #[derive(Debug, PartialEq, Eq)]
 enum Problem {
     Authorization,
-    WrongAccount,
     Denied(u16),
     Network,
     Rate(u64),
@@ -141,7 +140,7 @@ enum Problem {
 impl Problem {
     fn report(self) -> (String, u64) {
         match self {
-            Self::Authorization | Self::WrongAccount | Self::Denied(_) => {
+            Self::Authorization | Self::Denied(_) => {
                 (LOGIN_REQUIRED.into(), 60)
             }
             Self::Network => ("暂时无法连接 WorkBuddy 官网，请稍后重试".into(), 30),
@@ -268,7 +267,17 @@ impl Endpoint for ureq::Agent {
                     .query("state", state)
                     .set("X-No-Authorization", "true");
             }
-            Operation::Accounts(grant) | Operation::Credits(grant) => {
+            Operation::Credits(grant) => {
+                // The island's V3.0 browser authorization used empty UA and cookie fields.
+                request = request
+                    .set("User-Agent", "")
+                    .set("Cookie", "")
+                    .set("X-Client-Platform", "web")
+                    .set("Authorization", &format!("Bearer {}", grant.access_token))
+                    .set("X-User-Id", &grant.uid)
+                    .set("X-Domain", &grant.domain);
+            }
+            Operation::Accounts(grant) => {
                 request = request
                     .set("Authorization", &format!("Bearer {}", grant.access_token))
                     .set("X-Client-Platform", "web");
@@ -367,31 +376,12 @@ fn read_balance(service: &impl Endpoint, session: &Session) -> Result<Snapshot, 
     let body = service.exchange(&session.origin, Operation::Credits(&session.auth))?;
     super::parse(&body).map_err(Problem::Details)
 }
-fn verified_balance(
-    service: &impl Endpoint,
-    session: &Session,
-    id: &str,
-) -> Result<Snapshot, Problem> {
-    let denied = match read_balance(service, session) {
-        Err(error @ (Problem::Authorization | Problem::Denied(_))) => error,
-        result => return result,
-    };
-    // A billing refusal alone says nothing about the saved authorization.
-    // Only the issuing host is asked whether the original personal account is still authorized.
-    match service.exchange(&session.origin, Operation::Accounts(&session.auth)) {
-        Ok(list) if !list.pointer("/data/accounts").is_some_and(Value::is_array) => Err(
-            Problem::Other("暂时无法核实已保存的授权，官网回复缺少个人账号列表"),
-        ),
-        Ok(list) => {
-            if personal_account(&list, Some(id), &session.auth.uid).is_ok() {
-                Err(denied.at(CREDIT_STEP))
-            } else {
-                Err(Problem::WrongAccount)
-            }
-        }
-        Err(Problem::Authorization | Problem::Denied(_)) => Err(Problem::Authorization),
-        Err(other) => Err(other.at("积分读取失败，暂时无法核实已保存的个人账号")),
-    }
+fn saved_balance(service: &impl Endpoint, session: &Session) -> Result<Snapshot, Problem> {
+    read_balance(service, session).map_err(|error| match error {
+        Problem::Denied(401) => Problem::Authorization,
+        Problem::Denied(status) => Problem::Denied(status).at("WorkBuddy 积分读取失败"),
+        other => other,
+    })
 }
 fn latest_balance(
     service: &impl Endpoint,
@@ -403,7 +393,7 @@ fn latest_balance(
     if !session.matches(id) {
         return Err(Problem::Authorization);
     }
-    match verified_balance(service, &session, id) {
+    match saved_balance(service, &session) {
         Err(Problem::Authorization) if !session.auth.refresh_token.is_empty() => {}
         result => return result,
     }
@@ -426,7 +416,7 @@ fn latest_balance(
     if !session.matches(id) {
         return Err(Problem::Authorization);
     }
-    verified_balance(service, &session, id)
+    saved_balance(service, &session)
 }
 pub(super) fn fetch(agent: &ureq::Agent, account: &Account) -> Result<Snapshot, (String, u64)> {
     let result = (|| {
